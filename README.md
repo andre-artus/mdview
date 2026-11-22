@@ -99,6 +99,7 @@ Hovering a number previews the note; clicking jumps to it, and its ↩ jumps bac
 | `src/theme.zig` | Colours (light/dark follows Windows) and typography |
 | `src/d2d.zig`, `src/win32.zig`, `src/md4c.zig` | Hand-written bindings: only what's used |
 | `src/shell.zig` | `--register` / `--unregister` |
+| `res/mdview.rc`, `res/mdview.ico` | Icon and version info; `scripts/make-icon.ps1` draws the icon |
 
 ## Notes
 
@@ -118,12 +119,6 @@ Hovering a number previews the note; clicking jumps to it, and its ↩ jumps bac
   Dropping the themed system scrollbar for a drawn one would save about 15–20 ms.
 
 ## Next
-
-In this order:
-
-- [ ] App icon resource
-
-Later:
 
 - [ ] Folder view: `mdview <folder>`, a dropped folder, or "Open in mdview" on a folder in Explorer. The sidebar gets a
   Files | Contents switch; Files shows one folder at a time (breadcrumb / up), folders first then Markdown files

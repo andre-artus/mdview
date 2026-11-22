@@ -180,7 +180,8 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
         .lpfnWndProc = wndProc,
         .hInstance = inst,
         .hCursor = w.LoadCursorW(null, w.IDC_ARROW),
-        .hIcon = w.LoadIconW(null, w.IDI_APPLICATION),
+        // The icon resource (res/mdview.rc); Windows picks the small size from it too.
+        .hIcon = w.LoadIconW(inst, 1) orelse w.LoadIconW(null, w.IDI_APPLICATION),
         .lpszClassName = class,
     });
     const hwnd = w.CreateWindowExW(0, class, L("mdview"), w.WS_OVERLAPPEDWINDOW | w.WS_VSCROLL | w.WS_CLIPCHILDREN, w.CW_USEDEFAULT, w.CW_USEDEFAULT, w.CW_USEDEFAULT, w.CW_USEDEFAULT, null, null, inst, null) orelse return 1;

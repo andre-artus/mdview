@@ -55,6 +55,8 @@ pub fn build(b: *std.Build) void {
     mod.addCSourceFiles(.{ .root = b.path("cpp"), .files = &.{"svg_shim.cpp"}, .flags = svg_flags });
     // The math font: Latin Modern Math metrics + glyph outlines (GUST Font License).
     mod.addAnonymousImport("math-font.clm2", .{ .root_source_file = b.path("third_party/microtex/lm-math/latinmodern-math.clm2") });
+    // Icon and version info (res/mdview.ico comes from scripts/make-icon.ps1).
+    mod.addWin32ResourceFile(.{ .file = b.path("res/mdview.rc") });
 
     const exe = b.addExecutable(.{
         .name = "mdview",
