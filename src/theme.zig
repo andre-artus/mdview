@@ -19,6 +19,8 @@ pub const Ink = enum {
     table_head,
     table_alt,
     math,
+    warn_bg,
+    warn_fg,
 };
 pub const Palette = std.enums.EnumArray(Ink, ColorF);
 
@@ -45,6 +47,8 @@ pub const light = Palette.init(.{
     .table_head = rgb(0xf6f8fa),
     .table_alt = rgb(0xfafbfc),
     .math = rgb(0x6639ba),
+    .warn_bg = rgb(0xfff8c5),
+    .warn_fg = rgb(0x9a6700),
 });
 
 pub const dark = Palette.init(.{
@@ -62,6 +66,8 @@ pub const dark = Palette.init(.{
     .table_head = rgb(0x161b22),
     .table_alt = rgb(0x11161d),
     .math = rgb(0xd2a8ff),
+    .warn_bg = rgb(0x2b2412),
+    .warn_fg = rgb(0xd29922),
 });
 
 pub const body_font = L("Segoe UI");

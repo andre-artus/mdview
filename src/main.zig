@@ -48,6 +48,11 @@ const App = struct {
     parse_ms: f64 = 0,
     layout_ms: f64 = 0,
     error_msg: ?[]const u8 = null,
+
+    // "Not UTF-8" warning bar (the file is shown anyway; bad bytes render as U+FFFD).
+    bad_utf8: ?dm.Utf8Error = null,
+    banner: ?*d2d.TextLayout = null,
+    banner_h: f32 = 0,
 };
 var app: App = .{};
 
@@ -323,6 +328,7 @@ fn ensureTarget() bool {
 
 fn discardTarget() void {
     app.v.release();
+    releaseBanner();
     app.res.releaseBrushes();
     if (app.rt) |rt| d2d.release(rt);
     app.rt = null;
@@ -340,6 +346,7 @@ fn paint() void {
     rt.clear(palette().get(.bg));
     if (app.doc) |d| {
         app.v.paint(rt, &app.res, d, app.scroll, app.client_h);
+        paintBanner(rt);
     } else {
         paintMessage(rt, app.error_msg orelse "Drop a Markdown file here.\n\nRun  mdview.exe --register  to add mdview to Explorer's \"Open with\" menu.");
     }
@@ -367,6 +374,38 @@ fn paintMessage(rt: *d2d.HwndRenderTarget, msg: []const u8) void {
     rt.drawText(theme.margin, theme.margin, lay, app.res.brush(.muted));
 }
 
+const banner_pad: f32 = 10;
+
+fn releaseBanner() void {
+    if (app.banner) |b| d2d.release(b);
+    app.banner = null;
+    app.banner_h = 0;
+}
+
+/// Builds the warning bar's text for the current file, if it isn't valid UTF-8.
+fn buildBanner() void {
+    releaseBanner();
+    const bad = app.bad_utf8 orelse return;
+    var msg: [256]u8 = undefined;
+    const s = std.fmt.bufPrint(&msg, "\u{26A0}  This file isn't valid UTF-8. The first bad byte is on line {d}, so some characters show as \u{FFFD}. Re-save it as UTF-8 to fix this.", .{bad.line}) catch return;
+    var buf: [256]u16 = undefined;
+    const n = w.MultiByteToWideChar(w.CP_UTF8, 0, s.ptr, @intCast(s.len), &buf, buf.len);
+    if (n <= 0) return;
+    const f = app.res.body orelse return;
+    const lay = app.res.dw.createTextLayout(buf[0..@intCast(n)], f, @max(100, app.client_w - 2 * theme.margin)) orelse return;
+    lay.setBrush(app.res.brush(.warn_fg), .{ .start = 0, .length = 1 });
+    app.banner = lay;
+    app.banner_h = @ceil(lay.metrics().height + 2 * banner_pad);
+}
+
+/// Fixed bar at the top of the window; the document scrolls underneath it.
+fn paintBanner(rt: *d2d.HwndRenderTarget) void {
+    const lay = app.banner orelse return;
+    rt.fillRect(.{ .left = 0, .top = 0, .right = app.client_w, .bottom = app.banner_h }, app.res.brush(.warn_bg));
+    rt.fillRect(.{ .left = 0, .top = app.banner_h - 1, .right = app.client_w, .bottom = app.banner_h }, app.res.brush(.warn_fg));
+    rt.drawText(theme.margin, banner_pad, lay, app.res.brush(.text));
+}
+
 fn relayout() void {
     const d = app.doc orelse {
         app.laid_w = app.client_w;
@@ -374,13 +413,14 @@ fn relayout() void {
     };
     const old_h = app.v.height;
     const t0 = qpc();
-    app.v.build(&app.res, d, app.client_w);
+    buildBanner();
+    app.v.build(&app.res, d, app.client_w, app.banner_h);
     app.layout_ms = msSince(t0);
     app.laid_w = app.client_w;
     // Keep roughly the same place when the width (and so the height) changes.
     if (old_h > 0 and app.v.height > 0 and old_h != app.v.height) app.scroll *= app.v.height / old_h;
     if (app.anchor_len > 0) {
-        if (d.findHeading(app.anchor[0..app.anchor_len])) |i| app.scroll = app.v.items[i].y - theme.margin / 2;
+        if (d.findHeading(app.anchor[0..app.anchor_len])) |i| app.scroll = app.v.items[i].y - theme.margin / 2 - app.banner_h;
         app.anchor_len = 0;
     }
     clampScroll();
@@ -474,6 +514,7 @@ fn loadFile(path: []const u16, keep_scroll: bool) bool {
     app.doc = d;
     app.dialect = dialect;
     app.error_msg = null;
+    app.bad_utf8 = dm.checkUtf8(src);
     @memcpy(app.path[0 .. path.len + 1], pathz[0 .. path.len + 1]);
     app.path_len = path.len;
     app.file_time = lastWriteTime(app.path[0..path.len :0]);
@@ -548,8 +589,9 @@ fn linkAtCursor(lp: w.LPARAM) ?u32 {
     if (app.laid_w != app.client_w) return null;
     const scale = 96 / app.dpi;
     const x = @as(f32, @floatFromInt(w.xParam(lp))) * scale;
-    const y = @as(f32, @floatFromInt(w.yParam(lp))) * scale + app.scroll;
-    return app.v.linkAt(d, x, y);
+    const cy = @as(f32, @floatFromInt(w.yParam(lp))) * scale;
+    if (cy < app.banner_h) return null; // over the warning bar
+    return app.v.linkAt(d, x, cy + app.scroll);
 }
 
 fn followLink(index: u32) void {
@@ -561,7 +603,7 @@ fn followLink(index: u32) void {
     if (target[0] == '#') {
         if (d.findHeading(target[1..])) |i| {
             pushHistory();
-            scrollTo(app.v.items[i].y - theme.margin / 2);
+            scrollTo(app.v.items[i].y - theme.margin / 2 - app.banner_h);
         }
         return;
     }

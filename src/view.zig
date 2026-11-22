@@ -117,7 +117,8 @@ pub const View = struct {
         _ = v.arena.reset(.retain_capacity);
     }
 
-    pub fn build(v: *View, res: *Res, doc: *const dm.Doc, width: f32) void {
+    /// `top`: space reserved above the document (e.g. for the warning bar).
+    pub fn build(v: *View, res: *Res, doc: *const dm.Doc, width: f32, top: f32) void {
         v.release();
         const a = v.arena.allocator();
         const blocks = doc.blocks.items;
@@ -128,7 +129,7 @@ pub const View = struct {
         v.content_w = @max(200, @min(width - 2 * theme.margin, theme.max_width * res.zoom));
         v.left = @max(theme.margin, (width - v.content_w) / 2);
 
-        var y: f32 = theme.margin;
+        var y: f32 = top + theme.margin;
         for (blocks, v.items, 0..) |b, *it, i| {
             if (i > 0) y += gapBefore(b, s);
             const off = @as(f32, @floatFromInt(b.depth)) * theme.indent * res.zoom +

@@ -838,3 +838,44 @@ test "html blocks keep visible text" {
     defer d.deinit();
     try std.testing.expectEqual(@as(usize, 1), d.blocks.items.len);
 }
+
+// ---------------------------------------------------------------- encoding check
+
+/// Where a file stops being valid UTF-8, for the "not UTF-8" warning.
+pub const Utf8Error = struct { offset: usize, line: usize };
+
+/// Returns the first invalid UTF-8 position (with its 1-based line), or null if valid.
+pub fn checkUtf8(s: []const u8) ?Utf8Error {
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] < 0x80) {
+            i += 1;
+            continue;
+        }
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch break;
+        if (i + n > s.len) break;
+        _ = std.unicode.utf8Decode(s[i..][0..n]) catch break;
+        i += n;
+    } else return null;
+    return .{ .offset = i, .line = std.mem.count(u8, s[0..i], "\n") + 1 };
+}
+
+test "non-ASCII text survives in list items and paragraphs" {
+    const src = "Meanwhile, preheat the oven to 180\u{00B0}C\n\n7. Bake at 180\u{00B0}C for 10-12 minutes\n";
+    const d = try parse(std.testing.allocator, src, .github);
+    defer d.deinit();
+    try std.testing.expectEqual(@as(usize, 2), d.blocks.items.len);
+    for (d.blocks.items) |b| {
+        try std.testing.expect(std.mem.indexOfScalar(u16, d.slice(b.text), 0xB0) != null);
+    }
+}
+
+test "utf-8 check finds the first bad byte" {
+    try std.testing.expectEqual(@as(?Utf8Error, null), checkUtf8("plain\n180\u{00B0}C \u{1F600}\n"));
+    // Windows-1252 degree sign (single byte 0xB0) on line 3.
+    const bad = checkUtf8("# Title\n\n7. Bake at 180\xB0C\n").?;
+    try std.testing.expectEqual(@as(usize, 3), bad.line);
+    try std.testing.expectEqual(@as(usize, 23), bad.offset);
+    // Truncated sequence at end of file.
+    try std.testing.expectEqual(@as(usize, 1), checkUtf8("ab\xC2").?.line);
+}
