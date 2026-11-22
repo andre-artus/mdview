@@ -39,3 +39,18 @@ An image in the middle of a sentence ![tiny](images/basil.png) stays as its alt 
 > And in quotes:
 >
 > ![Basil in a quote](images/basil.png)
+
+## SVG
+
+A logo with only a `viewBox` (shown at its 100 x 100 size) next to a diagram, in one row:
+
+![Logo](images/logo.svg) ![Wide bar diagram](images/fractions.svg)
+
+A diagram with width/height, gradients, strokes and dashes:
+
+![Fractions](images/fractions.svg)
+
+Direct2D's SVG renderer doesn't draw `<text>`: the label below is missing, the shapes are drawn.
+(Export text as paths, e.g. `dvisvgm --no-fonts` for TikZ, to keep labels.)
+
+![Labelled](images/labelled.svg)

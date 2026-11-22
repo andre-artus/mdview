@@ -23,6 +23,7 @@ pub const Look = struct {
     w: f32 = 0, // natural size in pixels (upright)
     h: f32 = 0,
     bitmap: ?*d2d.Bitmap = null,
+    svg: ?*d2d.SvgDocument = null, // laid out at w x h; scale with a transform to draw
 };
 
 const Entry = struct {
@@ -33,9 +34,13 @@ const Entry = struct {
     state: State,
     pixels: ?wic.Pixels = null, // decoded, waiting for a render target
     bitmap: ?*d2d.Bitmap = null,
+    svg_data: ?[]u8 = null, // SVG file contents (parsed by Direct2D on the UI thread)
+    svg: ?*d2d.SvgDocument = null,
     taken: bool = false, // scratch flag while re-syncing
 
     fn deinit(e: *Entry) void {
+        if (e.svg) |d| d2d.release(d);
+        if (e.svg_data) |b| gpa.free(b);
         if (e.bitmap) |b| d2d.release(b);
         if (e.pixels) |p| gpa.free(p.data);
         gpa.free(e.path);
@@ -52,6 +57,7 @@ pub const Store = struct {
     entries: std.ArrayList(Entry) = .empty,
     refs: std.ArrayList(Ref) = .empty, // parallel to doc.images
     next_id: u32 = 1,
+    dc5: ?*d2d.DeviceContext5 = null, // the render target's SVG interface (Windows 10 1703+)
 
     /// Call once the window exists: decoding results are posted to it.
     pub fn setWindow(s: *Store, hwnd: w.HWND) void {
@@ -116,7 +122,15 @@ pub const Store = struct {
             .state = .missing,
         };
         s.next_id +%= 1;
-        if (exists) {
+        if (exists and isSvg(path)) {
+            // SVG: size from the root element; Direct2D parses it when it's first drawn.
+            if (readFile(path)) |bytes| {
+                const sz = svgSize(bytes);
+                e.info = .{ .w = sz[0], .h = sz[1], .orient = 1 };
+                e.svg_data = bytes;
+                e.state = .ready;
+            } else e.state = .failed;
+        } else if (exists) {
             if (s.ensureFactory()) |f| {
                 if (wic.probe(f, path)) |info| {
                     e.info = info;
@@ -159,6 +173,20 @@ pub const Store = struct {
     /// Turns decoded pixels into bitmaps for this render target (call before painting).
     pub fn realize(s: *Store, rt: *d2d.HwndRenderTarget) void {
         for (s.entries.items) |*e| {
+            if (e.svg_data) |bytes| if (e.svg == null and e.state == .ready) {
+                if (s.dc5 == null) s.dc5 = d2d.DeviceContext5.fromTarget(rt);
+                const dc = s.dc5 orelse {
+                    e.state = .failed; // SVG needs Windows 10 1703 or later
+                    continue;
+                };
+                const stream = w.SHCreateMemStream(bytes.ptr, @intCast(bytes.len)) orelse {
+                    e.state = .failed;
+                    continue;
+                };
+                defer d2d.release(stream);
+                e.svg = dc.createSvg(stream, .{ .width = @floatFromInt(e.info.w), .height = @floatFromInt(e.info.h) });
+                if (e.svg == null) e.state = .failed;
+            };
             const p = e.pixels orelse continue;
             e.bitmap = rt.createBitmap(p.w, p.h, p.data);
             if (e.bitmap == null) e.state = .failed;
@@ -169,7 +197,13 @@ pub const Store = struct {
 
     /// The render target is going away: drop bitmaps and decode again for the next one.
     pub fn releaseBitmaps(s: *Store) void {
+        if (s.dc5) |dc| d2d.release(dc);
+        s.dc5 = null;
         for (s.entries.items) |*e| {
+            if (e.svg) |d| {
+                d2d.release(d); // recreated for the next render target by realize()
+                e.svg = null;
+            }
             const b = e.bitmap orelse continue;
             d2d.release(b);
             e.bitmap = null;
@@ -190,6 +224,7 @@ pub const Store = struct {
                     .w = @floatFromInt(e.info.w),
                     .h = @floatFromInt(e.info.h),
                     .bitmap = e.bitmap,
+                    .svg = e.svg,
                 };
             },
         };
@@ -258,3 +293,114 @@ const worker = struct {
         }
     }
 };
+
+// ---------------------------------------------------------------- SVG helpers
+
+fn isSvg(path: []const u16) bool {
+    if (path.len < 4) return false;
+    const ext = path[path.len - 4 ..];
+    const want = [_]u16{ '.', 's', 'v', 'g' };
+    for (ext, want) |c, x| if ((if (c >= 'A' and c <= 'Z') c + 32 else c) != x) return false;
+    return true;
+}
+
+fn readFile(path: [:0]const u16) ?[]u8 {
+    const h = w.CreateFileW(path, w.GENERIC_READ, w.FILE_SHARE_READ | w.FILE_SHARE_WRITE | w.FILE_SHARE_DELETE, null, w.OPEN_EXISTING, 0, null);
+    if (h == w.INVALID_HANDLE_VALUE) return null;
+    defer _ = w.CloseHandle(h);
+    var size: i64 = 0;
+    if (w.GetFileSizeEx(h, &size) == 0 or size <= 0 or size > 64 * 1024 * 1024) return null;
+    const buf = gpa.alloc(u8, @intCast(size)) catch return null;
+    var got: u32 = 0;
+    if (w.ReadFile(h, buf.ptr, @intCast(buf.len), &got, null) == 0 or got != buf.len) {
+        gpa.free(buf);
+        return null;
+    }
+    return buf;
+}
+
+/// Natural size of an SVG from its root element: width/height (with units), else the
+/// viewBox, else SVG's default 300 x 150.
+pub fn svgSize(bytes: []const u8) [2]u32 {
+    var tag: []const u8 = "";
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, bytes, i, "<svg")) |at| {
+        const after = if (at + 4 < bytes.len) bytes[at + 4] else 0;
+        if (after == ' ' or after == '\t' or after == '\r' or after == '\n' or after == '>') {
+            const end = std.mem.indexOfScalarPos(u8, bytes, at, '>') orelse bytes.len;
+            tag = bytes[at..end];
+            break;
+        }
+        i = at + 4;
+    }
+    var vb_w: f32 = 0;
+    var vb_h: f32 = 0;
+    if (attr(tag, "viewBox")) |vb| {
+        var nums: [4]f32 = .{ 0, 0, 0, 0 };
+        var it = std.mem.tokenizeAny(u8, vb, " ,\t\r\n");
+        var n: usize = 0;
+        while (it.next()) |t| : (n += 1) {
+            if (n >= 4) break;
+            nums[n] = std.fmt.parseFloat(f32, t) catch 0;
+        }
+        vb_w = nums[2];
+        vb_h = nums[3];
+    }
+    var width = if (attr(tag, "width")) |v| length(v) else 0;
+    var height = if (attr(tag, "height")) |v| length(v) else 0;
+    if (width <= 0 and height <= 0) {
+        width = if (vb_w > 0) vb_w else 300;
+        height = if (vb_h > 0) vb_h else 150;
+    } else if (width <= 0) {
+        width = if (vb_h > 0) height * vb_w / vb_h else height;
+    } else if (height <= 0) {
+        height = if (vb_w > 0) width * vb_h / vb_w else width;
+    }
+    const clampv = struct {
+        fn f(v: f32) u32 {
+            return @intFromFloat(@round(std.math.clamp(v, 1, 8192)));
+        }
+    }.f;
+    return .{ clampv(width), clampv(height) };
+}
+
+/// Value of a name="value" (or 'value') attribute in a start tag.
+fn attr(tag: []const u8, name: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, tag, i, name)) |at| {
+        i = at + name.len;
+        const before = if (at > 0) tag[at - 1] else ' ';
+        if (before != ' ' and before != '\t' and before != '\r' and before != '\n') continue;
+        var k = at + name.len;
+        while (k < tag.len and tag[k] == ' ') k += 1;
+        if (k >= tag.len or tag[k] != '=') continue;
+        k += 1;
+        while (k < tag.len and tag[k] == ' ') k += 1;
+        if (k >= tag.len or (tag[k] != '"' and tag[k] != '\'')) continue;
+        const q = tag[k];
+        const end = std.mem.indexOfScalarPos(u8, tag, k + 1, q) orelse continue;
+        return tag[k + 1 .. end];
+    }
+    return null;
+}
+
+/// CSS length in px; percentages and unknown units give 0 (use the viewBox instead).
+fn length(v: []const u8) f32 {
+    const s = std.mem.trim(u8, v, " ");
+    var n: usize = 0;
+    while (n < s.len and (std.ascii.isDigit(s[n]) or s[n] == '.' or s[n] == '-' or s[n] == '+' or s[n] == 'e' or s[n] == 'E')) n += 1;
+    // "e"/"E" may start a unit ("em", "ex") rather than an exponent.
+    while (n > 0 and (s[n - 1] == 'e' or s[n - 1] == 'E')) n -= 1;
+    const num = std.fmt.parseFloat(f32, s[0..n]) catch return 0;
+    const unit = std.mem.trim(u8, s[n..], " ");
+    const scale: f32 = if (unit.len == 0 or std.mem.eql(u8, unit, "px")) 1 else if (std.mem.eql(u8, unit, "pt")) 4.0 / 3.0 else if (std.mem.eql(u8, unit, "pc")) 16 else if (std.mem.eql(u8, unit, "in")) 96 else if (std.mem.eql(u8, unit, "cm")) 96.0 / 2.54 else if (std.mem.eql(u8, unit, "mm")) 96.0 / 25.4 else if (std.mem.eql(u8, unit, "em")) 16 else if (std.mem.eql(u8, unit, "ex")) 8 else 0;
+    return num * scale;
+}
+
+test "svg size from width/height, units and viewBox" {
+    try std.testing.expectEqual([2]u32{ 120, 80 }, svgSize("<?xml version=\"1.0\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"80px\">"));
+    try std.testing.expectEqual([2]u32{ 200, 100 }, svgSize("<svg viewBox=\"0 0 200 100\">"));
+    try std.testing.expectEqual([2]u32{ 96, 48 }, svgSize("<svg width='1in' viewBox='0,0,2,1'>"));
+    try std.testing.expectEqual([2]u32{ 300, 150 }, svgSize("<svg>"));
+    try std.testing.expectEqual([2]u32{ 32, 16 }, svgSize("<svg width=\"2em\" height=\"1em\">"));
+}

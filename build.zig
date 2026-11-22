@@ -18,7 +18,7 @@ pub fn build(b: *std.Build) void {
         .files = &.{ "md4c.c", "entity.c" },
         .flags = &.{ "-std=c99", "-DMD4C_USE_UTF8" },
     });
-    for ([_][]const u8{ "user32", "kernel32", "gdi32", "d2d1", "dwrite", "shell32", "advapi32", "dwmapi", "ole32" }) |lib| {
+    for ([_][]const u8{ "user32", "kernel32", "gdi32", "d2d1", "dwrite", "shell32", "shlwapi", "advapi32", "dwmapi", "ole32" }) |lib| {
         mod.linkSystemLibrary(lib, .{});
     }
 
@@ -69,7 +69,16 @@ pub fn build(b: *std.Build) void {
     });
     test_mod.addAnonymousImport("handbook.md", .{ .root_source_file = b.path("samples/handbook.md") });
     const tests = b.addTest(.{ .root_module = test_mod });
-    b.step("test", "Run parser tests").dependOn(&b.addRunArtifact(tests).step);
+    const test_step = b.step("test", "Run parser and image tests");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+    // Pure helpers in images.zig (SVG size parsing); its Windows externs are never referenced.
+    const img_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/images.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(img_tests).step);
 }
 
 const microtex_sources = &[_][]const u8{

@@ -52,10 +52,12 @@ open with their default app, and you're asked first for programs and scripts. ht
 - Broken links (missing local file or heading, checked on every load/reload) are red and underlined, and do nothing when clicked.
 - Hovering any link shows its target in a pill at the bottom-left.
 
-Images: a paragraph containing only images (local files, any format Windows can decode: PNG, JPEG, GIF, BMP, TIFF, ...)
+Images: a paragraph containing only images (local files: PNG, JPEG, GIF, BMP, TIFF and whatever else Windows can decode,
+plus SVG)
 shows them at natural size, scaled down to fit and laid out side by side. Phone photos are rotated per their EXIF tag.
 Sizes are read when the document loads; pixels are decoded on a background thread (downscaled to at most 2048 px),
-and kept across live reloads. Missing and remote images show their alt text in a box. Images in the middle of a sentence
+and kept across live reloads. SVG is drawn by Direct2D (sized from its `width`/`height` or `viewBox`); like Direct2D's
+SVG support in general it doesn't draw `<text>` (export text as paths). Missing and remote images show their alt text in a box. Images in the middle of a sentence
 still show as `[alt]` text.
 
 Math: `$...$` inline (sits in the text; lines with tall formulas grow), `$$...$$` on its own line and ```` ```math ````
@@ -103,7 +105,6 @@ Callouts: GitHub alerts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[
 
 In this order:
 
-- [ ] SVG images (via `ID2D1SvgDocument`)
 - [ ] Images inline in text (DirectWrite inline objects)
 - [ ] Footnotes (md4c lacks them)
 - [ ] Lazy layout for very large files

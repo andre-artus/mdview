@@ -509,3 +509,36 @@ pub const TextLayout = extern struct {
         return out[0..@min(n, out.len)];
     }
 };
+
+// ---------------------------------------------------------------- SVG (Windows 10 1703+)
+
+/// ID2D1DeviceContext5, obtained from the render target with QueryInterface. Only the SVG
+/// methods are bound; slot numbers counted from MinGW's d2d1_3.h.
+pub const DeviceContext5 = extern struct {
+    vtbl: *const extern struct {
+        unk: IUnknownVtbl,
+        _p3: [112]Pad, // 3..114: resource, render target, device context 0..4
+        CreateSvgDocument: *const fn (Self, *anyopaque, SizeF, *?*SvgDocument) callconv(.winapi) HRESULT, // 115
+        DrawSvgDocument: *const fn (Self, *SvgDocument) callconv(.winapi) void, // 116
+    },
+    pub const iid = GUID{ .a = 0x7836d248, .b = 0x68cc, .c = 0x4df6, .d = .{ 0xb9, 0xe8, 0xde, 0x99, 0x1b, 0xf6, 0x2e, 0xb7 } };
+
+    pub fn fromTarget(rt: *HwndRenderTarget) ?*DeviceContext5 {
+        var out: ?*anyopaque = null;
+        if (!succeeded(rt.vtbl.unk.QueryInterface(rt, &iid, &out))) return null;
+        return @ptrCast(@alignCast(out));
+    }
+    /// Parses SVG from a COM IStream; `viewport` is the size the document lays out at.
+    pub fn createSvg(self: *DeviceContext5, stream: *anyopaque, viewport: SizeF) ?*SvgDocument {
+        var out: ?*SvgDocument = null;
+        if (!succeeded(self.vtbl.CreateSvgDocument(self, stream, viewport, &out))) return null;
+        return out;
+    }
+    pub fn drawSvg(self: *DeviceContext5, doc: *SvgDocument) void {
+        self.vtbl.DrawSvgDocument(self, doc);
+    }
+};
+
+pub const SizeF = extern struct { width: f32, height: f32 };
+
+pub const SvgDocument = extern struct { vtbl: *const IUnknownVtbl };
