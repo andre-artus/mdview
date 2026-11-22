@@ -77,7 +77,9 @@ pub const WM_SYSKEYDOWN = 0x0104;
 pub const WM_TIMER = 0x0113;
 pub const WM_VSCROLL = 0x0115;
 pub const WM_MOUSEMOVE = 0x0200;
+pub const WM_LBUTTONDOWN = 0x0201;
 pub const WM_LBUTTONUP = 0x0202;
+pub const WM_MOUSELEAVE = 0x02A3;
 pub const WM_MOUSEWHEEL = 0x020A;
 pub const WM_XBUTTONUP = 0x020C;
 pub const WM_DROPFILES = 0x0233;
@@ -165,6 +167,14 @@ pub extern "user32" fn GetDpiForWindow(HWND) callconv(.winapi) u32;
 pub extern "user32" fn SetWindowPos(HWND, ?HWND, i32, i32, i32, i32, u32) callconv(.winapi) BOOL;
 pub extern "user32" fn MessageBoxW(?HWND, WSTR, WSTR, u32) callconv(.winapi) i32;
 pub extern "user32" fn GetKeyState(i32) callconv(.winapi) i16;
+pub const TRACKMOUSEEVENT = extern struct {
+    cbSize: u32 = @sizeOf(TRACKMOUSEEVENT),
+    dwFlags: u32,
+    hwndTrack: HWND,
+    dwHoverTime: u32 = 0,
+};
+pub const TME_LEAVE = 0x2;
+pub extern "user32" fn TrackMouseEvent(*TRACKMOUSEEVENT) callconv(.winapi) BOOL;
 pub extern "user32" fn SetTimer(HWND, usize, u32, ?*anyopaque) callconv(.winapi) usize;
 pub extern "user32" fn KillTimer(HWND, usize) callconv(.winapi) BOOL;
 

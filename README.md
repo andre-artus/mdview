@@ -42,6 +42,7 @@ open with their default app, and you're asked first for programs and scripts. ht
 | `src/main.zig` | Window, message loop, scrolling, file loading, links, history, live reload |
 | `src/doc.zig` | md4c events → flat blocks with styled UTF-16 runs (no Windows deps, has tests) |
 | `src/view.zig` | Block layout with DirectWrite, painting with Direct2D, hit-testing |
+| `src/toolbar.zig` | Back/forward toolbar drawn with Direct2D (Segoe MDL2 icons) |
 | `src/theme.zig` | Colours (light/dark follows Windows) and typography |
 | `src/d2d.zig`, `src/win32.zig`, `src/md4c.zig` | Hand-written bindings: only what's used |
 | `src/shell.zig` | `--register` / `--unregister` |

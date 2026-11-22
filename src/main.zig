@@ -6,6 +6,7 @@ const d2d = @import("d2d.zig");
 const theme = @import("theme.zig");
 const dm = @import("doc.zig");
 const view = @import("view.zig");
+const toolbar = @import("toolbar.zig");
 const shell = @import("shell.zig");
 const L = w.L;
 
@@ -32,6 +33,8 @@ const App = struct {
     laid_w: f32 = -1, // width the current layout was built for (-1 = stale)
     scroll: f32 = 0,
     hover_link: ?u32 = null,
+    tb: toolbar.Toolbar = .{},
+    tracking_mouse: bool = false,
 
     path: [w.MAX_PATH_W]u16 = undefined, // NUL-terminated
     path_len: usize = 0,
@@ -109,6 +112,7 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
     mark("factories");
     app.res = .{ .dw = dw.?, .mono = pickMono(dw.?) };
     app.res.buildFormats();
+    app.tb.init(dw.?);
     app.dark = systemDark();
     mark("fonts");
 
@@ -212,6 +216,12 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             return 1;
         },
         w.WM_MOUSEMOVE => {
+            if (!app.tracking_mouse) {
+                var tme: w.TRACKMOUSEEVENT = .{ .dwFlags = w.TME_LEAVE, .hwndTrack = hwnd };
+                app.tracking_mouse = w.TrackMouseEvent(&tme) != 0;
+            }
+            const p = toDip(lp);
+            setToolbarHover(toolbar.Toolbar.hit(p.x, p.y, toolbarEnabled()));
             const link = linkAtCursor(lp);
             if (link != app.hover_link) {
                 app.hover_link = link;
@@ -223,7 +233,32 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             _ = w.SetCursor(w.LoadCursorW(null, if (app.hover_link != null) w.IDC_HAND else w.IDC_ARROW));
             return 1;
         },
+        w.WM_MOUSELEAVE => {
+            app.tracking_mouse = false;
+            app.tb.pressed = null;
+            setToolbarHover(null);
+            return 0;
+        },
+        w.WM_LBUTTONDOWN => {
+            const p = toDip(lp);
+            if (toolbar.Toolbar.hit(p.x, p.y, toolbarEnabled())) |b| {
+                app.tb.pressed = b;
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            }
+            return 0;
+        },
         w.WM_LBUTTONUP => {
+            const p = toDip(lp);
+            if (app.tb.pressed) |pressed| {
+                app.tb.pressed = null;
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                if (toolbar.Toolbar.hit(p.x, p.y, toolbarEnabled()) == pressed) {
+                    _ = navigate(if (pressed == .back) .back else .forward);
+                    // The enabled state may have changed under the cursor.
+                    setToolbarHover(toolbar.Toolbar.hit(p.x, p.y, toolbarEnabled()));
+                }
+                return 0;
+            }
             if (linkAtCursor(lp)) |link| followLink(link);
             return 0;
         },
@@ -270,7 +305,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
 
 fn onKey(vk: u32) bool {
     const ctrl = w.GetKeyState(w.VK_CONTROL) < 0;
-    const page = @max(lineStep(), app.client_h - 2 * lineStep());
+    const page = @max(lineStep(), app.client_h - chromeH() - 2 * lineStep());
     if (ctrl) {
         switch (vk) {
             w.VK_OEM_PLUS, w.VK_ADD => zoom(1.1),
@@ -350,6 +385,7 @@ fn paint() void {
     } else {
         paintMessage(rt, app.error_msg orelse "Drop a Markdown file here.\n\nRun  mdview.exe --register  to add mdview to Explorer's \"Open with\" menu.");
     }
+    app.tb.paint(rt, &app.res, app.client_w, toolbarEnabled());
     const hr_end = rt.endDraw();
     paint_ms = msSince(t_paint);
     if (trace and !app.first_paint) updateTitle();
@@ -371,7 +407,7 @@ fn paintMessage(rt: *d2d.HwndRenderTarget, msg: []const u8) void {
     const f = app.res.body orelse return;
     const lay = app.res.dw.createTextLayout(buf[0..@intCast(n)], f, @max(100, app.client_w - 2 * theme.margin)) orelse return;
     defer d2d.release(lay);
-    rt.drawText(theme.margin, theme.margin, lay, app.res.brush(.muted));
+    rt.drawText(theme.margin, toolbar.height + theme.margin, lay, app.res.brush(.muted));
 }
 
 const banner_pad: f32 = 10;
@@ -401,9 +437,11 @@ fn buildBanner() void {
 /// Fixed bar at the top of the window; the document scrolls underneath it.
 fn paintBanner(rt: *d2d.HwndRenderTarget) void {
     const lay = app.banner orelse return;
-    rt.fillRect(.{ .left = 0, .top = 0, .right = app.client_w, .bottom = app.banner_h }, app.res.brush(.warn_bg));
-    rt.fillRect(.{ .left = 0, .top = app.banner_h - 1, .right = app.client_w, .bottom = app.banner_h }, app.res.brush(.warn_fg));
-    rt.drawText(theme.margin, banner_pad, lay, app.res.brush(.text));
+    const top = toolbar.height;
+    const bottom = top + app.banner_h;
+    rt.fillRect(.{ .left = 0, .top = top, .right = app.client_w, .bottom = bottom }, app.res.brush(.warn_bg));
+    rt.fillRect(.{ .left = 0, .top = bottom - 1, .right = app.client_w, .bottom = bottom }, app.res.brush(.warn_fg));
+    rt.drawText(theme.margin, top + banner_pad, lay, app.res.brush(.text));
 }
 
 fn relayout() void {
@@ -414,13 +452,13 @@ fn relayout() void {
     const old_h = app.v.height;
     const t0 = qpc();
     buildBanner();
-    app.v.build(&app.res, d, app.client_w, app.banner_h);
+    app.v.build(&app.res, d, app.client_w, chromeH());
     app.layout_ms = msSince(t0);
     app.laid_w = app.client_w;
     // Keep roughly the same place when the width (and so the height) changes.
     if (old_h > 0 and app.v.height > 0 and old_h != app.v.height) app.scroll *= app.v.height / old_h;
     if (app.anchor_len > 0) {
-        if (d.findHeading(app.anchor[0..app.anchor_len])) |i| app.scroll = app.v.items[i].y - theme.margin / 2 - app.banner_h;
+        if (d.findHeading(app.anchor[0..app.anchor_len])) |i| app.scroll = app.v.items[i].y - theme.margin / 2 - chromeH();
         app.anchor_len = 0;
     }
     clampScroll();
@@ -462,7 +500,7 @@ fn updateScrollbar() void {
 }
 
 fn onScrollbar(code: u16) void {
-    const page = @max(lineStep(), app.client_h - 2 * lineStep());
+    const page = @max(lineStep(), app.client_h - chromeH() - 2 * lineStep());
     switch (code) {
         w.SB_LINEUP => scrollTo(app.scroll - lineStep()),
         w.SB_LINEDOWN => scrollTo(app.scroll + lineStep()),
@@ -582,6 +620,28 @@ fn setDialect(d: dm.Dialect) void {
     if (app.path_len > 0) _ = loadFile(app.path[0..app.path_len], true);
 }
 
+// ---------------------------------------------------------------- toolbar
+
+/// Height of the fixed UI above the document: toolbar plus warning bar.
+fn chromeH() f32 {
+    return toolbar.height + app.banner_h;
+}
+
+fn toolbarEnabled() toolbar.Enabled {
+    return .init(.{ .back = app.back.items.len > 0, .forward = app.forward.items.len > 0 });
+}
+
+fn setToolbarHover(b: ?toolbar.Button) void {
+    if (b == app.tb.hover) return;
+    app.tb.hover = b;
+    _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+}
+
+fn toDip(lp: w.LPARAM) struct { x: f32, y: f32 } {
+    const scale = 96 / app.dpi;
+    return .{ .x = @as(f32, @floatFromInt(w.xParam(lp))) * scale, .y = @as(f32, @floatFromInt(w.yParam(lp))) * scale };
+}
+
 // ---------------------------------------------------------------- links & history
 
 fn linkAtCursor(lp: w.LPARAM) ?u32 {
@@ -590,7 +650,7 @@ fn linkAtCursor(lp: w.LPARAM) ?u32 {
     const scale = 96 / app.dpi;
     const x = @as(f32, @floatFromInt(w.xParam(lp))) * scale;
     const cy = @as(f32, @floatFromInt(w.yParam(lp))) * scale;
-    if (cy < app.banner_h) return null; // over the warning bar
+    if (cy < chromeH()) return null; // over the toolbar / warning bar
     return app.v.linkAt(d, x, cy + app.scroll);
 }
 
@@ -603,7 +663,7 @@ fn followLink(index: u32) void {
     if (target[0] == '#') {
         if (d.findHeading(target[1..])) |i| {
             pushHistory();
-            scrollTo(app.v.items[i].y - theme.margin / 2 - app.banner_h);
+            scrollTo(app.v.items[i].y - theme.margin / 2 - chromeH());
         }
         return;
     }
