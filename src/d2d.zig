@@ -36,6 +36,25 @@ pub const Matrix3x2F = extern struct {
     pub fn translation(x: f32, y: f32) Matrix3x2F {
         return .{ .dx = x, .dy = y };
     }
+    pub fn scaling(x: f32, y: f32) Matrix3x2F {
+        return .{ .m11 = x, .m22 = y };
+    }
+    pub fn rotation(radians: f32) Matrix3x2F {
+        const c = @cos(radians);
+        const s = @sin(radians);
+        return .{ .m11 = c, .m12 = s, .m21 = -s, .m22 = c };
+    }
+    /// a then b (row vectors: p * a * b).
+    pub fn mul(a: Matrix3x2F, b: Matrix3x2F) Matrix3x2F {
+        return .{
+            .m11 = a.m11 * b.m11 + a.m12 * b.m21,
+            .m12 = a.m11 * b.m12 + a.m12 * b.m22,
+            .m21 = a.m21 * b.m11 + a.m22 * b.m21,
+            .m22 = a.m21 * b.m12 + a.m22 * b.m22,
+            .dx = a.dx * b.m11 + a.dy * b.m21 + b.dx,
+            .dy = a.dx * b.m12 + a.dy * b.m22 + b.dy,
+        };
+    }
 };
 pub const RenderTargetProperties = extern struct {
     type: u32 = 0,
@@ -66,9 +85,16 @@ pub const ANTIALIAS_MODE_ALIASED = 1;
 pub const Factory = extern struct {
     vtbl: *const extern struct {
         unk: IUnknownVtbl,
-        _p3: [11]Pad, // 3..13
+        _p3: [7]Pad, // 3..9
+        CreatePathGeometry: *const fn (Self, *?*PathGeometry) callconv(.winapi) HRESULT, // 10
+        _p11: [3]Pad, // 11..13
         CreateHwndRenderTarget: *const fn (Self, *const RenderTargetProperties, *const HwndRenderTargetProperties, *?*HwndRenderTarget) callconv(.winapi) HRESULT, // 14
     },
+    pub fn createPath(self: *Factory) ?*PathGeometry {
+        var out: ?*PathGeometry = null;
+        _ = self.vtbl.CreatePathGeometry(self, &out);
+        return out;
+    }
     pub const iid = GUID{ .a = 0x06152247, .b = 0x6f50, .c = 0x465a, .d = .{ 0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07 } };
 };
 
@@ -98,13 +124,16 @@ pub const HwndRenderTarget = extern struct {
         FillRectangle: *const fn (Self, *const RectF, *SolidColorBrush) callconv(.winapi) void, // 17
         DrawRoundedRectangle: *const fn (Self, *const RoundedRect, *SolidColorBrush, f32, ?*anyopaque) callconv(.winapi) void, // 18
         FillRoundedRectangle: *const fn (Self, *const RoundedRect, *SolidColorBrush) callconv(.winapi) void, // 19
-        _p20: [6]Pad, // 20..25
+        _p20: [3]Pad, // 20..22
+        FillGeometry: *const fn (Self, *PathGeometry, *SolidColorBrush, ?*anyopaque) callconv(.winapi) void, // 23
+        _p24: [2]Pad, // 24..25
         DrawBitmap: *const fn (Self, *Bitmap, ?*const RectF, f32, u32, ?*const RectF) callconv(.winapi) void, // 26
         _p27: Pad, // 27 DrawText
         DrawTextLayout: *const fn (Self, Point2F, *TextLayout, *SolidColorBrush, u32) callconv(.winapi) void, // 28
         _p29: Pad, // 29
         SetTransform: *const fn (Self, *const Matrix3x2F) callconv(.winapi) void, // 30
-        _p31: [14]Pad, // 31..44
+        GetTransform: *const fn (Self, *Matrix3x2F) callconv(.winapi) void, // 31
+        _p32: [13]Pad, // 32..44
         PushAxisAlignedClip: *const fn (Self, *const RectF, u32) callconv(.winapi) void, // 45
         PopAxisAlignedClip: *const fn (Self) callconv(.winapi) void, // 46
         Clear: *const fn (Self, ?*const ColorF) callconv(.winapi) void, // 47
@@ -145,6 +174,17 @@ pub const HwndRenderTarget = extern struct {
     pub fn drawText(self: *HwndRenderTarget, x: f32, y: f32, layout: *TextLayout, b: *SolidColorBrush) void {
         self.vtbl.DrawTextLayout(self, .{ .x = x, .y = y }, layout, b, DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
     }
+    pub fn fillGeometry(self: *HwndRenderTarget, g: *PathGeometry, b: *SolidColorBrush) void {
+        self.vtbl.FillGeometry(self, g, b, null);
+    }
+    pub fn drawRect(self: *HwndRenderTarget, r: RectF, b: *SolidColorBrush, width: f32) void {
+        self.vtbl.DrawRectangle(self, &r, b, width, null);
+    }
+    pub fn getTransform(self: *HwndRenderTarget) Matrix3x2F {
+        var m: Matrix3x2F = .{};
+        self.vtbl.GetTransform(self, &m);
+        return m;
+    }
     pub fn setTransform(self: *HwndRenderTarget, m: Matrix3x2F) void {
         self.vtbl.SetTransform(self, &m);
     }
@@ -171,6 +211,41 @@ pub const HwndRenderTarget = extern struct {
     }
 };
 
+pub const FILL_MODE_WINDING = 1;
+pub const FIGURE_BEGIN_FILLED = 0;
+pub const FIGURE_END_OPEN = 0;
+pub const FIGURE_END_CLOSED = 1;
+pub const BezierSegment = extern struct { p1: Point2F, p2: Point2F, p3: Point2F };
+pub const QuadraticBezierSegment = extern struct { p1: Point2F, p2: Point2F };
+
+pub const PathGeometry = extern struct {
+    vtbl: *const extern struct {
+        unk: IUnknownVtbl,
+        _p3: [14]Pad, // 3..16 (resource + geometry methods)
+        Open: *const fn (Self, *?*GeometrySink) callconv(.winapi) HRESULT, // 17
+    },
+    pub fn open(self: *PathGeometry) ?*GeometrySink {
+        var out: ?*GeometrySink = null;
+        _ = self.vtbl.Open(self, &out);
+        return out;
+    }
+};
+
+pub const GeometrySink = extern struct {
+    vtbl: *const extern struct {
+        unk: IUnknownVtbl,
+        SetFillMode: *const fn (Self, u32) callconv(.winapi) void, // 3
+        _p4: Pad, // 4 SetSegmentFlags
+        BeginFigure: *const fn (Self, Point2F, u32) callconv(.winapi) void, // 5
+        _p6: [2]Pad, // 6..7 AddLines, AddBeziers
+        EndFigure: *const fn (Self, u32) callconv(.winapi) void, // 8
+        Close: *const fn (Self) callconv(.winapi) HRESULT, // 9
+        AddLine: *const fn (Self, Point2F) callconv(.winapi) void, // 10
+        AddBezier: *const fn (Self, *const BezierSegment) callconv(.winapi) void, // 11
+        AddQuadraticBezier: *const fn (Self, *const QuadraticBezierSegment) callconv(.winapi) void, // 12
+    },
+};
+
 // ---------------------------------------------------------------- DirectWrite
 pub const FONT_WEIGHT_NORMAL = 400;
 pub const FONT_WEIGHT_SEMIBOLD = 600;
@@ -186,6 +261,31 @@ pub const WORD_WRAPPING_NO_WRAP = 1;
 pub const LINE_SPACING_METHOD_UNIFORM = 1;
 
 pub const TextRange = extern struct { start: u32, length: u32 };
+pub const LineMetrics = extern struct {
+    length: u32,
+    trailing_whitespace_length: u32,
+    newline_length: u32,
+    height: f32,
+    baseline: f32,
+    is_trimmed: BOOL,
+};
+
+/// IDWriteInlineObject, implemented in Zig: an object (e.g. a formula) that sits in the
+/// text flow. DirectWrite asks for its metrics during layout and calls Draw when painting.
+pub const InlineObject = extern struct {
+    vtbl: *const Vtbl,
+    pub const Vtbl = extern struct {
+        unk: IUnknownVtbl,
+        Draw: *const fn (*InlineObject, ?*anyopaque, ?*anyopaque, f32, f32, BOOL, BOOL, ?*anyopaque) callconv(.winapi) HRESULT,
+        GetMetrics: *const fn (*InlineObject, *InlineObjectMetrics) callconv(.winapi) HRESULT,
+        GetOverhangMetrics: *const fn (*InlineObject, *OverhangMetrics) callconv(.winapi) HRESULT,
+        GetBreakConditions: *const fn (*InlineObject, *u32, *u32) callconv(.winapi) HRESULT,
+    };
+    pub const iid = GUID{ .a = 0x8339FDE3, .b = 0x106F, .c = 0x47ab, .d = .{ 0x83, 0x73, 0x1C, 0x62, 0x95, 0xEB, 0x10, 0xB3 } };
+};
+pub const InlineObjectMetrics = extern struct { width: f32, height: f32, baseline: f32, supports_sideways: BOOL };
+pub const OverhangMetrics = extern struct { left: f32, top: f32, right: f32, bottom: f32 };
+pub const IID_IUnknown = GUID{ .a = 0, .b = 0, .c = 0, .d = .{ 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
 pub const TextMetrics = extern struct {
     left: f32,
     top: f32,
@@ -265,8 +365,41 @@ const TextFormatVtbl = extern struct {
     _p11: [17]Pad, // 11..27
 };
 
+pub const LINE_SPACING_METHOD_PROPORTIONAL = 2;
+pub const LineSpacing = extern struct {
+    method: u32,
+    height: f32,
+    baseline: f32,
+    leading_before: f32,
+    font_line_gap_usage: u32 = 0,
+};
+
+/// IDWriteTextFormat2 (Windows 10): line spacing with a struct (needed for proportional spacing).
+const TextFormat2 = extern struct {
+    vtbl: *const extern struct {
+        fmt: TextFormatVtbl, // 0..27
+        _p28: [8]Pad, // 28..35 (IDWriteTextFormat1)
+        SetLineSpacing: *const fn (Self, *const LineSpacing) callconv(.winapi) HRESULT, // 36
+    },
+    const iid = GUID{ .a = 0xF67E0EDD, .b = 0x9E3D, .c = 0x4ECC, .d = .{ 0x8C, 0x32, 0x41, 0x83, 0x25, 0x3D, 0xFE, 0x70 } };
+};
+
 pub const TextFormat = extern struct {
     vtbl: *const TextFormatVtbl,
+    /// Proportional line spacing: lines grow with tall content (inline formulas), unlike
+    /// uniform spacing. Returns false if IDWriteTextFormat2 isn't available.
+    pub fn setProportionalSpacing(self: *TextFormat, factor: f32) bool {
+        var f2: ?*anyopaque = null;
+        if (!succeeded(self.vtbl.unk.QueryInterface(self, &TextFormat2.iid, &f2))) return false;
+        const fmt2: *TextFormat2 = @ptrCast(@alignCast(f2.?));
+        defer release(fmt2);
+        return succeeded(fmt2.vtbl.SetLineSpacing(fmt2, &.{
+            .method = LINE_SPACING_METHOD_PROPORTIONAL,
+            .height = factor,
+            .baseline = factor,
+            .leading_before = 0,
+        }));
+    }
     pub fn setAlignment(self: *TextFormat, a: u32) void {
         _ = self.vtbl.SetTextAlignment(self, a);
     }
@@ -295,7 +428,9 @@ pub const TextLayout = extern struct {
         SetUnderline: *const fn (Self, BOOL, TextRange) callconv(.winapi) HRESULT, // 36
         SetStrikethrough: *const fn (Self, BOOL, TextRange) callconv(.winapi) HRESULT, // 37
         SetDrawingEffect: *const fn (Self, ?*anyopaque, TextRange) callconv(.winapi) HRESULT, // 38
-        _p39: [21]Pad, // 39..59
+        SetInlineObject: *const fn (Self, ?*InlineObject, TextRange) callconv(.winapi) HRESULT, // 39
+        _p40: [19]Pad, // 40..58
+        GetLineMetrics: *const fn (Self, ?[*]LineMetrics, u32, *u32) callconv(.winapi) HRESULT, // 59
         GetMetrics: *const fn (Self, *TextMetrics) callconv(.winapi) HRESULT, // 60
         _p61: [2]Pad, // 61..62
         DetermineMinWidth: *const fn (Self, *f32) callconv(.winapi) HRESULT, // 63
@@ -330,6 +465,16 @@ pub const TextLayout = extern struct {
     }
     pub fn setBrush(self: *TextLayout, brush: *SolidColorBrush, r: TextRange) void {
         _ = self.vtbl.SetDrawingEffect(self, brush, r);
+    }
+    pub fn setInline(self: *TextLayout, obj: *InlineObject, r: TextRange) void {
+        _ = self.vtbl.SetInlineObject(self, obj, r);
+    }
+    /// Baseline of the first line (distance from the top).
+    pub fn firstBaseline(self: *TextLayout) f32 {
+        var lm: [1]LineMetrics = undefined;
+        var n: u32 = 0;
+        _ = self.vtbl.GetLineMetrics(self, &lm, 1, &n);
+        return if (n > 0) lm[0].baseline else 0;
     }
     pub fn metrics(self: *TextLayout) TextMetrics {
         var m: TextMetrics = undefined;

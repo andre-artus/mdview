@@ -86,6 +86,8 @@ pub const body_size: f32 = 16;
 pub const line_height: f32 = 1.5; // multiple of font size
 pub const code_scale: f32 = 0.875;
 pub const heading_scale = [6]f32{ 2.0, 1.5, 1.25, 1.0, 0.875, 0.85 };
+/// Formulas relative to the surrounding text (Latin Modern looks small next to Segoe UI).
+pub const math_scale: f32 = 1.1;
 
 pub const max_width: f32 = 880;
 pub const margin: f32 = 32;

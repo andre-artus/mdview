@@ -22,6 +22,25 @@ pub fn build(b: *std.Build) void {
         mod.linkSystemLibrary(lib, .{});
     }
 
+    // MicroTeX (openmath branch) for LaTeX math: built from source with its C wrapper,
+    // glyphs drawn from outlines stored in the font's .clm2 file (no font loading).
+    // Vendored in third_party/microtex (see VERSION.md there).
+    mod.link_libcpp = true;
+    mod.addIncludePath(b.path("third_party/microtex/lib"));
+    mod.addIncludePath(b.path("cpp")); // microtexconfig.h
+    const mtx_flags = &[_][]const u8{
+        "-std=c++20",
+        "-DHAVE_CWRAPPER",
+        "-DGLYPH_RENDER_TYPE=1", // path only
+        "-D_HAS_STD_BYTE=1",
+        "-fno-sanitize=undefined", // its byte buffer writes unaligned values on purpose
+        "-Wno-everything",
+    };
+    mod.addCSourceFiles(.{ .root = b.path("third_party/microtex/lib"), .files = microtex_sources, .flags = mtx_flags });
+    mod.addCSourceFiles(.{ .root = b.path("cpp"), .files = &.{"math_shim.cpp"}, .flags = mtx_flags });
+    // The math font: Latin Modern Math metrics + glyph outlines (GUST Font License).
+    mod.addAnonymousImport("math-font.clm2", .{ .root_source_file = b.path("third_party/microtex/lm-math/latinmodern-math.clm2") });
+
     const exe = b.addExecutable(.{
         .name = "mdview",
         .root_module = mod,
@@ -52,3 +71,24 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = test_mod });
     b.step("test", "Run parser tests").dependOn(&b.addRunArtifact(tests).step);
 }
+
+const microtex_sources = &[_][]const u8{
+    "atom/atom.cpp",          "atom/atom_accent.cpp",   "atom/atom_basic.cpp",    "atom/atom_box.cpp",
+    "atom/atom_char.cpp",     "atom/atom_delim.cpp",    "atom/atom_fence.cpp",    "atom/atom_font.cpp",
+    "atom/atom_frac.cpp",     "atom/atom_matrix.cpp",   "atom/atom_misc.cpp",     "atom/atom_operator.cpp",
+    "atom/atom_root.cpp",     "atom/atom_row.cpp",      "atom/atom_scripts.cpp",  "atom/atom_sideset.cpp",
+    "atom/atom_space.cpp",    "atom/atom_stack.cpp",    "atom/atom_text.cpp",     "atom/atom_vrow.cpp",
+    "atom/atom_zstack.cpp",   "atom/colors_def.cpp",    "box/box.cpp",            "box/box_factory.cpp",
+    "box/box_group.cpp",      "box/box_single.cpp",     "core/debug_config.cpp",  "core/formula.cpp",
+    "core/formula_def.cpp",   "core/glue.cpp",          "core/localized_num.cpp", "core/parser.cpp",
+    "core/split.cpp",         "env/env.cpp",            "env/units.cpp",          "graphic/font_style.cpp",
+    "graphic/graphic.cpp",    "graphic/graphic_basic.cpp", "macro/macro.cpp",     "macro/macro_accent.cpp",
+    "macro/macro_colors.cpp", "macro/macro_def.cpp",    "macro/macro_delims.cpp", "macro/macro_fonts.cpp",
+    "macro/macro_frac.cpp",   "macro/macro_misc.cpp",   "macro/macro_scripts.cpp", "macro/macro_space.cpp",
+    "macro/macro_styles.cpp", "microtex.cpp",           "otf/clm.cpp",            "otf/fontsense.cpp",
+    "otf/glyph.cpp",          "otf/otf.cpp",            "otf/path.cpp",           "render/builder.cpp",
+    "render/render.cpp",      "unimath/font_src.cpp",   "unimath/math_type.cpp",  "unimath/uni_char.cpp",
+    "unimath/uni_font.cpp",   "unimath/uni_symbol.cpp", "utils/string_utils.cpp", "utils/utf.cpp",
+    "utils/utils.cpp",        "wrapper/byte_seq.cpp",   "wrapper/callback.cpp",   "wrapper/cwrapper.cpp",
+    "wrapper/graphic_wrapper.cpp",
+};

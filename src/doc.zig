@@ -15,7 +15,8 @@ pub const Style = packed struct(u16) {
     math: bool = false,
     image: bool = false,
     icon: bool = false, // decoration (e.g. the "leaves mdview" arrow), not document text
-    _pad: u7 = 0,
+    display: bool = false, // with `math`: $$...$$ (display style)
+    _pad: u6 = 0,
 
     fn eql(a: Style, b: Style) bool {
         return @as(u16, @bitCast(a)) == @as(u16, @bitCast(b));
@@ -329,6 +330,8 @@ const Open = struct {
     html: bool = false,
     img_start: u32 = 0,
     img_only: bool = true, // nothing but images (and whitespace) so far
+    math_only: bool = true, // nothing but display math (and whitespace) so far
+    ndisplay: u32 = 0, // $$...$$ spans in this block
 };
 
 const Builder = struct {
@@ -364,6 +367,7 @@ const Builder = struct {
     math: u16 = 0,
     image: u16 = 0,
     icon: u16 = 0,
+    display: u16 = 0,
     link: u32 = no_link,
     link_stack: [16]u32 = undefined,
     nlink: u8 = 0,
@@ -387,6 +391,7 @@ const Builder = struct {
             .math = b.math > 0,
             .image = b.image > 0,
             .icon = b.icon > 0,
+            .display = b.display > 0,
         };
     }
 
@@ -591,7 +596,9 @@ const Builder = struct {
         }
         const nimg: u32 = @as(u32, @intCast(b.doc.images.items.len)) - o.img_start;
         const images_only = o.kind == .paragraph and !o.html and nimg > 0 and o.img_only;
-        var blk = b.newBlock(if (images_only) .images else o.kind);
+        // A paragraph that is just one $$...$$ is a display-math block (like a ```math fence).
+        const math_only = o.kind == .paragraph and !o.html and o.ndisplay == 1 and o.math_only;
+        var blk = b.newBlock(if (images_only) .images else if (math_only) .math else o.kind);
         if (images_only) blk.images = .{ .start = o.img_start, .len = nimg };
         blk.level = o.level;
         blk.text = .{ .start = o.text_start, .len = end - o.text_start };
@@ -642,7 +649,12 @@ const Builder = struct {
             .code => b.code += 1,
             .del => b.strike += 1,
             .u => b.underline += 1,
-            .latexmath, .latexmath_display => b.math += 1,
+            .latexmath => b.math += 1,
+            .latexmath_display => {
+                b.math += 1;
+                b.display += 1;
+                if (b.open) |*o| o.ndisplay += 1;
+            },
             .a => {
                 const d: *const md.ADetail = @ptrCast(@alignCast(detail.?));
                 try b.pushLink(d.href.slice(), false, d.is_autolink != 0);
@@ -676,7 +688,11 @@ const Builder = struct {
             .code => b.code -|= 1,
             .del => b.strike -|= 1,
             .u => b.underline -|= 1,
-            .latexmath, .latexmath_display => b.math -|= 1,
+            .latexmath => b.math -|= 1,
+            .latexmath_display => {
+                b.math -|= 1;
+                b.display -|= 1;
+            },
             .a, .wikilink => {
                 // Mark links that leave mdview with a trailing arrow (part of the link,
                 // so it is clickable). Bare URLs already show where they go.
@@ -752,14 +768,18 @@ const Builder = struct {
 
     fn addRun(b: *Builder, start: u32, len: u32) !void {
         if (len == 0) return;
-        // Any visible text outside images (decorations aside) means this isn't an image-only paragraph.
-        if (b.image == 0 and b.icon == 0) if (b.open) |*o| if (o.img_only) {
-            for (b.doc.text.items[start..][0..len]) |c| {
+        // Visible text outside images / display math (decorations aside) means the paragraph
+        // isn't image-only / math-only.
+        if (b.icon == 0) if (b.open) |*o| {
+            const outside_img = b.image == 0 and o.img_only;
+            const outside_math = !(b.math > 0 and b.display > 0) and o.math_only;
+            if (outside_img or outside_math) for (b.doc.text.items[start..][0..len]) |c| {
                 if (c != ' ' and c != 0x09 and c != 0x2028) {
-                    o.img_only = false;
+                    if (outside_img) o.img_only = false;
+                    if (outside_math) o.math_only = false;
                     break;
                 }
-            }
+            };
         };
         const st = b.style();
         const runs = &b.doc.runs;
@@ -1098,4 +1118,23 @@ test "image-only paragraphs become image blocks" {
     try std.testing.expectEqualStrings("https://example.org/full", d.links.items[thumb.link].target);
     // Inline image among text stays a paragraph.
     try std.testing.expectEqual(Kind.paragraph, blocks[3].kind);
+}
+
+test "math: inline spans, display spans and display-only paragraphs" {
+    const src = "Euler: $e^{i\\pi}+1=0$ and $$x^2$$ inline.\n\n$$\\int_0^1 x\\,dx$$\n\n```math\n\\sum_k k\n```\n";
+    const d = try parse(std.testing.allocator, src, .github);
+    defer d.deinit();
+    const blocks = d.blocks.items;
+    try std.testing.expectEqual(@as(usize, 3), blocks.len);
+    try std.testing.expectEqual(Kind.paragraph, blocks[0].kind);
+    var inline_math: usize = 0;
+    var display_math: usize = 0;
+    for (d.runsOf(blocks[0].runs)) |r| {
+        if (r.style.math and !r.style.display) inline_math += 1;
+        if (r.style.math and r.style.display) display_math += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), inline_math);
+    try std.testing.expectEqual(@as(usize, 1), display_math);
+    try std.testing.expectEqual(Kind.math, blocks[1].kind);
+    try std.testing.expectEqual(Kind.math, blocks[2].kind);
 }

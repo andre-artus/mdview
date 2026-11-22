@@ -9,6 +9,7 @@ const view = @import("view.zig");
 const toolbar = @import("toolbar.zig");
 const tocm = @import("toc.zig");
 const images = @import("images.zig");
+const math = @import("math.zig");
 const shell = @import("shell.zig");
 const L = w.L;
 
@@ -121,6 +122,7 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
     mark("factories");
     app.res = .{ .dw = dw.?, .mono = pickMono(dw.?) };
     app.res.buildFormats();
+    math.setup(app.d2f, dw.?, app.res.mono); // MicroTeX itself starts on the first formula
     app.tb.init(dw.?);
     app.toc.init(dw.?);
     app.toc_open = loadTocSetting();

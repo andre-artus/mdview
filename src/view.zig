@@ -6,6 +6,7 @@ const d2d = @import("d2d.zig");
 const theme = @import("theme.zig");
 const dm = @import("doc.zig");
 const images = @import("images.zig");
+const math = @import("math.zig");
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
 const TextLayout = d2d.TextLayout;
@@ -22,7 +23,11 @@ pub const Res = struct {
     code: ?*TextFormat = null,
     math: ?*TextFormat = null,
     heads: [6]?*TextFormat = @splat(null),
+    /// Like `body`, but proportional line spacing so lines with tall inline formulas grow.
+    body_math: ?*TextFormat = null,
     brushes: [std.enums.values(Ink).len]?*d2d.SolidColorBrush = @splat(null),
+    scratch: ?*d2d.SolidColorBrush = null, // recoloured freely (formulas)
+    palette: *const theme.Palette = &theme.light,
 
     pub fn size(r: *const Res) f32 {
         return theme.body_size * r.zoom;
@@ -51,12 +56,17 @@ pub const Res = struct {
         if (r.code) |c| c.setTabStop(cs * 0.6 * 4);
         r.math = r.format(theme.math_font, d2d.FONT_WEIGHT_NORMAL, s * 1.15, 1.45);
         if (r.math) |m| m.setAlignment(d2d.TEXT_ALIGNMENT_CENTER);
+        r.body_math = r.dw.createTextFormat(theme.body_font, d2d.FONT_WEIGHT_NORMAL, d2d.FONT_STYLE_NORMAL, s);
+        if (r.body_math) |bm| {
+            // Same 1.5 line height as `body` for ordinary lines (Segoe UI's natural line is 1.33 em).
+            if (!bm.setProportionalSpacing(theme.line_height / 1.3301)) bm.setLineSpacing(s * theme.line_height, s * theme.line_height * 0.8);
+        }
         for (&r.heads, theme.heading_scale) |*h, scale| {
             h.* = r.format(theme.body_font, d2d.FONT_WEIGHT_SEMIBOLD, s * scale, 1.25);
         }
     }
     pub fn releaseFormats(r: *Res) void {
-        for ([_]*?*TextFormat{ &r.body, &r.marker, &r.code, &r.math }) |p| {
+        for ([_]*?*TextFormat{ &r.body, &r.marker, &r.code, &r.math, &r.body_math }) |p| {
             if (p.*) |f| d2d.release(f);
             p.* = null;
         }
@@ -69,12 +79,17 @@ pub const Res = struct {
     pub fn createBrushes(r: *Res, rt: *d2d.HwndRenderTarget, pal: *const theme.Palette) void {
         r.releaseBrushes();
         for (std.enums.values(Ink), 0..) |ink, i| r.brushes[i] = rt.createBrush(pal.get(ink));
+        r.scratch = rt.createBrush(pal.get(.text));
+        r.palette = pal;
     }
     /// Theme switch: recolour in place, so existing layouts stay valid.
     pub fn setPalette(r: *Res, pal: *const theme.Palette) void {
         for (std.enums.values(Ink), 0..) |ink, i| if (r.brushes[i]) |b| b.setColor(pal.get(ink));
+        r.palette = pal;
     }
     pub fn releaseBrushes(r: *Res) void {
+        if (r.scratch) |b| d2d.release(b);
+        r.scratch = null;
         for (&r.brushes) |*b| {
             if (b.*) |x| d2d.release(x);
             b.* = null;
@@ -109,6 +124,9 @@ const Item = struct {
     marker: ?*TextLayout = null,
     table: ?*Table = null,
     boxes: []ImgBox = &.{},
+    formula: ?*math.Formula = null, // display math block
+    fx: f32 = 0, // formula top-left
+    fy: f32 = 0,
 };
 
 pub const View = struct {
@@ -133,6 +151,8 @@ pub const View = struct {
     /// `top`: space reserved above the document (e.g. for the warning bar).
     pub fn build(v: *View, res: *Res, doc: *const dm.Doc, imgs: *const images.Store, width: f32, top: f32) void {
         v.release();
+        math.beginBuild();
+        defer math.endBuild(); // frees formulas this layout no longer uses
         const a = v.arena.allocator();
         const blocks = doc.blocks.items;
         v.items = a.alloc(Item, blocks.len) catch return;
@@ -161,13 +181,26 @@ pub const View = struct {
                     const fmt = res.heads[b.level -| 1];
                     it.text = makeText(res, doc, b.text, b.runs, fmt, it.w, s * theme.heading_scale[b.level -| 1]);
                 },
-                .code, .math => {
+                .math => if (math.get(doc.slice(b.text), s * theme.math_scale, true)) |f| {
+                    // Display math: centred, with some air above and below.
+                    const pad = 0.4 * s;
+                    it.formula = f;
+                    it.h = f.height() + 2 * pad;
+                    it.fx = it.x + @max(0, (it.w - f.width) / 2);
+                    it.fy = y + pad;
+                } else {
+                    // MicroTeX couldn't parse it: show the source, marked as an error.
                     const pad = theme.code_pad * res.zoom;
                     it.tx = it.x + pad;
                     it.ty = y + pad;
-                    const fmt = if (b.kind == .code) res.code else res.math;
-                    it.text = makeText(res, doc, b.text, b.runs, fmt, it.w - 2 * pad, s);
-                    if (b.kind == .math) if (it.text) |t| t.setBrush(res.brush(.math), .{ .start = 0, .length = b.text.len });
+                    it.text = makeText(res, doc, b.text, .{}, res.code, it.w - 2 * pad, s);
+                    if (it.text) |t| t.setBrush(res.brush(.link_broken), .{ .start = 0, .length = b.text.len });
+                },
+                .code => {
+                    const pad = theme.code_pad * res.zoom;
+                    it.tx = it.x + pad;
+                    it.ty = y + pad;
+                    it.text = makeText(res, doc, b.text, b.runs, res.code, it.w - 2 * pad, s);
                 },
                 .hr => it.h = 2,
                 .table => layoutTable(res, doc, b, it, a),
@@ -241,6 +274,8 @@ pub const View = struct {
     /// `x_off`: where the content area starts (right of the TOC panel, if open).
     pub fn paint(v: *const View, rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, imgs: *const images.Store, x_off: f32, scroll: f32, view_h: f32) void {
         rt.setTransform(.translation(x_off, -scroll));
+        math.paint_ctx = .{ .rt = rt, .brush = res.scratch.?, .fg = res.palette.get(.text) };
+        defer math.paint_ctx = null;
         const top = scroll - 8;
         const bottom = scroll + view_h + 8;
         const s = res.size();
@@ -271,10 +306,17 @@ pub const View = struct {
 
             if (it.marker) |m| rt.drawText(it.x - theme.indent * res.zoom, it.y + markerShift(b, it, res), m, res.brush(.muted));
 
-            const fg: Ink = if (b.quote > 0) .muted else .text;
+            const fg: Ink = if (b.quote > 0) .muted else if (b.kind == .heading) .heading else .text;
+            math.paint_ctx.?.fg = res.palette.get(fg); // inline formulas take the block's text colour
             switch (b.kind) {
                 .hr => rt.fillRect(.{ .left = it.x, .top = it.y, .right = it.x + it.w, .bottom = it.y + 2 }, res.brush(.rule)),
-                .code, .math => {
+                .math => if (it.formula) |f| {
+                    math.draw(f, rt, d2d.Matrix3x2F.mul(.translation(it.fx, it.fy), rt.getTransform()), res.scratch.?, res.palette.get(fg));
+                } else {
+                    rt.fillRoundedRect(.{ .left = it.x, .top = it.y, .right = it.x + it.w, .bottom = it.y + it.h }, theme.radius, res.brush(.code_bg));
+                    if (it.text) |t| rt.drawText(it.tx, it.ty, t, res.brush(.code));
+                },
+                .code => {
                     rt.fillRoundedRect(.{ .left = it.x, .top = it.y, .right = it.x + it.w, .bottom = it.y + it.h }, theme.radius, res.brush(.code_bg));
                     if (it.text) |t| rt.drawText(it.tx, it.ty, t, res.brush(.code));
                 },
@@ -342,7 +384,12 @@ fn paintTable(rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, b:
 }
 
 fn makeText(res: *Res, doc: *const dm.Doc, text: dm.Span, runs: dm.Span, fmt: ?*TextFormat, width: f32, base_size: f32) ?*TextLayout {
-    const f = fmt orelse return null;
+    var f = fmt orelse return null;
+    // Body text with inline math uses proportional line spacing, so tall formulas get room.
+    if (f == res.body) for (doc.runsOf(runs)) |r| if (r.style.math) {
+        f = res.body_math orelse f;
+        break;
+    };
     const lay = res.dw.createTextLayout(doc.slice(text), f, @max(width, 1)) orelse return null;
     for (doc.runsOf(runs)) |r| {
         if (r.len == 0) continue;
@@ -357,8 +404,14 @@ fn makeText(res: *Res, doc: *const dm.Doc, text: dm.Span, runs: dm.Span, fmt: ?*
             lay.setBrush(res.brush(.code), range);
         }
         if (r.style.math) {
-            lay.setFamily(theme.math_font, range);
-            lay.setBrush(res.brush(.math), range);
+            if (math.get(doc.text.items[r.start..][0..r.len], base_size * theme.math_scale, r.style.display)) |formula| {
+                lay.setInline(&formula.obj, range);
+            } else {
+                // Not valid LaTeX (for MicroTeX): show the source, marked as an error.
+                lay.setFamily(res.mono, range);
+                lay.setSize(base_size * theme.code_scale, range);
+                lay.setBrush(res.brush(.link_broken), range);
+            }
         }
         if (r.style.link and r.link != dm.no_link) {
             const l = doc.links.items[r.link];

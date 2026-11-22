@@ -1,7 +1,8 @@
 # mdview
 
-A small, fast, native Markdown viewer for Windows: Zig + Win32 + Direct2D/DirectWrite + [md4c](https://github.com/mity/md4c).
-No web view, no runtime; about 230 KB in a ReleaseSmall build.
+A small, fast, native Markdown viewer for Windows: Zig + Win32 + Direct2D/DirectWrite + [md4c](https://github.com/mity/md4c),
+with LaTeX math by [MicroTeX](https://github.com/NanoMichael/MicroTeX). No web view, no runtime; about 2.4 MB in a
+ReleaseSmall build (1.3 MB of that is the embedded math font).
 
 ## Build
 
@@ -11,7 +12,8 @@ zig build test                         # parser tests
 zig build run -- samples\sample.md
 ```
 
-Requires Zig 0.17.1. md4c is fetched by the build (see `build.zig.zon`). MSVC is not needed.
+Requires Zig 0.17.1. md4c is fetched by the build (see `build.zig.zon`); MicroTeX is vendored in `third_party/microtex`
+(see `VERSION.md` there) and compiled with Zig's bundled C++ toolchain. MSVC is not needed.
 
 ## Use
 
@@ -47,6 +49,11 @@ Sizes are read when the document loads; pixels are decoded on a background threa
 and kept across live reloads. Missing and remote images show their alt text in a box. Images in the middle of a sentence
 still show as `[alt]` text.
 
+Math: `$...$` inline (sits in the text; lines with tall formulas grow), `$$...$$` on its own line and ```` ```math ````
+blocks are centred display formulas. Rendered by MicroTeX with the Latin Modern Math font, glyph outlines drawn as
+cached Direct2D geometries. Formulas MicroTeX can't parse show their source in red. MicroTeX quirks: use `\textcolor`
+(it ignores `\color` outside arrays) with `#RRGGBB` colours, and `\lim` puts its limits beside it, not below.
+
 ## Layout
 
 | File | What |
@@ -55,6 +62,7 @@ still show as `[alt]` text.
 | `src/doc.zig` | md4c events → flat blocks with styled UTF-16 runs (no Windows deps, has tests) |
 | `src/view.zig` | Block layout with DirectWrite, painting with Direct2D, hit-testing |
 | `src/images.zig`, `src/wic.zig` | Image cache, background decoding (WIC), EXIF orientation |
+| `src/math.zig`, `cpp/math_shim.cpp` | LaTeX math: MicroTeX glue, drawing-command compiler, inline objects |
 | `src/toc.zig` | Table of contents sidebar: headings, current-section highlight |
 | `src/toolbar.zig` | Back/forward toolbar drawn with Direct2D (Segoe MDL2 icons) |
 | `src/theme.zig` | Colours (light/dark follows Windows) and typography |
@@ -62,6 +70,9 @@ still show as `[alt]` text.
 | `src/shell.zig` | `--register` / `--unregister` |
 
 ## Notes
+
+- Licences: md4c (MIT), MicroTeX (MIT, `third_party/microtex/LICENSE`), Latin Modern Math (GUST Font License,
+  `third_party/microtex/lm-math/README`).
 
 - **Software rendering by default.** Creating a GPU device loads the graphics driver, which took about 250 ms on first paint
   on the dev machine. The D2D software rasterizer paints a full 1900×1050 frame in about 3–4 ms, so it reaches the
@@ -71,7 +82,6 @@ still show as `[alt]` text.
 
 ## Next
 
-- [ ] Math with MicroTeX (needs a Direct2D graphics backend for it; Cambria Math ships with Windows)
 - [ ] SVG images (via `ID2D1SvgDocument`); images inline in text (DirectWrite inline objects)
 - [ ] Text selection + copy, Ctrl+F
 - [ ] Footnotes, GitHub alerts (`> [!NOTE]`), Obsidian callouts (md4c lacks these)
