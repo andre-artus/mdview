@@ -131,6 +131,8 @@ pub const VK_OEM_MINUS = 0xBD;
 pub const VK_ADD = 0x6B;
 pub const VK_SUBTRACT = 0x6D;
 pub const MK_CONTROL = 0x8;
+pub const MK_SHIFT = 0x4;
+pub const WM_MOUSEHWHEEL = 0x020E;
 
 pub const SWP_NOZORDER = 0x4;
 pub const SWP_NOACTIVATE = 0x10;

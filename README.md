@@ -74,6 +74,11 @@ are typeset, `tikzpicture` shows a "not shown" note, `tcolorbox` becomes a callo
 Callouts: GitHub alerts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`) and Obsidian callouts
 (`> [!example] Custom title`, any type) are drawn as boxes; titles keep their formatting and inline math.
 
+Wide content: code blocks don't wrap, and tables keep their columns readable (up to about 10 em before
+wrapping). Code, tables and display formulas wider than the column scroll sideways: with a touchpad's horizontal
+swipe, Shift + mouse wheel, or the thin bar along the block's bottom edge (drag it, or click either side of the
+thumb to page). Find scrolls a match into view sideways too.
+
 Footnotes (md4c has none, so they're handled before parsing): references (`text[^1]`, `[^note]`, Pandoc's inline
 `^[text]`) become small superscript numbers, numbered in order of first use. Definitions (`[^note]: text`, with
 indented continuation paragraphs, lists and code) are collected at the end, after a rule, as a numbered list.
@@ -116,7 +121,6 @@ Hovering a number previews the note; clicking jumps to it, and its ↩ jumps bac
 
 In this order:
 
-- [ ] Horizontal scroll for wide tables / long code lines
 - [ ] App icon resource
 
 Later:

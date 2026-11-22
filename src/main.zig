@@ -80,6 +80,7 @@ const App = struct {
     anchor: [256]u8 = undefined, // fragment to scroll to after the next layout
     anchor_len: usize = 0,
     keep_place: ?view.Place = null, // where the view was before a reload (see relayout)
+    hdrag: ?struct { block: usize, x0: f32, sx0: f32, ratio: f32 } = null, // dragging a wide block's scrollbar
     last_commit: i64 = 0, // when background-measured heights were last applied
 
     back: std.ArrayList(HistoryEntry) = .empty,
@@ -277,6 +278,8 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
             } else if (w.loword(wp) & w.MK_CONTROL != 0) {
                 zoom(if (delta > 0) 1.1 else 1.0 / 1.1);
+            } else if (w.loword(wp) & w.MK_SHIFT != 0) {
+                scrollWide(px, py, -delta / 120 * 3 * lineStep()); // wheel down: right
             } else {
                 scrollTo(app.scroll - delta / 120 * 3 * lineStep());
             }
@@ -303,6 +306,15 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             const p = toDip(lp);
             app.mouse_x = p.x;
             app.mouse_y = p.y;
+            if (app.hdrag) |dr| {
+                if (app.v.setScrollX(dr.block, dr.sx0 + (p.x - dr.x0) * dr.ratio)) _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                return 0;
+            }
+            const bh = barAtClient(p.x, p.y);
+            if (bh != app.v.bar_hover) {
+                app.v.bar_hover = bh;
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            }
             if (app.selecting) {
                 if (@abs(p.x - app.down_x) > 3 or @abs(p.y - app.down_y) > 3) app.sel_moved = true;
                 if (app.sel_moved) extendSelection(p.x, p.y);
@@ -331,6 +343,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
         },
         w.WM_MOUSELEAVE => {
             app.tracking_mouse = false;
+            if (app.hdrag == null) app.v.bar_hover = null;
             setHoverLink(null);
             if (app.toc.hover != null) {
                 app.toc.hover = null;
@@ -345,6 +358,19 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             if (toolbar.Toolbar.hit(p.x, p.y, toolbarEnabled())) |b| {
                 app.tb.pressed = b;
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                return 0;
+            }
+            if (barAtClient(p.x, p.y)) |i| {
+                const it = app.v.items[i];
+                const bar = view.hbar(it).?;
+                const dx = p.x - tocW();
+                if (dx >= bar.thumb.left and dx < bar.thumb.right) {
+                    app.hdrag = .{ .block = i, .x0 = p.x, .sx0 = it.sx, .ratio = app.v.barRatio(i) };
+                    _ = w.SetCapture(hwnd);
+                } else {
+                    _ = app.v.setScrollX(i, it.sx + (if (dx < bar.thumb.left) -it.w else it.w) * 0.8); // page
+                    _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                }
                 return 0;
             }
             if (!inContent(p.x, p.y)) return 0;
@@ -383,13 +409,25 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             app.dbl_y = p.y;
             return 0;
         },
+        w.WM_MOUSEHWHEEL => {
+            const delta: f32 = @floatFromInt(@as(i16, @bitCast(w.hiword(wp))));
+            var pt: w.POINT = .{ .x = w.xParam(lp), .y = w.yParam(lp) }; // screen coordinates
+            _ = w.ScreenToClient(hwnd, &pt);
+            scrollWide(@as(f32, @floatFromInt(pt.x)) * 96 / app.dpi, @as(f32, @floatFromInt(pt.y)) * 96 / app.dpi, delta / 120 * 3 * lineStep());
+            return 1;
+        },
         w.WM_CAPTURECHANGED => {
+            app.hdrag = null;
             app.selecting = false;
             _ = w.KillTimer(hwnd, TIMER_AUTOSCROLL);
             return 0;
         },
         w.WM_LBUTTONUP => {
             const p = toDip(lp);
+            if (app.hdrag != null) {
+                _ = w.ReleaseCapture(); // ends the drag (WM_CAPTURECHANGED)
+                return 0;
+            }
             if (app.tb.pressed) |pressed| {
                 app.tb.pressed = null;
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
@@ -1324,8 +1362,22 @@ fn msSinceProcessStart() f64 {
 
 // ---------------------------------------------------------------- selection
 
+/// The wide block whose scrollbar is under a client-space point (DIPs).
+fn barAtClient(x: f32, y: f32) ?usize {
+    if (app.doc == null or app.laid_w != contentW() or y < chromeH() or x < tocW()) return null;
+    return app.v.barAt(x - tocW(), y + app.scroll);
+}
+
+/// Scrolls the wide block (code, table, formula) under a client-space point sideways.
+fn scrollWide(x: f32, y: f32, dx: f32) void {
+    if (app.doc == null or app.laid_w != contentW() or y < chromeH() or x < tocW()) return;
+    const i = app.v.wideAt(x - tocW(), y + app.scroll) orelse return;
+    if (app.v.setScrollX(i, app.v.items[i].sx + dx)) _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+}
+
 fn inContent(x: f32, y: f32) bool {
     if (app.doc == null or y < chromeH() or x < tocW()) return false;
+    if (barAtClient(x, y) != null) return false;
     if (app.find_open) {
         const r = findRect();
         if (x >= r.left and x < r.right and y >= r.top and y < r.bottom) return false;
@@ -1526,6 +1578,7 @@ fn scrollToMatch() void {
     const d = app.doc orelse return;
     const i = app.match_current orelse return;
     app.v.ensurePos(&app.res, d, &app.imgs, app.matches.items[i].start);
+    app.v.revealX(d, app.matches.items[i]);
     const r = app.v.rangeTop(d, app.matches.items[i]) orelse return;
     const view_top = app.scroll + chromeH() + find_h + 20;
     const view_bottom = app.scroll + app.client_h - 20;

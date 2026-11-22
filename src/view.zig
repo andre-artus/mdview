@@ -134,7 +134,31 @@ const Item = struct {
     live: bool = false, // holds its layouts (text, marker, table, image boxes)
     measured: bool = false, // `h` is exact, not an estimate (or will be once `pending_h` is committed)
     pending_h: f32 = 0, // measured in the background, applied at the next `realize`
+    // Horizontal scrolling, for code, tables and formulas wider than the column:
+    sw: f32 = 0, // how far the content can scroll (0: it fits)
+    sx: f32 = 0, // how far it is scrolled
 };
+
+/// Horizontal scrollbar of a wide block: drawn along its bottom edge.
+const bar_h: f32 = 4;
+const bar_room: f32 = 12; // extra space under a scrolling table or formula for the bar
+
+pub const HBar = struct { track: d2d.RectF, thumb: d2d.RectF };
+
+/// The scrollbar of a block that scrolls sideways.
+pub fn hbar(it: Item) ?HBar {
+    if (it.sw <= 0) return null;
+    const left = it.x + 6;
+    const right = it.x + it.w - 6;
+    const y = it.y + it.h - 4 - bar_h;
+    const tw = right - left;
+    const thumb_w = @max(24, tw * it.w / (it.w + it.sw));
+    const tx = left + (tw - thumb_w) * it.sx / it.sw;
+    return .{
+        .track = .{ .left = left, .top = y, .right = right, .bottom = y + bar_h },
+        .thumb = .{ .left = tx, .top = y, .right = tx + thumb_w, .bottom = y + bar_h },
+    };
+}
 
 /// A place in the document: a block and how far its top is below the top of the view.
 pub const Place = struct { block: usize, off: f32 };
@@ -176,6 +200,7 @@ pub const View = struct {
     dirty_from: usize = no_dirty, // first item whose height changed since the last `position`
     idle_next: usize = 0, // next item for background measuring
     gc_pending: bool = false, // free unused formulas once the first screen is laid out
+    bar_hover: ?usize = null, // block whose scrollbar is under the mouse (drawn brighter)
 
     pub fn release(v: *View) void {
         for (v.live.items) |i| v.releaseItem(&v.items[i]);
@@ -187,6 +212,7 @@ pub const View = struct {
         v.pending = .empty;
         v.dirty_from = no_dirty;
         v.idle_next = 0;
+        v.bar_hover = null;
         v.height = 0;
         _ = v.arena.reset(.retain_capacity);
     }
@@ -265,7 +291,8 @@ pub const View = struct {
             },
             .code, .raw => blk: {
                 const pad = theme.code_pad * res.zoom;
-                const lines = if (b.kind == .raw and b.raw == .tikz) 1 else estLines(text, width - 2 * pad, v.est.mono_cw);
+                // Code doesn't wrap: one line per line.
+                const lines = if (b.kind == .raw and b.raw == .tikz) 1 else estLines(text, no_wrap, v.est.mono_cw);
                 break :blk lines * res.codeSize() * 1.45 + 2 * pad;
             },
             .math => 3.2 * s,
@@ -312,14 +339,14 @@ pub const View = struct {
                 const pad = theme.code_pad * res.zoom;
                 it.tx = it.x + pad;
                 it.ty = y + pad;
-                it.text = makeText(res, doc, b.text, .{}, res.code, it.w - 2 * pad, s);
+                it.text = makeText(res, doc, b.text, .{}, res.code, no_wrap, s);
                 if (it.text) |t| t.setBrush(res.brush(.link_broken), .{ .start = 0, .length = b.text.len });
             },
             .code => {
                 const pad = theme.code_pad * res.zoom;
                 it.tx = it.x + pad;
                 it.ty = y + pad;
-                it.text = makeText(res, doc, b.text, b.runs, res.code, it.w - 2 * pad, s);
+                it.text = makeText(res, doc, b.text, b.runs, res.code, no_wrap, s); // long lines scroll
             },
             .raw => {
                 // Raw LaTeX mdview can't typeset: a note for TikZ, the source otherwise.
@@ -329,7 +356,7 @@ pub const View = struct {
                 if (b.raw == .tikz) {
                     if (res.body) |f| it.text = res.dw.createTextLayout(L("TikZ drawing (not shown)"), f, it.w - 2 * pad);
                 } else {
-                    it.text = makeText(res, doc, b.text, .{}, res.code, it.w - 2 * pad, s);
+                    it.text = makeText(res, doc, b.text, .{}, res.code, no_wrap, s);
                 }
             },
             .hr => it.h = 2,
@@ -337,10 +364,24 @@ pub const View = struct {
             .images => layoutImages(res, doc, imgs, b, it, a),
         }
         if (it.text) |t| {
-            it.h = t.metrics().height;
-            if (b.kind == .code or b.kind == .math or b.kind == .raw) it.h += 2 * theme.code_pad * res.zoom;
+            const m = t.metrics();
+            it.h = m.height;
+            if (b.kind == .code or b.kind == .math or b.kind == .raw) {
+                const pad = theme.code_pad * res.zoom;
+                it.h += 2 * pad;
+                it.sw = @max(0, m.width + 2 * pad - it.w); // unwrapped: may be wider than the column
+            }
             if (b.kind == .heading and b.level <= 2) it.h += 0.3 * s + 1;
         }
+        if (it.formula) |f| {
+            it.sw = @max(0, f.width - it.w);
+            if (it.sw > 0) it.h += bar_room;
+        }
+        if (it.table) |t| {
+            it.sw = @max(0, t.col_x[t.col_x.len - 1] + 1 - it.w);
+            if (it.sw > 0) it.h += bar_room;
+        }
+        it.sx = @min(it.sx, it.sw);
         if (b.marker != .none) {
             it.marker = makeMarker(res, b.marker, &it.marker_dx);
             it.marker_dy = markerShift(b, it.*, res);
@@ -588,7 +629,7 @@ pub const View = struct {
         if (y > it.y + it.h) return endOf(doc, b); // in the gap below this block
         switch (b.kind) {
             .table => if (it.table) |t| {
-                const lx = std.math.clamp(x - it.x, 0, t.col_x[t.col_x.len - 1] - 1);
+                const lx = std.math.clamp(x - it.x + it.sx, 0, t.col_x[t.col_x.len - 1] - 1);
                 const ly = std.math.clamp(y - it.y, 0, t.row_y[t.row_y.len - 1] - 1);
                 for (doc.cellsOf(b.cells), t.cells) |c, lay| {
                     if (lx < t.col_x[c.col] or lx >= t.col_x[c.col + 1] or ly < t.row_y[c.row] or ly >= t.row_y[c.row + 1]) continue;
@@ -600,10 +641,10 @@ pub const View = struct {
             .images, .hr => return if (y < it.y + it.h / 2) b.text.start else b.text.start + b.text.len,
             else => {},
         }
-        if (it.formula) |f| return if (x < it.fx + f.width / 2) b.text.start else b.text.start + b.text.len;
+        if (it.formula) |f| return if (x < it.fx - it.sx + f.width / 2) b.text.start else b.text.start + b.text.len;
         if (b.kind == .raw and b.raw == .tikz) return b.text.start;
         const t = it.text orelse return b.text.start;
-        return b.text.start + t.positionAt(x - it.tx, y - it.ty);
+        return b.text.start + t.positionAt(x - it.tx + it.sx, y - it.ty);
     }
 
     fn startOf(doc: *const dm.Doc, b: dm.Block) u32 {
@@ -662,7 +703,7 @@ pub const View = struct {
             return null;
         }
         if (it.table) |t| {
-            const lx = x - it.x;
+            const lx = x - it.x + it.sx;
             const ly = y - it.y;
             for (doc.cellsOf(b.cells), t.cells) |c, lay| {
                 const cx = t.col_x[c.col];
@@ -675,7 +716,7 @@ pub const View = struct {
             return null;
         }
         const t = it.text orelse return null;
-        if (t.hitTest(x - it.tx, y - it.ty)) |pos| if (doc.linkAt(b.runs, b.text.start + pos)) |l| return l;
+        if (t.hitTest(x - it.tx + it.sx, y - it.ty)) |pos| if (doc.linkAt(b.runs, b.text.start + pos)) |l| return l;
         // Footnote numbers are a few pixels wide: a near miss still counts.
         for ([_]f32{ -4, 4 }) |dx| {
             const pos = t.hitTest(x + dx - it.tx, y - it.ty) orelse continue;
@@ -736,23 +777,20 @@ pub const View = struct {
             switch (b.kind) {
                 .hr => rt.fillRect(.{ .left = it.x, .top = it.y, .right = it.x + it.w, .bottom = it.y + 2 }, res.brush(.rule)),
                 .math => if (it.formula) |f| {
+                    if (it.sw > 0) rt.pushClip(.{ .left = it.x, .top = it.y, .right = it.x + it.w, .bottom = it.y + it.h });
+                    defer if (it.sw > 0) rt.popClip();
+                    const fx = it.fx - it.sx;
                     // A display formula highlights as a whole.
                     const ink = wholeHighlight(b.text, hl);
-                    if (ink) |k| rt.fillRoundedRect(.{ .left = it.fx - 4, .top = it.fy - 2, .right = it.fx + f.width + 4, .bottom = it.fy + f.height() + 2 }, 3, res.brush(k));
-                    math.draw(f, rt, d2d.Matrix3x2F.mul(.translation(it.fx, it.fy), rt.getTransform()), res.scratch.?, res.palette.get(fg));
+                    if (ink) |k| rt.fillRoundedRect(.{ .left = fx - 4, .top = it.fy - 2, .right = fx + f.width + 4, .bottom = it.fy + f.height() + 2 }, 3, res.brush(k));
+                    math.draw(f, rt, d2d.Matrix3x2F.mul(.translation(fx, it.fy), rt.getTransform()), res.scratch.?, res.palette.get(fg));
                 } else {
                     rt.fillRoundedRect(.{ .left = it.x, .top = it.y, .right = it.x + it.w, .bottom = it.y + it.h }, theme.radius, res.brush(.code_bg));
-                    if (it.text) |t| {
-                        paintHighlights(rt, res, t, b.text, it.tx, it.ty, hl);
-                        rt.drawText(it.tx, it.ty, t, res.brush(.code));
-                    }
+                    if (it.text) |t| paintCodeText(rt, res, it, t, b.text, hl, .code, true);
                 },
                 .code => {
                     rt.fillRoundedRect(.{ .left = it.x, .top = it.y, .right = it.x + it.w, .bottom = it.y + it.h }, theme.radius, res.brush(.code_bg));
-                    if (it.text) |t| {
-                        paintHighlights(rt, res, t, b.text, it.tx, it.ty, hl);
-                        rt.drawText(it.tx, it.ty, t, res.brush(.code));
-                    }
+                    if (it.text) |t| paintCodeText(rt, res, it, t, b.text, hl, .code, true);
                 },
                 .heading => if (it.text) |t| {
                     paintHighlights(rt, res, t, b.text, it.tx, it.ty, hl);
@@ -771,18 +809,100 @@ pub const View = struct {
                     const r: d2d.RectF = .{ .left = it.x, .top = it.y, .right = it.x + it.w, .bottom = it.y + it.h };
                     rt.fillRoundedRect(r, theme.radius, res.brush(.code_bg));
                     rt.drawRoundedRect(r, theme.radius, res.brush(.rule), 1);
-                    if (it.text) |t| {
-                        if (b.raw != .tikz) paintHighlights(rt, res, t, b.text, it.tx, it.ty, hl);
-                        rt.drawText(it.tx, it.ty, t, res.brush(.muted));
-                    }
+                    if (it.text) |t| paintCodeText(rt, res, it, t, b.text, hl, .muted, b.raw != .tikz);
                 },
-                .table => if (it.table) |t| paintTable(rt, res, doc, b, it, t, hl),
+                .table => if (it.table) |t| {
+                    if (it.sw > 0) rt.pushClip(.{ .left = it.x - 1, .top = it.y, .right = it.x + it.w + 1, .bottom = it.y + it.h });
+                    defer if (it.sw > 0) rt.popClip();
+                    var shifted = it;
+                    shifted.x -= it.sx;
+                    paintTable(rt, res, doc, b, shifted, t, hl);
+                },
                 .images => paintImages(rt, res, imgs, it),
+            }
+            if (hbar(it)) |bar| {
+                rt.fillRoundedRect(bar.track, bar_h / 2, res.brush(.rule));
+                rt.fillRoundedRect(bar.thumb, bar_h / 2, res.brush(if (v.bar_hover == i) .text else .muted));
             }
         }
         rt.setTransform(.{});
     }
+
+    // --- horizontal scrolling of wide blocks (document coordinates)
+
+    /// The block under a point, if it scrolls sideways.
+    pub fn wideAt(v: *const View, x: f32, y: f32) ?usize {
+        const i = v.itemAt(y) orelse return null;
+        const it = v.items[i];
+        return if (it.sw > 0 and x >= it.x and x < it.x + it.w) i else null;
+    }
+
+    /// The block whose scrollbar is under a point (a little taller than drawn, to be easy to hit).
+    pub fn barAt(v: *const View, x: f32, y: f32) ?usize {
+        const i = v.wideAt(x, y) orelse return null;
+        const bar = hbar(v.items[i]) orelse return null;
+        return if (y >= bar.track.top - 5 and y < bar.track.bottom + 4 and x >= bar.track.left - 2 and x < bar.track.right + 2) i else null;
+    }
+
+    /// Scrolls block `i` to `sx` (clamped). Returns true if it moved.
+    pub fn setScrollX(v: *View, i: usize, sx: f32) bool {
+        const it = &v.items[i];
+        const n = std.math.clamp(sx, 0, it.sw);
+        if (n == it.sx) return false;
+        it.sx = n;
+        return true;
+    }
+
+    /// Content pixels per pixel of thumb movement, for dragging block `i`'s scrollbar.
+    pub fn barRatio(v: *const View, i: usize) f32 {
+        const bar = hbar(v.items[i]) orelse return 1;
+        const free = (bar.track.right - bar.track.left) - (bar.thumb.right - bar.thumb.left);
+        return if (free > 0) v.items[i].sw / free else 1;
+    }
+
+    /// Scrolls a wide block sideways so a text range (a find match) is in view.
+    pub fn revealX(v: *View, doc: *const dm.Doc, span: dm.Span) void {
+        const i = blockAt(doc, span.start) orelse return;
+        const it = &v.items[i];
+        if (it.sw <= 0) return;
+        const b = doc.blocks.items[i];
+        var rects: [4]d2d.HitTestMetrics = undefined;
+        var x0: f32 = 0;
+        var x1: f32 = 0;
+        if (it.table) |t| {
+            for (doc.cellsOf(b.cells), t.cells) |c, lay| {
+                if (span.start < c.text.start or span.start > c.text.start + c.text.len) continue;
+                const l = lay orelse return;
+                const r = l.rangeRects(span.start - c.text.start, span.len, &rects);
+                if (r.len == 0) return;
+                x0 = it.x + t.col_x[c.col] + theme.cell_pad_x + r[0].left;
+                x1 = x0 + r[0].width;
+                break;
+            } else return;
+        } else if (it.text) |l| {
+            const r = l.rangeRects(span.start - b.text.start, span.len, &rects);
+            if (r.len == 0) return;
+            x0 = it.tx + r[0].left;
+            x1 = x0 + r[0].width;
+        } else return;
+        const margin: f32 = 24;
+        if (x0 - it.sx >= it.x + margin and x1 - it.sx <= it.x + it.w - margin) return; // already in view
+        _ = v.setScrollX(i, x0 - it.x - it.w / 3);
+    }
 };
+
+/// Text of a code-like block (code, raw LaTeX, unparsable math): clipped and shifted when it's
+/// wider than the block and scrolled sideways.
+fn paintCodeText(rt: *d2d.HwndRenderTarget, res: *const Res, it: Item, t: *TextLayout, span: dm.Span, hl: Highlights, ink: Ink, highlight: bool) void {
+    if (it.sw > 0) rt.pushClip(.{ .left = it.x + 2, .top = it.y, .right = it.x + it.w - 2, .bottom = it.y + it.h });
+    defer if (it.sw > 0) rt.popClip();
+    const x = it.tx - it.sx;
+    if (highlight) paintHighlights(rt, res, t, span, x, it.ty, hl);
+    rt.drawText(x, it.ty, t, res.brush(ink));
+}
+
+/// Layout width for text that shouldn't wrap (code): wide blocks scroll instead.
+const no_wrap: f32 = 1e5;
 
 /// Lines a text needs at a width, from an average character width (line breaks count).
 fn estLines(text: []const u16, width: f32, cw: f32) f32 {
@@ -900,7 +1020,8 @@ fn paintTable(rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, b:
     }
     const border = res.brush(.table_border);
     for (t.row_y) |ry| rt.drawLine(.{ .x = it.x, .y = it.y + ry }, .{ .x = right, .y = it.y + ry }, border, 1);
-    for (t.col_x) |cx| rt.drawLine(.{ .x = it.x + cx, .y = it.y }, .{ .x = it.x + cx, .y = it.y + it.h }, border, 1);
+    const bottom = it.y + t.row_y[nrows]; // not it.h: that includes room for a scrollbar
+    for (t.col_x) |cx| rt.drawLine(.{ .x = it.x + cx, .y = it.y }, .{ .x = it.x + cx, .y = bottom }, border, 1);
     for (doc.cellsOf(b.cells), t.cells) |c, lay| {
         const l = lay orelse continue;
         const x = it.x + t.col_x[c.col] + theme.cell_pad_x;
@@ -1110,12 +1231,15 @@ fn layoutTable(res: *Res, doc: *const dm.Doc, b: dm.Block, it: *Item, a: std.mem
         minimum[c.col] = @max(minimum[c.col], l.minWidth() + 2 * px);
     }
 
-    // Distribute width: natural if it fits, otherwise shrink towards minimums.
+    // Distribute width: natural if it fits, otherwise shrink, but not below a readable
+    // width (a column's natural width up to about 10 em); a table that still doesn't fit
+    // scrolls sideways.
     var sum_nat: f32 = 0;
     var sum_min: f32 = 0;
-    for (natural, minimum) |n, m| {
+    for (natural, minimum) |n, *m| {
+        m.* = @max(m.*, @min(n, 10 * s + 2 * px));
         sum_nat += n;
-        sum_min += m;
+        sum_min += m.*;
     }
     const avail = it.w;
     t.col_x[0] = 0;
