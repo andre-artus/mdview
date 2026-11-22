@@ -264,3 +264,52 @@ pub inline fn yParam(l: LPARAM) i32 {
 }
 
 pub const L = @import("std").unicode.utf8ToUtf16LeStringLiteral;
+
+// ---------------------------------------------------------------- selection, clipboard, find box
+pub const WM_SETFONT = 0x0030;
+pub const WM_CHAR = 0x0102;
+pub const WM_COMMAND = 0x0111;
+pub const WM_CTLCOLOREDIT = 0x0133;
+pub const WM_LBUTTONDBLCLK = 0x0203;
+pub const WM_CAPTURECHANGED = 0x0215;
+pub const EN_CHANGE = 0x0300;
+pub const EM_SETSEL = 0x00B1;
+pub const EM_SETMARGINS = 0x00D3;
+pub const EC_LEFTMARGIN = 0x1;
+pub const EC_RIGHTMARGIN = 0x2;
+pub const WS_CHILD: u32 = 0x40000000;
+pub const WS_VISIBLE: u32 = 0x10000000;
+pub const WS_CLIPCHILDREN: u32 = 0x02000000;
+pub const ES_AUTOHSCROLL: u32 = 0x80;
+pub const CS_DBLCLKS = 0x0008;
+pub const IDC_IBEAM: usize = 32513;
+pub const GWLP_WNDPROC: i32 = -4;
+pub const SW_HIDE = 0;
+pub const SW_SHOW = 5;
+pub const VK_RETURN = 0x0D;
+pub const VK_F3 = 0x72;
+pub const CF_UNICODETEXT = 13;
+pub const GMEM_MOVEABLE = 0x2;
+
+pub extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
+pub extern "user32" fn ReleaseCapture() callconv(.winapi) BOOL;
+pub extern "user32" fn GetMessageTime() callconv(.winapi) i32;
+pub extern "user32" fn GetDoubleClickTime() callconv(.winapi) u32;
+pub extern "user32" fn SetFocus(?HWND) callconv(.winapi) ?HWND;
+pub extern "user32" fn GetWindowTextW(HWND, [*]u16, i32) callconv(.winapi) i32;
+pub extern "user32" fn SendMessageW(HWND, u32, WPARAM, LPARAM) callconv(.winapi) LRESULT;
+pub extern "user32" fn SetWindowLongPtrW(HWND, i32, isize) callconv(.winapi) isize;
+pub extern "user32" fn CallWindowProcW(isize, HWND, u32, WPARAM, LPARAM) callconv(.winapi) LRESULT;
+pub extern "user32" fn OpenClipboard(?HWND) callconv(.winapi) BOOL;
+pub extern "user32" fn EmptyClipboard() callconv(.winapi) BOOL;
+pub extern "user32" fn SetClipboardData(u32, ?HANDLE) callconv(.winapi) ?HANDLE;
+pub extern "user32" fn CloseClipboard() callconv(.winapi) BOOL;
+pub extern "kernel32" fn GlobalAlloc(u32, usize) callconv(.winapi) ?HANDLE;
+pub extern "kernel32" fn GlobalLock(HANDLE) callconv(.winapi) ?*anyopaque;
+pub extern "kernel32" fn GlobalUnlock(HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GlobalFree(HANDLE) callconv(.winapi) ?HANDLE;
+pub extern "gdi32" fn CreateFontW(h: i32, w: i32, esc: i32, orient: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, out_prec: u32, clip_prec: u32, quality: u32, pitch: u32, face: WSTR) callconv(.winapi) ?HANDLE;
+pub extern "gdi32" fn CreateSolidBrush(u32) callconv(.winapi) ?HANDLE;
+pub extern "gdi32" fn SetTextColor(HANDLE, u32) callconv(.winapi) u32;
+pub extern "gdi32" fn SetBkColor(HANDLE, u32) callconv(.winapi) u32;
+pub extern "gdi32" fn DeleteObject(HANDLE) callconv(.winapi) BOOL;

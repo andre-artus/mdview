@@ -131,6 +131,14 @@ const Item = struct {
     fy: f32 = 0,
 };
 
+/// Text to highlight while painting: the selection and find matches (positions in doc.text).
+pub const Highlights = struct {
+    sel_a: u32 = 0, // selection [sel_a, sel_b)
+    sel_b: u32 = 0,
+    matches: []const dm.Span = &.{}, // sorted
+    current: ?usize = null, // index into matches
+};
+
 pub const View = struct {
     arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
     items: []Item = &.{},
@@ -305,6 +313,80 @@ pub const View = struct {
     }
 
     /// Link index under a document-space point.
+    /// The text position (in doc.text) nearest to a document-space point, for selecting.
+    pub fn posAt(v: *const View, doc: *const dm.Doc, x: f32, y: f32) u32 {
+        if (v.items.len == 0) return 0;
+        var lo: usize = 0;
+        var hi: usize = v.items.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (v.items[mid].y <= y) lo = mid + 1 else hi = mid;
+        }
+        if (lo == 0) return startOf(doc, doc.blocks.items[0]); // above the first block
+        const i = lo - 1;
+        const it = v.items[i];
+        const b = doc.blocks.items[i];
+        if (y > it.y + it.h) return endOf(doc, b); // in the gap below this block
+        switch (b.kind) {
+            .table => if (it.table) |t| {
+                const lx = std.math.clamp(x - it.x, 0, t.col_x[t.col_x.len - 1] - 1);
+                const ly = std.math.clamp(y - it.y, 0, t.row_y[t.row_y.len - 1] - 1);
+                for (doc.cellsOf(b.cells), t.cells) |c, lay| {
+                    if (lx < t.col_x[c.col] or lx >= t.col_x[c.col + 1] or ly < t.row_y[c.row] or ly >= t.row_y[c.row + 1]) continue;
+                    const l = lay orelse return c.text.start;
+                    return c.text.start + l.positionAt(lx - t.col_x[c.col] - theme.cell_pad_x, ly - t.row_y[c.row] - theme.cell_pad_y);
+                }
+                return startOf(doc, b);
+            },
+            .images, .hr => return if (y < it.y + it.h / 2) b.text.start else b.text.start + b.text.len,
+            else => {},
+        }
+        if (it.formula) |f| return if (x < it.fx + f.width / 2) b.text.start else b.text.start + b.text.len;
+        if (b.kind == .raw and b.raw == .tikz) return b.text.start;
+        const t = it.text orelse return b.text.start;
+        return b.text.start + t.positionAt(x - it.tx, y - it.ty);
+    }
+
+    fn startOf(doc: *const dm.Doc, b: dm.Block) u32 {
+        if (b.kind == .table) {
+            const cells = doc.cellsOf(b.cells);
+            if (cells.len > 0) return cells[0].text.start;
+        }
+        return b.text.start;
+    }
+
+    fn endOf(doc: *const dm.Doc, b: dm.Block) u32 {
+        if (b.kind == .table) {
+            const cells = doc.cellsOf(b.cells);
+            if (cells.len > 0) return cells[cells.len - 1].text.start + cells[cells.len - 1].text.len;
+        }
+        return b.text.start + b.text.len;
+    }
+
+    /// Document y and height of the first line of a text range (to scroll a find match into view).
+    pub fn rangeTop(v: *const View, doc: *const dm.Doc, span: dm.Span) ?struct { y: f32, h: f32 } {
+        for (v.items, doc.blocks.items) |it, b| {
+            if (it.table) |t| {
+                for (doc.cellsOf(b.cells), t.cells) |c, lay| {
+                    if (span.start < c.text.start or span.start > c.text.start + c.text.len) continue;
+                    const l = lay orelse return .{ .y = it.y + t.row_y[c.row], .h = t.row_y[c.row + 1] - t.row_y[c.row] };
+                    var rects: [4]d2d.HitTestMetrics = undefined;
+                    const r = l.rangeRects(span.start - c.text.start, span.len, &rects);
+                    const top = it.y + t.row_y[c.row] + theme.cell_pad_y;
+                    return if (r.len > 0) .{ .y = top + r[0].top, .h = r[0].height } else .{ .y = top, .h = 20 };
+                }
+                continue;
+            }
+            if (span.start < b.text.start or span.start > b.text.start + b.text.len) continue;
+            if (it.formula) |f| return .{ .y = it.fy, .h = f.height() };
+            const l = it.text orelse return .{ .y = it.y, .h = it.h };
+            var rects: [4]d2d.HitTestMetrics = undefined;
+            const r = l.rangeRects(span.start - b.text.start, span.len, &rects);
+            return if (r.len > 0) .{ .y = it.ty + r[0].top, .h = r[0].height } else .{ .y = it.y, .h = it.h };
+        }
+        return null;
+    }
+
     pub fn linkAt(v: *const View, doc: *const dm.Doc, imgs: *const images.Store, x: f32, y: f32) ?u32 {
         const i = v.itemAt(y) orelse return null;
         const it = v.items[i];
@@ -339,7 +421,7 @@ pub const View = struct {
     }
 
     /// `x_off`: where the content area starts (right of the TOC panel, if open).
-    pub fn paint(v: *const View, rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, imgs: *const images.Store, x_off: f32, scroll: f32, view_h: f32) void {
+    pub fn paint(v: *const View, rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, imgs: *const images.Store, hl: Highlights, x_off: f32, scroll: f32, view_h: f32) void {
         rt.setTransform(.translation(x_off, -scroll));
         math.paint_ctx = .{ .rt = rt, .brush = res.scratch.?, .fg = res.palette.get(.text) };
         defer math.paint_ctx = null;
@@ -387,16 +469,26 @@ pub const View = struct {
             switch (b.kind) {
                 .hr => rt.fillRect(.{ .left = it.x, .top = it.y, .right = it.x + it.w, .bottom = it.y + 2 }, res.brush(.rule)),
                 .math => if (it.formula) |f| {
+                    // A display formula highlights as a whole.
+                    const ink = wholeHighlight(b.text, hl);
+                    if (ink) |k| rt.fillRoundedRect(.{ .left = it.fx - 4, .top = it.fy - 2, .right = it.fx + f.width + 4, .bottom = it.fy + f.height() + 2 }, 3, res.brush(k));
                     math.draw(f, rt, d2d.Matrix3x2F.mul(.translation(it.fx, it.fy), rt.getTransform()), res.scratch.?, res.palette.get(fg));
                 } else {
                     rt.fillRoundedRect(.{ .left = it.x, .top = it.y, .right = it.x + it.w, .bottom = it.y + it.h }, theme.radius, res.brush(.code_bg));
-                    if (it.text) |t| rt.drawText(it.tx, it.ty, t, res.brush(.code));
+                    if (it.text) |t| {
+                        paintHighlights(rt, res, t, b.text, it.tx, it.ty, hl);
+                        rt.drawText(it.tx, it.ty, t, res.brush(.code));
+                    }
                 },
                 .code => {
                     rt.fillRoundedRect(.{ .left = it.x, .top = it.y, .right = it.x + it.w, .bottom = it.y + it.h }, theme.radius, res.brush(.code_bg));
-                    if (it.text) |t| rt.drawText(it.tx, it.ty, t, res.brush(.code));
+                    if (it.text) |t| {
+                        paintHighlights(rt, res, t, b.text, it.tx, it.ty, hl);
+                        rt.drawText(it.tx, it.ty, t, res.brush(.code));
+                    }
                 },
                 .heading => if (it.text) |t| {
+                    paintHighlights(rt, res, t, b.text, it.tx, it.ty, hl);
                     rt.drawText(it.tx, it.ty, t, res.brush(.heading));
                     if (b.level <= 2) {
                         const ly = it.y + it.h - 1;
@@ -405,15 +497,19 @@ pub const View = struct {
                 },
                 .paragraph => if (it.text) |t| {
                     paintInlineCode(rt, res, doc, b.runs, b.text.start, t, it.tx, it.ty);
+                    paintHighlights(rt, res, t, b.text, it.tx, it.ty, hl);
                     rt.drawText(it.tx, it.ty, t, res.brush(fg));
                 },
                 .raw => {
                     const r: d2d.RectF = .{ .left = it.x, .top = it.y, .right = it.x + it.w, .bottom = it.y + it.h };
                     rt.fillRoundedRect(r, theme.radius, res.brush(.code_bg));
                     rt.drawRoundedRect(r, theme.radius, res.brush(.rule), 1);
-                    if (it.text) |t| rt.drawText(it.tx, it.ty, t, res.brush(.muted));
+                    if (it.text) |t| {
+                        if (b.raw != .tikz) paintHighlights(rt, res, t, b.text, it.tx, it.ty, hl);
+                        rt.drawText(it.tx, it.ty, t, res.brush(.muted));
+                    }
                 },
-                .table => if (it.table) |t| paintTable(rt, res, doc, b, it, t),
+                .table => if (it.table) |t| paintTable(rt, res, doc, b, it, t, hl),
                 .images => paintImages(rt, res, imgs, it),
             }
         }
@@ -433,6 +529,42 @@ fn markerShift(b: dm.Block, it: Item, res: *const Res) f32 {
     };
 }
 
+/// Find matches and the selection behind a text layout whose text is `span` of doc.text.
+fn paintHighlights(rt: *d2d.HwndRenderTarget, res: *const Res, lay: *TextLayout, span: dm.Span, x: f32, y: f32, hl: Highlights) void {
+    const end = span.start + span.len;
+    if (hl.matches.len > 0) {
+        var lo: usize = 0;
+        var hi: usize = hl.matches.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (hl.matches[mid].start < span.start) lo = mid + 1 else hi = mid;
+        }
+        while (lo < hl.matches.len and hl.matches[lo].start < end) : (lo += 1) {
+            const m = hl.matches[lo];
+            fillRange(rt, res.brush(if (hl.current == lo) .find_current else .find_match), lay, span, m.start, m.start + m.len, x, y);
+        }
+    }
+    if (hl.sel_b > hl.sel_a) fillRange(rt, res.brush(.selection), lay, span, hl.sel_a, hl.sel_b, x, y);
+}
+
+fn fillRange(rt: *d2d.HwndRenderTarget, brush: *d2d.SolidColorBrush, lay: *TextLayout, span: dm.Span, a: u32, b: u32, x: f32, y: f32) void {
+    const lo = @max(a, span.start);
+    const hi = @min(b, span.start + span.len);
+    if (hi <= lo) return;
+    var rects: [64]d2d.HitTestMetrics = undefined;
+    for (lay.rangeRects(lo - span.start, hi - lo, &rects)) |m| {
+        rt.fillRect(.{ .left = x + m.left, .top = y + m.top, .right = x + m.left + @max(m.width, 3), .bottom = y + m.top + m.height }, brush);
+    }
+}
+
+/// Highlight for something that is selected or matched as a whole (a display formula).
+fn wholeHighlight(span: dm.Span, hl: Highlights) ?Ink {
+    const end = span.start + span.len;
+    for (hl.matches, 0..) |m, k| if (m.start >= span.start and m.start < end) return if (hl.current == k) .find_current else .find_match;
+    if (hl.sel_b > hl.sel_a and hl.sel_a < end and hl.sel_b > span.start) return .selection;
+    return null;
+}
+
 fn paintInlineCode(rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, runs: dm.Span, base: u32, t: *TextLayout, x: f32, y: f32) void {
     for (doc.runsOf(runs)) |r| {
         if (!r.style.code or r.len == 0) continue;
@@ -448,7 +580,7 @@ fn paintInlineCode(rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Do
     }
 }
 
-fn paintTable(rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, b: dm.Block, it: Item, t: *const Table) void {
+fn paintTable(rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, b: dm.Block, it: Item, t: *const Table, hl: Highlights) void {
     const nrows = t.row_y.len - 1;
     const right = it.x + t.col_x[t.col_x.len - 1];
     var r: usize = 0;
@@ -464,6 +596,7 @@ fn paintTable(rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, b:
         const x = it.x + t.col_x[c.col] + theme.cell_pad_x;
         const y = it.y + t.row_y[c.row] + theme.cell_pad_y;
         paintInlineCode(rt, res, doc, c.runs, c.text.start, l, x, y);
+        paintHighlights(rt, res, l, c.text, x, y, hl);
         rt.drawText(x, y, l, res.brush(.text));
     }
 }

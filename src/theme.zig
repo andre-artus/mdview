@@ -23,6 +23,9 @@ pub const Ink = enum {
     math,
     warn_bg,
     warn_fg,
+    selection,
+    find_match,
+    find_current,
 };
 pub const Palette = std.enums.EnumArray(Ink, ColorF);
 
@@ -53,6 +56,9 @@ pub const light = Palette.init(.{
     .math = rgb(0x6639ba),
     .warn_bg = rgb(0xfff8c5),
     .warn_fg = rgb(0x9a6700),
+    .selection = rgb(0xb4d5fe),
+    .find_match = rgb(0xfff1a8),
+    .find_current = rgb(0xffb84d),
 });
 
 pub const dark = Palette.init(.{
@@ -74,6 +80,9 @@ pub const dark = Palette.init(.{
     .math = rgb(0xd2a8ff),
     .warn_bg = rgb(0x2b2412),
     .warn_fg = rgb(0xd29922),
+    .selection = rgb(0x264f78),
+    .find_match = rgb(0x4d3f12),
+    .find_current = rgb(0x9e6a03),
 });
 
 pub const body_font = L("Segoe UI");

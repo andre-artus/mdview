@@ -15,6 +15,7 @@ const L = w.L;
 
 const gpa = std.heap.c_allocator; // libc is linked for md4c anyway
 const TIMER_RELOAD = 1;
+const TIMER_AUTOSCROLL = 2; // while drag-selecting past the window edge
 
 const HistoryEntry = struct { path: []u16, scroll: f32 };
 
@@ -36,6 +37,30 @@ const App = struct {
     laid_w: f32 = -1, // width the current layout was built for (-1 = stale)
     scroll: f32 = 0,
     hover_link: ?u32 = null,
+    hover_text: bool = false, // over the document text (I-beam cursor)
+
+    // Selection: anchor and focus positions in doc.text (unordered).
+    sel_a: u32 = 0,
+    sel_b: u32 = 0,
+    selecting: bool = false, // mouse button down, dragging
+    sel_moved: bool = false, // the drag moved: not a click
+    down_x: f32 = 0,
+    down_y: f32 = 0,
+    down_link: ?u32 = null,
+    dbl_time: i32 = 0, // last double-click, to detect a triple-click
+    dbl_x: f32 = 0,
+    dbl_y: f32 = 0,
+
+    // Find box (Ctrl+F).
+    find_open: bool = false,
+    find_edit: ?w.HWND = null,
+    find_old_proc: isize = 0,
+    find_font: ?w.HANDLE = null,
+    find_brush: ?w.HANDLE = null,
+    find_query: [256]u16 = undefined,
+    find_len: usize = 0,
+    matches: std.ArrayList(dm.Span) = .empty,
+    match_current: ?usize = null,
     tb: toolbar.Toolbar = .{},
     toc: tocm.Toc = .{},
     imgs: images.Store = .{},
@@ -146,14 +171,14 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
 
     const class = L("mdview");
     _ = w.RegisterClassExW(&.{
-        .style = w.CS_HREDRAW | w.CS_VREDRAW,
+        .style = w.CS_HREDRAW | w.CS_VREDRAW | w.CS_DBLCLKS,
         .lpfnWndProc = wndProc,
         .hInstance = inst,
         .hCursor = w.LoadCursorW(null, w.IDC_ARROW),
         .hIcon = w.LoadIconW(null, w.IDI_APPLICATION),
         .lpszClassName = class,
     });
-    const hwnd = w.CreateWindowExW(0, class, L("mdview"), w.WS_OVERLAPPEDWINDOW | w.WS_VSCROLL, w.CW_USEDEFAULT, w.CW_USEDEFAULT, w.CW_USEDEFAULT, w.CW_USEDEFAULT, null, null, inst, null) orelse return 1;
+    const hwnd = w.CreateWindowExW(0, class, L("mdview"), w.WS_OVERLAPPEDWINDOW | w.WS_VSCROLL | w.WS_CLIPCHILDREN, w.CW_USEDEFAULT, w.CW_USEDEFAULT, w.CW_USEDEFAULT, w.CW_USEDEFAULT, null, null, inst, null) orelse return 1;
     app.hwnd = hwnd;
     app.imgs.setWindow(hwnd);
     app.dpi = @floatFromInt(w.GetDpiForWindow(hwnd));
@@ -203,6 +228,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             app.client_w = @as(f32, @floatFromInt(px_w)) * 96 / app.dpi;
             app.client_h = @as(f32, @floatFromInt(px_h)) * 96 / app.dpi;
             if (app.rt) |rt| rt.resize(px_w, px_h);
+            positionFind();
             clampScroll();
             _ = w.InvalidateRect(hwnd, null, w.FALSE);
             return 0;
@@ -252,6 +278,15 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             const p = toDip(lp);
             app.mouse_x = p.x;
             app.mouse_y = p.y;
+            if (app.selecting) {
+                if (@abs(p.x - app.down_x) > 3 or @abs(p.y - app.down_y) > 3) app.sel_moved = true;
+                if (app.sel_moved) extendSelection(p.x, p.y);
+                // Past the top or bottom edge: keep scrolling while the button is held.
+                const outside = p.y < chromeH() or p.y > app.client_h;
+                if (outside) _ = w.SetTimer(hwnd, TIMER_AUTOSCROLL, 30, null) else _ = w.KillTimer(hwnd, TIMER_AUTOSCROLL);
+                return 0;
+            }
+            app.hover_text = inContent(p.x, p.y);
             setToolbarHover(toolbar.Toolbar.hit(p.x, p.y, toolbarEnabled()));
             const th: ?usize = if (p.x < tocW() and p.y >= chromeH()) app.toc.hit(p.x, p.y - chromeH()) else null;
             const link = linkAtCursor(lp);
@@ -262,11 +297,11 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             }
             if (link != app.hover_link) setHoverLink(link);
             const hand = link != null or th != null;
-            if (hand != was_hand) _ = w.SetCursor(w.LoadCursorW(null, if (hand) w.IDC_HAND else w.IDC_ARROW));
+            if (hand != was_hand) _ = w.SetCursor(w.LoadCursorW(null, cursorId()));
             return 0;
         },
         w.WM_SETCURSOR => if (w.loword(lp) == w.HTCLIENT) {
-            _ = w.SetCursor(w.LoadCursorW(null, if (app.hover_link != null or app.toc.hover != null) w.IDC_HAND else w.IDC_ARROW));
+            _ = w.SetCursor(w.LoadCursorW(null, cursorId()));
             return 1;
         },
         w.WM_MOUSELEAVE => {
@@ -285,7 +320,47 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             if (toolbar.Toolbar.hit(p.x, p.y, toolbarEnabled())) |b| {
                 app.tb.pressed = b;
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                return 0;
             }
+            if (!inContent(p.x, p.y)) return 0;
+            _ = w.SetFocus(hwnd); // out of the find box
+            const pos = posAtClient(p.x, p.y);
+            // Third click of a triple-click: the whole paragraph.
+            if (@as(u32, @bitCast(w.GetMessageTime() -% app.dbl_time)) <= w.GetDoubleClickTime() and @abs(p.x - app.dbl_x) < 4 and @abs(p.y - app.dbl_y) < 4) {
+                if (app.doc) |d| if (d.spanAt(pos)) |sp| setSelection(sp.start, sp.start + sp.len);
+                app.dbl_time = 0;
+                return 0;
+            }
+            if (w.GetKeyState(w.VK_SHIFT) < 0) {
+                app.sel_b = pos; // extend
+            } else {
+                app.sel_a = pos;
+                app.sel_b = pos;
+            }
+            app.selecting = true;
+            app.sel_moved = w.GetKeyState(w.VK_SHIFT) < 0;
+            app.down_x = p.x;
+            app.down_y = p.y;
+            app.down_link = linkAtCursor(lp);
+            _ = w.SetCapture(hwnd);
+            _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            return 0;
+        },
+        w.WM_LBUTTONDBLCLK => {
+            const p = toDip(lp);
+            if (!inContent(p.x, p.y)) return 0;
+            if (app.doc) |d| {
+                const word = d.wordAt(posAtClient(p.x, p.y));
+                setSelection(word.start, word.start + word.len);
+            }
+            app.dbl_time = w.GetMessageTime();
+            app.dbl_x = p.x;
+            app.dbl_y = p.y;
+            return 0;
+        },
+        w.WM_CAPTURECHANGED => {
+            app.selecting = false;
+            _ = w.KillTimer(hwnd, TIMER_AUTOSCROLL);
             return 0;
         },
         w.WM_LBUTTONUP => {
@@ -308,7 +383,12 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 if (app.toc.hit(p.x, p.y - chromeH())) |i| jumpToBlock(app.toc.entries.items[i].block);
                 return 0;
             }
-            if (linkAtCursor(lp)) |link| followLink(link);
+            if (app.selecting) {
+                const moved = app.sel_moved;
+                _ = w.ReleaseCapture(); // ends the drag (WM_CAPTURECHANGED)
+                // A click without dragging follows a link (if it went down and up on the same one).
+                if (!moved) if (app.down_link) |dl| if (linkAtCursor(lp) == dl) followLink(dl);
+            }
             return 0;
         },
         w.WM_DROPFILES => {
@@ -322,7 +402,10 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             }
             return 0;
         },
-        w.WM_TIMER => if (wp == TIMER_RELOAD) {
+        w.WM_TIMER => if (wp == TIMER_AUTOSCROLL) {
+            autoScroll();
+            return 0;
+        } else if (wp == TIMER_RELOAD) {
             _ = w.KillTimer(hwnd, TIMER_RELOAD);
             const t = lastWriteTime(app.path[0..app.path_len :0]);
             if (t == 0) {
@@ -339,9 +422,24 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                     app.dark = systemDark();
                     app.res.setPalette(palette());
                     applyDarkTitle();
+                    if (app.find_brush) |br| _ = w.DeleteObject(br);
+                    app.find_brush = null;
+                    if (app.find_edit) |e| _ = w.InvalidateRect(e, null, w.TRUE);
                     _ = w.InvalidateRect(hwnd, null, w.FALSE);
                 }
             }
+        },
+        w.WM_COMMAND => if (app.find_edit != null and lp == @as(isize, @bitCast(@intFromPtr(app.find_edit.?))) and w.hiword(wp) == w.EN_CHANGE) {
+            runFind();
+            return 0;
+        },
+        w.WM_CTLCOLOREDIT => {
+            // The find box in the theme's colours.
+            const dc: w.HANDLE = @ptrFromInt(wp);
+            _ = w.SetTextColor(dc, colorRef(palette().get(.text)));
+            _ = w.SetBkColor(dc, colorRef(palette().get(.code_bg)));
+            if (app.find_brush == null) app.find_brush = w.CreateSolidBrush(colorRef(palette().get(.code_bg)));
+            return @bitCast(@intFromPtr(app.find_brush));
         },
         images.WM_IMAGE => {
             if (app.imgs.onDecoded(lp)) _ = w.InvalidateRect(hwnd, null, w.FALSE);
@@ -369,6 +467,9 @@ fn onKey(vk: u32) bool {
             '3' => setDialect(.obsidian),
             'W' => _ = w.DestroyWindow(app.hwnd.?),
             'B' => toggleToc(),
+            'A' => if (app.doc) |d| setSelection(0, @intCast(d.text.items.len)),
+            'C' => copySelection(),
+            'F' => openFind(),
             else => return false,
         }
         return true;
@@ -385,7 +486,11 @@ fn onKey(vk: u32) bool {
         w.VK_F5 => if (app.path_len > 0) {
             _ = loadFile(app.path[0..app.path_len], true);
         },
-        w.VK_ESCAPE => _ = w.DestroyWindow(app.hwnd.?),
+        w.VK_F3 => if (app.find_open and app.find_len > 0) findStep(if (w.GetKeyState(w.VK_SHIFT) < 0) -1 else 1) else openFind(),
+        // Esc: close the find box, else clear the selection, else close the window.
+        w.VK_ESCAPE => if (app.find_open) closeFind() else if (app.sel_a != app.sel_b) setSelection(0, 0) else {
+            _ = w.DestroyWindow(app.hwnd.?);
+        },
         else => return false,
     }
     return true;
@@ -436,7 +541,12 @@ fn paint() void {
     rt.clear(palette().get(.bg));
     if (app.doc) |d| {
         app.imgs.realize(rt);
-        app.v.paint(rt, &app.res, d, &app.imgs, tocW(), app.scroll, app.client_h);
+        app.v.paint(rt, &app.res, d, &app.imgs, .{
+            .sel_a = @min(app.sel_a, app.sel_b),
+            .sel_b = @max(app.sel_a, app.sel_b),
+            .matches = if (app.find_open) app.matches.items else &.{},
+            .current = if (app.find_open) app.match_current else null,
+        }, tocW(), app.scroll, app.client_h);
         paintBanner(rt);
         if (app.toc_open) {
             app.toc.clampScroll(panelH());
@@ -446,6 +556,7 @@ fn paint() void {
     } else {
         paintMessage(rt, app.error_msg orelse "Drop a Markdown file here.\n\nRun  mdview.exe --register  to add mdview to Explorer's \"Open with\" menu.");
     }
+    paintFind(rt);
     app.tb.paint(rt, &app.res, app.client_w, toolbarEnabled(), .init(.{ .toc = app.toc_open, .back = false, .forward = false }));
     paintPill(rt);
     const hr_end = rt.endDraw();
@@ -527,6 +638,8 @@ fn relayout() void {
     }
     clampScroll();
     if (anchored) |i| app.toc.pinBlock(@intCast(i), app.scroll);
+    if (app.find_open) refreshMatches();
+    positionFind();
     updateTitle();
 }
 
@@ -617,6 +730,8 @@ fn loadFile(path: []const u16, keep_scroll: bool) bool {
     app.doc = d;
     app.dialect = dialect;
     app.error_msg = null;
+    app.sel_a = 0;
+    app.sel_b = 0;
     app.bad_utf8 = dm.checkUtf8(src);
     @memcpy(app.path[0 .. path.len + 1], pathz[0 .. path.len + 1]);
     app.path_len = path.len;
@@ -1071,4 +1186,234 @@ fn msSinceProcessStart() f64 {
     var now: w.FILETIME = undefined;
     w.GetSystemTimePreciseAsFileTime(&now);
     return @as(f64, @floatFromInt(w.filetimeTicks(now) -% w.filetimeTicks(created))) / 10_000.0;
+}
+
+// ---------------------------------------------------------------- selection
+
+fn inContent(x: f32, y: f32) bool {
+    if (app.doc == null or y < chromeH() or x < tocW()) return false;
+    if (app.find_open) {
+        const r = findRect();
+        if (x >= r.left and x < r.right and y >= r.top and y < r.bottom) return false;
+    }
+    return true;
+}
+
+fn cursorId() usize {
+    if (app.hover_link != null or app.toc.hover != null) return w.IDC_HAND;
+    return if (app.hover_text) w.IDC_IBEAM else w.IDC_ARROW;
+}
+
+/// Text position under a client-space point (DIPs).
+fn posAtClient(x: f32, y: f32) u32 {
+    const d = app.doc orelse return 0;
+    return app.v.posAt(d, x - tocW(), y + app.scroll);
+}
+
+fn setSelection(a: u32, b: u32) void {
+    app.sel_a = a;
+    app.sel_b = b;
+    _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+}
+
+fn extendSelection(x: f32, y: f32) void {
+    const cy = std.math.clamp(y, chromeH(), app.client_h - 1);
+    const pos = posAtClient(x, cy);
+    if (pos != app.sel_b) setSelection(app.sel_a, pos);
+}
+
+fn autoScroll() void {
+    if (!app.selecting) {
+        _ = w.KillTimer(app.hwnd.?, TIMER_AUTOSCROLL);
+        return;
+    }
+    const dy = if (app.mouse_y < chromeH()) app.mouse_y - chromeH() else if (app.mouse_y > app.client_h) app.mouse_y - app.client_h else 0;
+    if (dy == 0) return;
+    scrollTo(app.scroll + std.math.clamp(dy, -80, 80));
+    extendSelection(app.mouse_x, app.mouse_y);
+}
+
+fn copySelection() void {
+    const d = app.doc orelse return;
+    const a = @min(app.sel_a, app.sel_b);
+    const b = @max(app.sel_a, app.sel_b);
+    if (a == b) return;
+    var text: std.ArrayList(u16) = .empty;
+    defer text.deinit(gpa);
+    d.copyText(gpa, a, b, &text) catch return;
+    text.append(gpa, 0) catch return;
+    const bytes = text.items.len * 2;
+    const mem = w.GlobalAlloc(w.GMEM_MOVEABLE, bytes) orelse return;
+    const dst = w.GlobalLock(mem) orelse {
+        _ = w.GlobalFree(mem);
+        return;
+    };
+    @memcpy(@as([*]u8, @ptrCast(dst))[0..bytes], std.mem.sliceAsBytes(text.items));
+    _ = w.GlobalUnlock(mem);
+    if (w.OpenClipboard(app.hwnd) == 0) {
+        _ = w.GlobalFree(mem);
+        return;
+    }
+    _ = w.EmptyClipboard();
+    if (w.SetClipboardData(w.CF_UNICODETEXT, mem) == null) _ = w.GlobalFree(mem); // else the clipboard owns it
+    _ = w.CloseClipboard();
+}
+
+// ---------------------------------------------------------------- find box
+
+const find_w: f32 = 360;
+const find_h: f32 = 40;
+
+/// The find box: top-right of the document area, below the toolbar.
+fn findRect() d2d.RectF {
+    const right = app.client_w - 20;
+    const top = chromeH() + 10;
+    return .{ .left = right - find_w, .top = top, .right = right, .bottom = top + find_h };
+}
+
+fn colorRef(c: d2d.ColorF) u32 {
+    const r: u32 = @intFromFloat(@round(c.r * 255));
+    const g: u32 = @intFromFloat(@round(c.g * 255));
+    const b: u32 = @intFromFloat(@round(c.b * 255));
+    return r | (g << 8) | (b << 16);
+}
+
+fn openFind() void {
+    const hwnd = app.hwnd orelse return;
+    if (app.doc == null) return;
+    if (app.find_edit == null) {
+        const e = w.CreateWindowExW(0, L("EDIT"), L(""), w.WS_CHILD | w.ES_AUTOHSCROLL, 0, 0, 10, 10, hwnd, null, w.GetModuleHandleW(null), null) orelse return;
+        app.find_edit = e;
+        app.find_old_proc = w.SetWindowLongPtrW(e, w.GWLP_WNDPROC, @bitCast(@intFromPtr(&findEditProc)));
+    }
+    app.find_open = true;
+    positionFind();
+    const e = app.find_edit.?;
+    _ = w.ShowWindow(e, w.SW_SHOW);
+    _ = w.SetFocus(e);
+    _ = w.SendMessageW(e, w.EM_SETSEL, 0, -1);
+    if (app.find_len > 0) runFind();
+    _ = w.InvalidateRect(hwnd, null, w.FALSE);
+}
+
+fn closeFind() void {
+    if (!app.find_open) return;
+    app.find_open = false;
+    if (app.find_edit) |e| _ = w.ShowWindow(e, w.SW_HIDE);
+    // Leave the current match selected (Ctrl+C copies it).
+    if (app.match_current) |i| if (i < app.matches.items.len) {
+        const m = app.matches.items[i];
+        app.sel_a = m.start;
+        app.sel_b = m.start + m.len;
+    };
+    _ = w.SetFocus(app.hwnd);
+    _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+}
+
+/// Places the EDIT control inside the find box (pixels) and sizes its font for the DPI.
+fn positionFind() void {
+    const e = app.find_edit orelse return;
+    if (!app.find_open) return;
+    const k = app.dpi / 96;
+    const r = findRect();
+    const px = struct {
+        fn f(v: f32) i32 {
+            return @intFromFloat(@round(v));
+        }
+    }.f;
+    const font_px = px(15 * k);
+    if (app.find_font) |old| _ = w.DeleteObject(old);
+    app.find_font = w.CreateFontW(-font_px, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, L("Segoe UI"));
+    _ = w.SendMessageW(e, w.WM_SETFONT, @intFromPtr(app.find_font), 1);
+    _ = w.SendMessageW(e, w.EM_SETMARGINS, w.EC_LEFTMARGIN | w.EC_RIGHTMARGIN, @as(isize, px(6 * k)) | (@as(isize, px(6 * k)) << 16));
+    const h = font_px + px(8 * k);
+    _ = w.SetWindowPos(e, null, px((r.left + 10) * k), px((r.top + find_h / 2) * k) - @divTrunc(h, 2), px(220 * k), h, w.SWP_NOZORDER | w.SWP_NOACTIVATE);
+}
+
+fn findEditProc(h: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi) w.LRESULT {
+    switch (msg) {
+        w.WM_KEYDOWN => switch (wp) {
+            w.VK_RETURN, w.VK_F3 => {
+                findStep(if (w.GetKeyState(w.VK_SHIFT) < 0) -1 else 1);
+                return 0;
+            },
+            w.VK_ESCAPE => {
+                closeFind();
+                return 0;
+            },
+            'A' => if (w.GetKeyState(w.VK_CONTROL) < 0) {
+                _ = w.SendMessageW(h, w.EM_SETSEL, 0, -1);
+                return 0;
+            },
+            else => {},
+        },
+        w.WM_CHAR => if (wp == '\r' or wp == 0x1B or wp == 1) return 0, // no beep for Enter/Esc/Ctrl+A
+        else => {},
+    }
+    return w.CallWindowProcW(app.find_old_proc, h, msg, wp, lp);
+}
+
+/// New query typed: search, and jump to the first match at or after the top of the view.
+fn runFind() void {
+    const e = app.find_edit orelse return;
+    const n = w.GetWindowTextW(e, &app.find_query, app.find_query.len);
+    app.find_len = @intCast(@max(0, n));
+    refreshMatches();
+    app.match_current = null;
+    if (app.matches.items.len > 0) {
+        const top = posAtClient(tocW() + 1, chromeH() + 1);
+        var i: usize = 0;
+        while (i < app.matches.items.len and app.matches.items[i].start < top) i += 1;
+        app.match_current = if (i < app.matches.items.len) i else 0;
+        scrollToMatch();
+    }
+    _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+}
+
+fn refreshMatches() void {
+    const d = app.doc orelse return;
+    d.findAll(gpa, app.find_query[0..app.find_len], &app.matches) catch {};
+    if (app.match_current) |i| if (i >= app.matches.items.len) {
+        app.match_current = if (app.matches.items.len > 0) 0 else null;
+    };
+}
+
+fn findStep(dir: i32) void {
+    const n = app.matches.items.len;
+    if (n == 0) return;
+    const cur: i64 = if (app.match_current) |i| @intCast(i) else -1;
+    app.match_current = @intCast(@mod(cur + dir, @as(i64, @intCast(n))));
+    scrollToMatch();
+    _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+}
+
+/// Scrolls so the current match is comfortably in view (about a third down).
+fn scrollToMatch() void {
+    const d = app.doc orelse return;
+    const i = app.match_current orelse return;
+    const r = app.v.rangeTop(d, app.matches.items[i]) orelse return;
+    const view_top = app.scroll + chromeH() + find_h + 20;
+    const view_bottom = app.scroll + app.client_h - 20;
+    if (r.y < view_top or r.y + r.h > view_bottom) scrollTo(r.y - chromeH() - (app.client_h - chromeH()) / 3);
+}
+
+fn paintFind(rt: *d2d.HwndRenderTarget) void {
+    if (!app.find_open) return;
+    const r = findRect();
+    rt.fillRoundedRect(r, 6, app.res.brush(.code_bg));
+    rt.drawRoundedRect(r, 6, app.res.brush(.rule), 1);
+    var buf: [64]u8 = undefined;
+    const s = if (app.find_len == 0)
+        "Enter / Shift+Enter"
+    else if (app.matches.items.len == 0)
+        "No results"
+    else
+        std.fmt.bufPrint(&buf, "{d} of {d}{s}", .{ (app.match_current orelse 0) + 1, app.matches.items.len, if (app.matches.items.len >= 10000) "+" else "" }) catch return;
+    var wbuf: [64]u16 = undefined;
+    for (s, 0..) |c, k| wbuf[k] = c;
+    const f = app.pill_fmt orelse return;
+    const lay = app.res.dw.createTextLayout(wbuf[0..s.len], f, find_w - 240) orelse return;
+    defer d2d.release(lay);
+    const m = lay.metrics();
+    rt.drawText(r.left + 240, r.top + (find_h - m.height) / 2, lay, app.res.brush(.muted));
 }

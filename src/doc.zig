@@ -211,6 +211,101 @@ pub const Doc = struct {
         return self.images.items[s.start..][0..s.len];
     }
 
+    // --- text ranges (selection, copy, find). Positions are indexes into `text`; only text
+    // that belongs to blocks and table cells counts (not callout header lines etc.).
+
+    /// The block (or table cell) text span containing `pos`.
+    pub fn spanAt(self: *const Doc, pos: u32) ?Span {
+        for (self.blocks.items) |b| {
+            if (b.kind == .table) {
+                for (self.cellsOf(b.cells)) |c| if (pos >= c.text.start and pos <= c.text.start + c.text.len) return c.text;
+            } else if (pos >= b.text.start and pos <= b.text.start + b.text.len) return b.text;
+        }
+        return null;
+    }
+
+    /// The word around `pos` (letters, digits, '_'), within its block.
+    pub fn wordAt(self: *const Doc, pos: u32) Span {
+        const span = self.spanAt(pos) orelse return .{ .start = pos };
+        const t = self.text.items;
+        var a = pos;
+        var b = pos;
+        while (a > span.start and isWordChar(t[a - 1])) a -= 1;
+        while (b < span.start + span.len and isWordChar(t[b])) b += 1;
+        if (a == b and b < span.start + span.len) b += 1; // not on a word: select one character
+        return .{ .start = a, .len = b - a };
+    }
+
+    /// Plain text of [a, b) for the clipboard: blocks separated by line breaks, table cells by
+    /// tabs, decorations (link arrows) left out. Inline formulas copy as their LaTeX source.
+    pub fn copyText(self: *const Doc, gpa: Allocator, a: u32, b: u32, out: *std.ArrayList(u16)) !void {
+        var first = true;
+        for (self.blocks.items) |blk| {
+            if (blk.kind == .table) {
+                var row: ?u32 = null;
+                for (self.cellsOf(blk.cells), 0..) |c, k| {
+                    if (c.text.start + c.text.len < a or c.text.start >= b) {
+                        // Keep column positions for cells that are skipped inside a selected row.
+                        if (row != null and row.? == c.row and c.text.start < b) try out.append(gpa, '\t');
+                        continue;
+                    }
+                    if (row) |r| {
+                        try out.appendSlice(gpa, if (r == c.row) &.{'\t'} else &.{ '\r', '\n' });
+                    } else if (!first) try out.appendSlice(gpa, &.{ '\r', '\n' });
+                    row = c.row;
+                    first = false;
+                    try self.appendRange(gpa, c.text, c.runs, a, b, out);
+                    _ = k;
+                }
+                continue;
+            }
+            if (blk.text.start + blk.text.len < a or blk.text.start >= b) continue;
+            if (blk.text.len == 0 and blk.kind != .hr) continue;
+            if (!first) try out.appendSlice(gpa, &.{ '\r', '\n' });
+            first = false;
+            try self.appendRange(gpa, blk.text, blk.runs, a, b, out);
+        }
+    }
+
+    fn appendRange(self: *const Doc, gpa: Allocator, span: Span, runs: Span, a: u32, b: u32, out: *std.ArrayList(u16)) !void {
+        const lo = @max(a, span.start);
+        const hi = @min(b, span.start + span.len);
+        var p = lo;
+        while (p < hi) : (p += 1) {
+            if (self.isIcon(runs, p)) continue;
+            const c = self.text.items[p];
+            if (c == 0x2028) try out.appendSlice(gpa, &.{ '\r', '\n' }) else try out.append(gpa, c);
+        }
+    }
+
+    fn isIcon(self: *const Doc, runs: Span, pos: u32) bool {
+        for (self.runsOf(runs)) |r| if (pos >= r.start and pos < r.start + r.len) return r.style.icon;
+        return false;
+    }
+
+    /// All case-insensitive occurrences of `query` inside blocks and table cells, in order.
+    pub fn findAll(self: *const Doc, gpa: Allocator, query: []const u16, out: *std.ArrayList(Span)) !void {
+        out.clearRetainingCapacity();
+        if (query.len == 0) return;
+        for (self.blocks.items) |b| {
+            if (b.kind == .table) {
+                for (self.cellsOf(b.cells)) |c| try self.findIn(gpa, c.text, query, out);
+            } else try self.findIn(gpa, b.text, query, out);
+            if (out.items.len >= 10000) return;
+        }
+    }
+
+    fn findIn(self: *const Doc, gpa: Allocator, span: Span, query: []const u16, out: *std.ArrayList(Span)) !void {
+        if (span.len < query.len) return;
+        const t = self.text.items[span.start..][0..span.len];
+        var i: usize = 0;
+        outer: while (i + query.len <= t.len) : (i += 1) {
+            for (query, 0..) |q, k| if (fold(t[i + k]) != fold(q)) continue :outer;
+            try out.append(gpa, .{ .start = span.start + @as(u32, @intCast(i)), .len = @intCast(query.len) });
+            i += query.len - 1;
+        }
+    }
+
     /// Link index at an absolute text position within the given run span.
     pub fn linkAt(self: *const Doc, runs: Span, pos: u32) ?u32 {
         for (self.runsOf(runs)) |r| {
@@ -338,6 +433,18 @@ pub fn parse(gpa: Allocator, source: []const u8, dialect: Dialect) !*Doc {
     if (b.failed) return error.OutOfMemory;
     if (rc != 0) return error.ParseFailed;
     return doc;
+}
+
+fn isWordChar(c: u16) bool {
+    if (c < 0x80) return std.ascii.isAlphanumeric(@intCast(c)) or c == '_';
+    return c != 0x2028 and c != 0x00A0 and c != 0x202F and !(c >= 0x2000 and c <= 0x206F); // letters etc.
+}
+
+/// Simple case folding for find: ASCII and Latin-1 letters.
+fn fold(c: u16) u16 {
+    if (c >= 'A' and c <= 'Z') return c + 32;
+    if (c >= 0xC0 and c <= 0xDE and c != 0xD7) return c + 32;
+    return c;
 }
 
 fn isBlank(c: u16) bool {
@@ -1786,4 +1893,37 @@ test "multi-line $$ blocks are never read as Markdown (array rows starting with 
     try std.testing.expectEqual(Kind.math, b[3].kind);
     try std.testing.expectEqual(@as(u8, 1), b[3].depth); // stays inside the list item
     try std.testing.expect(b[4].marker == .number);
+}
+
+
+test "selection helpers: words, copy text, find" {
+    const src =
+        \\# Title
+        \\
+        \\Hello [web](https://x.org) world, and $x^2$ too.
+        \\
+        \\| a | b |
+        \\|---|---|
+        \\| 1 | 2 |
+        \\
+    ;
+    const d = try parse(std.testing.allocator, src, .github);
+    defer d.deinit();
+    const para = d.blocks.items[1].text;
+
+    // Double-click on "world" selects the word.
+    const w = d.wordAt(para.start + 13);
+    try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("world"), d.text.items[w.start..][0..w.len]);
+
+    // Copy everything: link arrow left out, blocks on separate lines, cells tab-separated.
+    var out: std.ArrayList(u16) = .empty;
+    defer out.deinit(std.testing.allocator);
+    try d.copyText(std.testing.allocator, 0, @intCast(d.text.items.len), &out);
+    try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("Title\r\nHello web world, and x^2 too.\r\na\tb\r\n1\t2"), out.items);
+
+    // Find is case-insensitive and stays inside blocks/cells.
+    var hits: std.ArrayList(Span) = .empty;
+    defer hits.deinit(std.testing.allocator);
+    try d.findAll(std.testing.allocator, std.unicode.utf8ToUtf16LeStringLiteral("O"), &hits);
+    try std.testing.expectEqual(@as(usize, 4), hits.items.len); // hellO, wOrld, tOO (two)
 }

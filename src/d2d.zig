@@ -494,6 +494,14 @@ pub const TextLayout = extern struct {
         if (!succeeded(self.vtbl.HitTestPoint(self, x, y, &trailing, &inside, &m))) return null;
         return if (inside != 0) m.text_position else null;
     }
+    /// The caret position nearest to (x, y), even outside the text (for selecting).
+    pub fn positionAt(self: *TextLayout, x: f32, y: f32) u32 {
+        var trailing: BOOL = 0;
+        var inside: BOOL = 0;
+        var m: HitTestMetrics = undefined;
+        if (!succeeded(self.vtbl.HitTestPoint(self, x, y, &trailing, &inside, &m))) return 0;
+        return m.text_position + (if (trailing != 0) m.length else 0);
+    }
     /// Fills `out` with the rectangles covering a text range; returns how many.
     pub fn rangeRects(self: *TextLayout, start: u32, len: u32, out: []HitTestMetrics) []HitTestMetrics {
         var n: u32 = 0;

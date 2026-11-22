@@ -18,7 +18,7 @@ pub fn build(b: *std.Build) void {
         .files = &.{ "md4c.c", "entity.c" },
         .flags = &.{ "-std=c99", "-DMD4C_USE_UTF8" },
     });
-    for ([_][]const u8{ "user32", "kernel32", "d2d1", "dwrite", "shell32", "advapi32", "dwmapi", "ole32" }) |lib| {
+    for ([_][]const u8{ "user32", "kernel32", "gdi32", "d2d1", "dwrite", "shell32", "advapi32", "dwmapi", "ole32" }) |lib| {
         mod.linkSystemLibrary(lib, .{});
     }
 

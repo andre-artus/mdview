@@ -33,8 +33,12 @@ mdview.exe --light file.md # or --dark: ignore the Windows light/dark setting
 | Alt+← / Alt+→, Backspace, mouse back/forward | History |
 | F5 | Reload (also automatic when the file changes on disk) |
 | Ctrl+B, toolbar button | Table of contents (remembered between runs) |
+| Drag, double-click (word), triple-click (paragraph), Shift+click | Select text |
+| Ctrl+A, Ctrl+C | Select all, copy (plain text; tables tab-separated, formulas as LaTeX) |
+| Ctrl+F, Enter / Shift+Enter, F3 / Shift+F3 | Find (all matches highlighted), next / previous |
 | Ctrl+1 / 2 / 3 | CommonMark / GFM / Obsidian (wiki links) |
-| Esc, Ctrl+W | Close |
+| Esc | Close the find box, else clear the selection, else close the window |
+| Ctrl+W | Close |
 
 Links: `#anchors` scroll to headings (GitHub slugs). Relative `.md` links open in place. Other local files
 open with their default app, and you're asked first for programs and scripts. http(s) and mailto links open in the browser.
@@ -93,8 +97,19 @@ Callouts: GitHub alerts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[
 
 ## Next
 
-- [ ] SVG images (via `ID2D1SvgDocument`); images inline in text (DirectWrite inline objects)
-- [ ] Text selection + copy, Ctrl+F
+In this order:
+
+- [ ] SVG images (via `ID2D1SvgDocument`)
+- [ ] Images inline in text (DirectWrite inline objects)
 - [ ] Footnotes (md4c lacks them)
-- [ ] Lazy layout for very large files; horizontal scroll for wide tables / long code lines
+- [ ] Lazy layout for very large files
+- [ ] Horizontal scroll for wide tables / long code lines
 - [ ] App icon resource
+
+Later:
+
+- [ ] Folder view: `mdview <folder>`, a dropped folder, or "Open in mdview" on a folder in Explorer. The sidebar gets a
+  Files | Contents switch; Files shows one folder at a time (breadcrumb / up), folders first then Markdown files
+  (natural sort, hidden folders skipped), updating live. Opens `README.md` / `index.md` if present. The opened folder
+  is the root for wiki links (found anywhere under it) and future cross-file search.
+  Extras: type-to-filter, full-text search across the folder, remember the last folder, a most-recently-used list.
