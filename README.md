@@ -10,7 +10,11 @@ ReleaseSmall build (1.3 MB of that is the embedded math font).
 zig build -Doptimize=ReleaseSmall      # zig-out\bin\mdview.exe
 zig build test                         # parser tests
 zig build run -- samples\sample.md
+.\scripts\update-release.ps1           # build into zig-out\test, update zig-out\release (even while it's open)
 ```
+
+`update-release.ps1` renames a running `zig-out\release\bin\mdview.exe` aside and copies the new build in; the next
+launch picks it up, and the old copy is deleted on a later run.
 
 Requires Zig 0.17.1. md4c is fetched by the build (see `build.zig.zon`); MicroTeX is vendored in `third_party/microtex`
 (see `VERSION.md` there) and compiled with Zig's bundled C++ toolchain. MSVC is not needed.

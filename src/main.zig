@@ -16,6 +16,7 @@ const L = w.L;
 const gpa = std.heap.c_allocator; // libc is linked for md4c anyway
 const TIMER_RELOAD = 1;
 const TIMER_AUTOSCROLL = 2; // while drag-selecting past the window edge
+const TIMER_NOTICE = 3; // hides the notice
 
 const HistoryEntry = struct { path: []u16, scroll: f32 };
 
@@ -68,6 +69,7 @@ const App = struct {
     mouse_x: f32 = 0, // last cursor position (client DIPs)
     mouse_y: f32 = 0,
     pill: ?*d2d.TextLayout = null, // hover status: where the link goes
+    notice: ?*d2d.TextLayout = null, // short-lived message in the same place (e.g. a rejected drop)
     pill_fmt: ?*d2d.TextFormat = null,
     tracking_mouse: bool = false,
 
@@ -392,17 +394,35 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             return 0;
         },
         w.WM_DROPFILES => {
+            // Open the first Markdown file among those dropped; anything else is refused.
             const drop: w.HDROP = @ptrFromInt(wp);
             var buf: [w.MAX_PATH_W]u16 = undefined;
-            const n = w.DragQueryFileW(drop, 0, &buf, buf.len);
+            var found: usize = 0;
+            const count = w.DragQueryFileW(drop, 0xFFFFFFFF, null, 0);
+            var k: u32 = 0;
+            while (k < count) : (k += 1) {
+                const n = w.DragQueryFileW(drop, k, &buf, buf.len);
+                if (n > 0 and n < buf.len and extIn(buf[0..n], &dm.markdown_exts)) {
+                    found = n;
+                    break;
+                }
+            }
             w.DragFinish(drop);
-            if (n > 0) {
+            if (found > 0) {
                 pushHistory();
-                _ = loadFile(buf[0..n], false);
+                _ = loadFile(buf[0..found], false);
+            } else {
+                showNotice("Not a Markdown file: mdview opens .md, .markdown, .mdown, .mkd, .mkdn, .mdwn, .mdx and .txt");
             }
             return 0;
         },
-        w.WM_TIMER => if (wp == TIMER_AUTOSCROLL) {
+        w.WM_TIMER => if (wp == TIMER_NOTICE) {
+            _ = w.KillTimer(hwnd, TIMER_NOTICE);
+            if (app.notice) |n| d2d.release(n);
+            app.notice = null;
+            _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            return 0;
+        } else if (wp == TIMER_AUTOSCROLL) {
             autoScroll();
             return 0;
         } else if (wp == TIMER_RELOAD) {
@@ -1015,8 +1035,21 @@ fn makePill(link: dm.Link) ?*d2d.TextLayout {
 }
 
 /// Bottom-left status label, like a browser's; hops right if the cursor is under it.
+/// A message in the hover pill's place for a few seconds.
+fn showNotice(msg: []const u8) void {
+    const hwnd = app.hwnd orelse return;
+    const f = app.pill_fmt orelse return;
+    var buf: [256]u16 = undefined;
+    const n = w.MultiByteToWideChar(w.CP_UTF8, 0, msg.ptr, @intCast(msg.len), &buf, buf.len);
+    if (n <= 0) return;
+    if (app.notice) |old| d2d.release(old);
+    app.notice = app.res.dw.createTextLayout(buf[0..@intCast(n)], f, 10000);
+    _ = w.SetTimer(hwnd, TIMER_NOTICE, 4000, null);
+    _ = w.InvalidateRect(hwnd, null, w.FALSE);
+}
+
 fn paintPill(rt: *d2d.HwndRenderTarget) void {
-    const lay = app.pill orelse return;
+    const lay = app.pill orelse app.notice orelse return;
     const m = lay.metrics();
     const pad_x: f32 = 10;
     const pad_y: f32 = 4;
