@@ -103,7 +103,7 @@ var app: App = .{};
 const Mark = struct { name: []const u8, ms: f64 };
 var trace = false;
 var theme_override: ?bool = null; // --light / --dark: ignore the Windows setting
-var software = true; // D2D software rasterizer: avoids ~250 ms GPU driver startup; --gpu to opt out
+var software = false; // --software: D2D's software rasterizer instead of the GPU
 var paint_ms: f64 = 0;
 var marks: [16]Mark = undefined;
 var nmarks: usize = 0;
@@ -130,8 +130,8 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
             theme_override = std.mem.eql(u16, a, L("--dark"));
             continue;
         }
-        if (std.mem.eql(u16, a, L("--gpu"))) {
-            software = false;
+        if (std.mem.eql(u16, a, L("--software")) or std.mem.eql(u16, a, L("--gpu"))) {
+            software = std.mem.eql(u16, a, L("--software")); // --gpu: the default, still accepted
             continue;
         }
         if (std.mem.eql(u16, a, L("--trace"))) {

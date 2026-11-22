@@ -26,7 +26,7 @@ mdview.exe file.md
 mdview.exe --register      # add to Explorer's "Open with" (per user, no admin)
 mdview.exe --unregister
 mdview.exe --trace file.md # per-phase startup timings + paint time in the title bar
-mdview.exe --gpu file.md   # hardware render target (slower to start, see below)
+mdview.exe --software file.md # D2D's software rasterizer instead of the GPU
 mdview.exe --light file.md # or --dark: ignore the Windows light/dark setting
 ```
 
@@ -107,9 +107,9 @@ Hovering a number previews the note; clicking jumps to it, and its ↩ jumps bac
   `third_party/microtex/lm-math/README`), lunasvg and plutovg (MIT; plutovg includes FreeType-derived code under the
   FreeType License, `third_party/lunasvg/plutovg/source/FTL.TXT`).
 
-- **Software rendering by default.** Creating a GPU device loads the graphics driver, which took about 250 ms on first paint
-  on the dev machine. The D2D software rasterizer paints a full 1900×1050 frame in about 3–4 ms, so it reaches the
-  first frame in about 100 ms instead of about 350 ms.
+- **GPU rendering by default.** Creating a GPU device loads the graphics driver: on the dev machine the first
+  frame appears after about 370 ms, against about 120 ms with `--software` (D2D's software rasterizer, which
+  paints a full 1900×1050 frame in about 3–4 ms). Both feel immediate in use.
 - **Large files are laid out lazily.** Creating DirectWrite layouts costs about 1 ms per KB of text, and they
   use a lot of memory, so documents over about 30k characters start from estimated block heights. Only what's on
   screen gets laid out; the rest is measured in the background when idle, keeping the view steady while the
