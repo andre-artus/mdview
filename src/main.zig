@@ -389,8 +389,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 const moved = app.sel_moved;
                 _ = w.ReleaseCapture(); // ends the drag (WM_CAPTURECHANGED)
                 // A click without dragging follows a link (if it went down and up on the same one).
-                if (!moved) if (app.down_link) |dl| if (linkAtCursor(lp) == dl) followLink(dl);
-            }
+                if (!moved) if (app.down_link) |dl| if (linkAtCursor(lp) == dl) followLink(dl);            }
             return 0;
         },
         w.WM_DROPFILES => {
@@ -921,6 +920,15 @@ fn followLink(index: u32) void {
                 scrollTo(0);
             } else if (d.findHeading(frag)) |i| jumpToBlock(@intCast(i));
         },
+        .footnote => {
+            const note = findFootnote(d, link.target) orelse return;
+            if (std.mem.startsWith(u8, link.target, "#fn-")) {
+                jumpToBlock(note.block);
+            } else if (app.v.rangeTop(d, .{ .start = note.ref_pos, .len = 1 })) |r| {
+                pushHistory(); // back to the reference
+                scrollTo(r.y - chromeH() - (app.client_h - chromeH()) / 3);
+            }
+        },
         .external => {
             const scheme = dm.schemeOf(link.target) orelse return;
             if (std.ascii.eqlIgnoreCase(scheme, "http") or std.ascii.eqlIgnoreCase(scheme, "https") or std.ascii.eqlIgnoreCase(scheme, "mailto")) {
@@ -942,6 +950,13 @@ fn followLink(index: u32) void {
             }
         },
     }
+}
+
+/// The footnote a "#fn-label" or "#fnref-label" link points at.
+fn findFootnote(d: *const dm.Doc, target: []const u8) ?dm.Footnote {
+    const label = if (std.mem.startsWith(u8, target, "#fn-")) target[4..] else if (std.mem.startsWith(u8, target, "#fnref-")) target[7..] else return null;
+    for (d.footnotes.items) |f| if (std.mem.eql(u8, f.label, label)) return f;
+    return null;
 }
 
 fn resolveImage(src: []const u8, buf: *[w.MAX_PATH_W]u16) ?[:0]const u16 {
@@ -994,6 +1009,7 @@ fn checkLinks(d: *dm.Doc) void {
     for (d.links.items) |*l| {
         l.broken = switch (l.kind) {
             .external => false,
+            .footnote => findFootnote(d, l.target) == null,
             .anchor => l.target.len > 1 and d.findHeading(l.target[1..]) == null,
             .markdown, .file => blk: {
                 var full: [w.MAX_PATH_W]u16 = undefined;
@@ -1019,6 +1035,7 @@ fn setHoverLink(link: ?u32) void {
 
 fn makePill(link: dm.Link) ?*d2d.TextLayout {
     const f = app.pill_fmt orelse return null;
+    if (link.kind == .footnote and !link.broken) return footnotePill(link, f);
     const note: []const u8 = if (link.broken) switch (link.kind) {
         .anchor => "   \u{2014}  heading not found",
         else => "   \u{2014}  file not found",
@@ -1033,6 +1050,46 @@ fn makePill(link: dm.Link) ?*d2d.TextLayout {
     const n = w.MultiByteToWideChar(w.CP_UTF8, 0, s.ptr, @intCast(s.len), &buf, buf.len);
     if (n <= 0) return null;
     return app.res.dw.createTextLayout(buf[0..@intCast(n)], f, 10000);
+}
+
+/// A footnote reference's pill previews the note; the note's back link says where it goes.
+fn footnotePill(link: dm.Link, f: *d2d.TextFormat) ?*d2d.TextLayout {
+    const d = app.doc orelse return null;
+    if (std.mem.startsWith(u8, link.target, "#fnref-"))
+        return app.res.dw.createTextLayout(L("Back to the reference"), f, 10000);
+    const note = findFootnote(d, link.target) orelse return null;
+    if (note.block >= d.blocks.items.len) return null;
+    const max = 240;
+    var buf: [max + 16]u16 = undefined;
+    var n: usize = 0;
+    var num: [12]u8 = undefined;
+    const idx = for (d.footnotes.items, 1..) |x, k| {
+        if (std.mem.eql(u8, x.label, note.label)) break k;
+    } else 0;
+    for (std.fmt.bufPrint(&num, "{d}.  ", .{idx}) catch "") |c| {
+        buf[n] = c;
+        n += 1;
+    }
+    // The note's first paragraph, without its back link; "…" if there is more.
+    var tbuf: [max]u16 = undefined;
+    var text = std.mem.trim(u16, d.plainText(d.blocks.items[note.block], &tbuf), &.{ ' ', 0x2028 });
+    const more = text.len == tbuf.len or (note.block + 1 < d.blocks.items.len and blk: {
+        const next = d.blocks.items[note.block + 1];
+        break :blk next.kind != .hr and !next.first_in_item;
+    });
+    if (std.mem.endsWith(u16, text, &.{0x21A9})) text = std.mem.trimEnd(u16, text[0 .. text.len - 1], &.{' '});
+    const take = @min(text.len, max - n - 1);
+    for (text[0..take]) |c| {
+        buf[n] = if (c == 0x2028) ' ' else c;
+        n += 1;
+    }
+    if (more or take < text.len) {
+        buf[n] = 0x2026;
+        n += 1;
+    }
+    const lay = app.res.dw.createTextLayout(buf[0..n], f, @max(120, @min(560, contentW() - 44))) orelse return null;
+    lay.setWrapping(d2d.WORD_WRAPPING_WRAP); // the pill format doesn't wrap: notes can be long
+    return lay;
 }
 
 /// Bottom-left status label, like a browser's; hops right if the cursor is under it.

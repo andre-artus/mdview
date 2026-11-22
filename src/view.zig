@@ -420,8 +420,14 @@ pub const View = struct {
             return null;
         }
         const t = it.text orelse return null;
-        const pos = t.hitTest(x - it.tx, y - it.ty) orelse return null;
-        return doc.linkAt(b.runs, b.text.start + pos);
+        if (t.hitTest(x - it.tx, y - it.ty)) |pos| if (doc.linkAt(b.runs, b.text.start + pos)) |l| return l;
+        // Footnote numbers are a few pixels wide: a near miss still counts.
+        for ([_]f32{ -4, 4 }) |dx| {
+            const pos = t.hitTest(x + dx - it.tx, y - it.ty) orelse continue;
+            const l = doc.linkAt(b.runs, b.text.start + pos) orelse continue;
+            if (doc.links.items[l].kind == .footnote) return l;
+        }
+        return null;
     }
 
     /// `x_off`: where the content area starts (right of the TOC panel, if open).

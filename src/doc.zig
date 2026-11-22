@@ -65,6 +65,7 @@ pub const LinkKind = enum {
     markdown, // local Markdown file: opens in mdview
     file, // other local file: opens in its default app
     external, // has a URL scheme: browser, mail app, ...
+    footnote, // #fn-label (to the note) or #fnref-label (back to the reference)
 
     /// True when following the link takes you out of mdview.
     pub fn leaves(k: LinkKind) bool {
@@ -117,6 +118,13 @@ pub const Callout = struct {
     frame: []const u8 = "",
 };
 
+/// A footnote: referenced as a superscript number link, its text in a section at the end.
+pub const Footnote = struct {
+    label: []const u8,
+    ref_pos: u32 = no_link, // text position of the first reference
+    block: u32 = no_link, // first block of the note in the footnote section
+};
+
 pub const Link = struct {
     target: []const u8,
     wiki: bool = false,
@@ -127,6 +135,7 @@ pub const Link = struct {
 
 /// Classifies a link target from its text alone (no filesystem access).
 pub fn classifyLink(target: []const u8, wiki: bool) LinkKind {
+    if (std.mem.startsWith(u8, target, "#fn-") or std.mem.startsWith(u8, target, "#fnref-")) return .footnote;
     if (target.len == 0 or target[0] == '#') return .anchor;
     if (schemeOf(target) != null) return .external;
     const path = target[0 .. std.mem.indexOfAny(u8, target, "#?") orelse target.len];
@@ -194,6 +203,7 @@ pub const Doc = struct {
     links: std.ArrayList(Link) = .empty,
     images: std.ArrayList(Image) = .empty,
     callouts: std.ArrayList(Callout) = .empty,
+    footnotes: std.ArrayList(Footnote) = .empty, // in number order (1, 2, ...)
 
     pub fn deinit(self: *Doc) void {
         var arena = self.arena; // Doc itself lives in the arena
@@ -418,7 +428,10 @@ pub fn parse(gpa: Allocator, source: []const u8, dialect: Dialect) !*Doc {
     doc.* = .{ .arena = arena };
     errdefer doc.deinit();
 
-    const src = try fenceRawLatex(doc.arena.allocator(), stripFrontMatter(source));
+    const fns = try extractFootnotes(doc.arena.allocator(), stripFrontMatter(source));
+    // Labels point into `source`, which the caller may free once parsing is done.
+    for (fns.notes) |n| try doc.footnotes.append(doc.arena.allocator(), .{ .label = try doc.arena.allocator().dupe(u8, n.label) });
+    const src = try fenceRawLatex(doc.arena.allocator(), fns.body);
     // UTF-16 never needs more code units than UTF-8 has bytes.
     try doc.text.ensureTotalCapacity(doc.arena.allocator(), src.len + 64);
 
@@ -434,7 +447,219 @@ pub fn parse(gpa: Allocator, source: []const u8, dialect: Dialect) !*Doc {
     const rc = md.md_parse(src.ptr, @intCast(src.len), &parser, &b);
     if (b.failed) return error.OutOfMemory;
     if (rc != 0) return error.ParseFailed;
+
+    // Footnote section: a rule, then each note as a numbered list item.
+    if (fns.notes.len > 0) {
+        try b.closeImplicit();
+        b.quote = 0;
+        b.nlists = 0;
+        b.pending = .none;
+        b.open = .{ .kind = .hr, .text_start = b.textLen(), .run_start = @intCast(doc.runs.items.len) };
+        try b.finish();
+        for (fns.notes, 0..) |n, k| {
+            doc.footnotes.items[k].block = @intCast(doc.blocks.items.len);
+            const tight = std.mem.indexOf(u8, std.mem.trim(u8, n.content, " \t\n"), "\n\n") == null;
+            b.lists[0] = .{ .ordered = true, .next = @intCast(k + 2), .tight = tight };
+            b.nlists = 1;
+            b.pending = .{ .number = @intCast(k + 1) };
+            b.item_start = true;
+            const note = try fenceRawLatex(doc.arena.allocator(), n.content);
+            if (md.md_parse(note.ptr, @intCast(note.len), &parser, &b) != 0 or b.failed) return error.ParseFailed;
+            try b.closeImplicit();
+        }
+        b.nlists = 0;
+    }
     return doc;
+}
+
+// ---------------------------------------------------------------- footnotes
+
+const FootnoteSrc = struct { label: []const u8, content: []const u8 };
+
+/// GFM/Pandoc footnotes (md4c has none): `[^label]: text` definitions (with indented or lazy
+/// continuation lines) are cut out; `[^label]` references, and Pandoc's inline `^[text]`,
+/// become superscript number links (`[²](#fn-label)`), numbered in order of first use. Notes
+/// come back in that order, each ending with a link back to its reference.
+fn extractFootnotes(a: Allocator, src: []const u8) !struct { body: []const u8, notes: []FootnoteSrc } {
+    if (std.mem.indexOf(u8, src, "[^") == null and std.mem.indexOf(u8, src, "^[") == null)
+        return .{ .body = src, .notes = &.{} };
+    var lines: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, src, '\n');
+    while (it.next()) |l| try lines.append(a, std.mem.trimEnd(u8, l, "\r"));
+
+    // Pass 1: definitions (outside code fences).
+    var defs: std.ArrayList(FootnoteSrc) = .empty;
+    const removed = try a.alloc(bool, lines.items.len);
+    @memset(removed, false);
+    var fence: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < lines.items.len) : (i += 1) {
+        const t = lineContent(lines.items[i]);
+        if (fence) |f| {
+            if (std.mem.startsWith(u8, t, f) and std.mem.trim(u8, t[f.len..], " \t").len == 0) fence = null;
+            continue;
+        }
+        if (fenceOpen(t)) |f| {
+            fence = f;
+            continue;
+        }
+        const def = footnoteDef(t) orelse continue;
+        var content: std.ArrayList(u8) = .empty;
+        try content.appendSlice(a, def.rest);
+        removed[i] = true;
+        var j = i + 1;
+        var prev_blank = false;
+        while (j < lines.items.len) : (j += 1) {
+            const l = lines.items[j];
+            const blank = std.mem.trim(u8, l, " \t").len == 0;
+            if (blank) {
+                // A blank line belongs to the note only if an indented line follows.
+                var k = j + 1;
+                while (k < lines.items.len and std.mem.trim(u8, lines.items[k], " \t").len == 0) k += 1;
+                if (k >= lines.items.len or indentOf(lines.items[k]) < 4) break;
+                try content.append(a, '\n');
+                removed[j] = true;
+                prev_blank = true;
+                continue;
+            }
+            if (footnoteDef(lineContent(l)) != null) break;
+            if (indentOf(l) >= 4) {
+                try content.append(a, '\n');
+                try content.appendSlice(a, l[4..]);
+            } else if (!prev_blank) {
+                try content.append(a, '\n'); // lazy continuation of the note's paragraph
+                try content.appendSlice(a, l);
+            } else break;
+            removed[j] = true;
+            prev_blank = false;
+        }
+        var dup = false;
+        for (defs.items) |d| dup = dup or std.mem.eql(u8, d.label, def.label);
+        if (!dup) try defs.append(a, .{ .label = def.label, .content = content.items });
+        i = j - 1;
+    }
+
+    // Pass 2: references, numbered in order of first use.
+    var notes: std.ArrayList(FootnoteSrc) = .empty;
+    var body: std.ArrayList(u8) = .empty;
+    try body.ensureTotalCapacity(a, src.len + 64);
+    fence = null;
+    var inline_count: usize = 0;
+    for (lines.items, 0..) |line, li| {
+        if (removed[li]) continue;
+        const t = lineContent(line);
+        if (fence) |f| {
+            if (std.mem.startsWith(u8, t, f) and std.mem.trim(u8, t[f.len..], " \t").len == 0) fence = null;
+            try body.appendSlice(a, line);
+            try body.append(a, '\n');
+            continue;
+        }
+        if (fenceOpen(t)) |f| {
+            fence = f;
+            try body.appendSlice(a, line);
+            try body.append(a, '\n');
+            continue;
+        }
+        var p: usize = 0;
+        var ticks: usize = 0; // inside an inline code span when odd
+        while (p < line.len) {
+            const c = line[p];
+            if (c == '`') ticks += 1;
+            if (ticks % 2 == 0 and c == '[' and p + 1 < line.len and line[p + 1] == '^') {
+                if (std.mem.indexOfScalarPos(u8, line, p + 2, ']')) |close| {
+                    const label = line[p + 2 .. close];
+                    const d = for (defs.items) |d| {
+                        if (std.mem.eql(u8, d.label, label)) break d;
+                    } else null;
+                    if (d != null and label.len > 0) {
+                        try appendRef(a, &body, &notes, d.?, label);
+                        p = close + 1;
+                        continue;
+                    }
+                }
+            }
+            if (ticks % 2 == 0 and c == '^' and p + 1 < line.len and line[p + 1] == '[') {
+                if (matchBracket(line, p + 1)) |close| {
+                    inline_count += 1;
+                    const label = try std.fmt.allocPrint(a, "inline-{d}", .{inline_count});
+                    try appendRef(a, &body, &notes, .{ .label = label, .content = line[p + 2 .. close] }, label);
+                    p = close + 1;
+                    continue;
+                }
+            }
+            try body.append(a, c);
+            p += 1;
+        }
+        try body.append(a, '\n');
+    }
+
+    // Each note ends with a link back to its reference.
+    for (notes.items) |*n| {
+        const trimmed = std.mem.trimEnd(u8, n.content, " \t\n");
+        const nl = std.mem.lastIndexOfScalar(u8, trimmed, '\n');
+        const last = trimmed[if (nl) |k| k + 1 else 0..];
+        // After a code fence or indented code the link needs its own paragraph.
+        const own = nl != null and (indentOf(last) >= 4 or fenceOpen(lineContent(last)) != null);
+        n.content = try std.fmt.allocPrint(a, "{s}{s}[\u{21A9}](#fnref-{s})\n", .{ trimmed, if (own) "\n\n" else " ", n.label });
+    }
+    return .{ .body = body.items, .notes = notes.items };
+}
+
+fn appendRef(a: Allocator, body: *std.ArrayList(u8), notes: *std.ArrayList(FootnoteSrc), d: FootnoteSrc, label: []const u8) !void {
+    var num: usize = 0;
+    for (notes.items, 1..) |n, k| if (std.mem.eql(u8, n.label, label)) {
+        num = k;
+    };
+    if (num == 0) {
+        try notes.append(a, d);
+        num = notes.items.len;
+    }
+    try body.append(a, '[');
+    try appendSuperscript(a, body, num);
+    try body.print(a, "](#fn-{s})", .{label});
+}
+
+fn appendSuperscript(a: Allocator, out: *std.ArrayList(u8), n: usize) !void {
+    const sup = [_][]const u8{ "\u{2070}", "\u{00B9}", "\u{00B2}", "\u{00B3}", "\u{2074}", "\u{2075}", "\u{2076}", "\u{2077}", "\u{2078}", "\u{2079}" };
+    var buf: [20]u8 = undefined;
+    const digits = std.fmt.bufPrint(&buf, "{d}", .{n}) catch return;
+    for (digits) |c| try out.appendSlice(a, sup[c - '0']);
+}
+
+/// `[^label]: rest` at the start of a line.
+fn footnoteDef(t: []const u8) ?struct { label: []const u8, rest: []const u8 } {
+    if (!std.mem.startsWith(u8, t, "[^")) return null;
+    const close = std.mem.indexOfScalar(u8, t, ']') orelse return null;
+    if (close + 1 >= t.len or t[close + 1] != ':' or close == 2) return null;
+    const label = t[2..close];
+    for (label) |c| if (c == ' ' or c == '\t') return null;
+    return .{ .label = label, .rest = std.mem.trim(u8, t[close + 2 ..], " \t") };
+}
+
+fn indentOf(line: []const u8) usize {
+    var n: usize = 0;
+    for (line) |c| {
+        if (c == ' ') n += 1 else if (c == '\t') n += 4 else break;
+    }
+    return n;
+}
+
+/// Index of the ']' matching the '[' at `open`.
+fn matchBracket(line: []const u8, open: usize) ?usize {
+    var depth: usize = 0;
+    var k = open;
+    while (k < line.len) : (k += 1) {
+        switch (line[k]) {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if (depth == 0) return k;
+            },
+            '\\' => k += 1,
+            else => {},
+        }
+    }
+    return null;
 }
 
 fn isWordChar(c: u16) bool {
@@ -1202,6 +1427,11 @@ const Builder = struct {
     }
 
     fn pushLink(b: *Builder, target: []const u8, wiki: bool, autolink: bool) !void {
+        if (std.mem.startsWith(u8, target, "#fn-")) {
+            for (b.doc.footnotes.items) |*f| if (f.ref_pos == no_link and std.mem.eql(u8, f.label, target[4..])) {
+                f.ref_pos = b.textLen();
+            };
+        }
         if (b.nlink < b.link_stack.len) b.link_stack[b.nlink] = b.link;
         b.nlink +|= 1;
         b.link = @intCast(b.doc.links.items.len);
@@ -1953,4 +2183,66 @@ test "inline images: placeholder spans, clickable images use the outer link" {
     const link = d.linkAt(para.runs, imgs[1].text.start + 2).?;
     try std.testing.expectEqualStrings("https://x.org", d.links.items[link].target);
     try std.testing.expectEqualStrings("b.svg", d.links.items[imgs[1].src_link].target);
+}
+
+
+test "footnotes: numbered references, notes collected at the end" {
+    const src =
+        \\Euler[^e] and Gauss[^g], Euler again[^e], an inline note^[Just this.] and an unknown[^x].
+        \\
+        \\[^g]: Carl Friedrich Gauss.
+        \\[^e]: Leonhard Euler,
+        \\lazy continuation.
+        \\
+        \\    A second paragraph.
+        \\
+        \\After the definitions.
+        \\
+        \\```
+        \\[^e] in code stays
+        \\```
+        \\
+    ;
+    const d = try parse(std.testing.allocator, src, .github);
+    defer d.deinit();
+    const fns = d.footnotes.items;
+    try std.testing.expectEqual(@as(usize, 3), fns.len);
+    try std.testing.expectEqualStrings("e", fns[0].label); // first used, so number 1
+    try std.testing.expectEqualStrings("g", fns[1].label);
+    try std.testing.expectEqualStrings("inline-1", fns[2].label);
+    for (fns) |f| {
+        try std.testing.expect(f.ref_pos != no_link);
+        try std.testing.expect(f.block != no_link);
+    }
+    // Body: "Euler¹ and Gauss², Euler again¹, an inline note³ and an unknown[^x]."
+    const body = d.slice(d.blocks.items[0].text);
+    try std.testing.expect(std.mem.indexOf(u16, body, std.unicode.utf8ToUtf16LeStringLiteral("Euler\u{00B9} and Gauss\u{00B2}")) != null);
+    try std.testing.expect(std.mem.indexOf(u16, body, std.unicode.utf8ToUtf16LeStringLiteral("note\u{00B3}")) != null);
+    try std.testing.expect(std.mem.indexOf(u16, body, std.unicode.utf8ToUtf16LeStringLiteral("[^x]")) != null);
+    try expectText(d, 1, "After the definitions.");
+    try std.testing.expectEqual(Kind.code, d.blocks.items[2].kind);
+    // Section: rule, then note 1 (two paragraphs), note 2, note 3; each numbered.
+    try std.testing.expectEqual(Kind.hr, d.blocks.items[3].kind);
+    const n1 = d.blocks.items[fns[0].block];
+    try std.testing.expect(n1.marker == .number and n1.marker.number == 1);
+    try std.testing.expect(std.mem.startsWith(u16, d.slice(n1.text), std.unicode.utf8ToUtf16LeStringLiteral("Leonhard Euler, lazy continuation.")));
+    const n2 = d.blocks.items[fns[1].block];
+    try std.testing.expect(n2.marker == .number and n2.marker.number == 2);
+    try std.testing.expectEqual(fns[0].block + 2, fns[1].block); // note 1 has two paragraphs
+    try std.testing.expectEqual(@as(usize, 8), d.blocks.items.len); // 3 body + hr + 2 + 1 + 1
+    try expectText(d, fns[2].block, "Just this. ?"); // ? stands for the non-ASCII ↩
+    const n3 = d.blocks.items[fns[2].block];
+    const back = d.linkAt(n3.runs, n3.text.start + 11) orelse return error.TestExpectedLink;
+    try std.testing.expectEqualStrings("#fnref-inline-1", d.links.items[back].target);
+    try std.testing.expectEqual(LinkKind.footnote, d.links.items[back].kind);
+}
+
+test "footnotes: labels outlive the source buffer" {
+    const gpa = std.testing.allocator;
+    const src = try gpa.dupe(u8, "Text[^label].\n\n[^label]: Note.\n");
+    const d = try parse(gpa, src, .github);
+    defer d.deinit();
+    @memset(src, 'x');
+    gpa.free(src);
+    try std.testing.expectEqualStrings("label", d.footnotes.items[0].label);
 }

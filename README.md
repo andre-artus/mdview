@@ -74,6 +74,11 @@ are typeset, `tikzpicture` shows a "not shown" note, `tcolorbox` becomes a callo
 Callouts: GitHub alerts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`) and Obsidian callouts
 (`> [!example] Custom title`, any type) are drawn as boxes; titles keep their formatting and inline math.
 
+Footnotes (md4c has none, so they're handled before parsing): references (`text[^1]`, `[^note]`, Pandoc's inline
+`^[text]`) become small superscript numbers, numbered in order of first use. Definitions (`[^note]: text`, with
+indented continuation paragraphs, lists and code) are collected at the end, after a rule, as a numbered list.
+Hovering a number previews the note; clicking jumps to it, and its ↩ jumps back. Undefined references stay as text.
+
 ## Layout
 
 | File | What |
@@ -106,7 +111,6 @@ Callouts: GitHub alerts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[
 
 In this order:
 
-- [ ] Footnotes (md4c lacks them)
 - [ ] Lazy layout for very large files
 - [ ] Horizontal scroll for wide tables / long code lines
 - [ ] App icon resource

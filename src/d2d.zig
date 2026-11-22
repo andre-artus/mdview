@@ -470,11 +470,15 @@ pub const TextLayout = extern struct {
         _ = self.vtbl.SetInlineObject(self, obj, r);
     }
     /// Baseline of the first line (distance from the top).
+    pub fn setWrapping(self: *TextLayout, wrap: u32) void {
+        _ = self.vtbl.fmt.SetWordWrapping(@ptrCast(self), wrap);
+    }
     pub fn firstBaseline(self: *TextLayout) f32 {
-        var lm: [1]LineMetrics = undefined;
+        // GetLineMetrics fills nothing unless the buffer holds every line.
+        var lm: [1024]LineMetrics = undefined;
         var n: u32 = 0;
-        _ = self.vtbl.GetLineMetrics(self, &lm, 1, &n);
-        return if (n > 0) lm[0].baseline else 0;
+        if (self.vtbl.GetLineMetrics(self, &lm, lm.len, &n) < 0 or n == 0) return 0;
+        return lm[0].baseline;
     }
     pub fn metrics(self: *TextLayout) TextMetrics {
         var m: TextMetrics = undefined;
