@@ -163,21 +163,42 @@ pub const Doc = struct {
         return null;
     }
 
+    /// A block's text without decorations (e.g. the arrow after links that leave mdview),
+    /// for heading slugs and the TOC. Truncated to `buf`.
+    pub fn plainText(self: *const Doc, b: Block, buf: []u16) []const u16 {
+        var n: usize = 0;
+        for (self.runsOf(b.runs)) |r| {
+            if (r.style.icon) continue;
+            const part = self.text.items[r.start..][0..@min(r.len, buf.len - n)];
+            @memcpy(buf[n..][0..part.len], part);
+            n += part.len;
+        }
+        return buf[0..n];
+    }
+
     /// Finds the heading whose GitHub-style slug equals `fragment` (UTF-8, may be percent-encoded).
     pub fn findHeading(self: *const Doc, fragment: []const u8) ?usize {
         var want_buf: [512]u8 = undefined;
         const want = percentDecode(fragment, &want_buf);
+
+        // Slug hashes of the headings seen so far, to number duplicates ("x", "x-1", "x-2", ...).
+        var nh: usize = 0;
+        for (self.blocks.items) |b| nh += @intFromBool(b.kind == .heading);
+        var stack: [256]u64 = undefined;
+        const hashes = if (nh <= stack.len) stack[0..nh] else std.heap.page_allocator.alloc(u64, nh) catch return null;
+        defer if (nh > stack.len) std.heap.page_allocator.free(hashes);
+        var k: usize = 0;
+
         for (self.blocks.items, 0..) |b, i| {
             if (b.kind != .heading) continue;
+            var tbuf: [512]u16 = undefined;
             var buf: [512]u8 = undefined;
-            const s = slugify(self.slice(b.text), &buf);
-            // Disambiguate duplicates GitHub-style: "x", "x-1", "x-2", ...
+            const s = slugify(self.plainText(b, &tbuf), &buf);
+            const h = std.hash.Wyhash.hash(0, s);
             var dup: usize = 0;
-            for (self.blocks.items[0..i]) |p| {
-                if (p.kind != .heading) continue;
-                var pbuf: [512]u8 = undefined;
-                if (std.mem.eql(u8, slugify(self.slice(p.text), &pbuf), s)) dup += 1;
-            }
+            for (hashes[0..k]) |ph| dup += @intFromBool(ph == h);
+            hashes[k] = h;
+            k += 1;
             if (dup == 0) {
                 if (std.ascii.eqlIgnoreCase(s, want)) return i;
             } else {
@@ -979,4 +1000,28 @@ test "links that leave mdview get a trailing arrow, bare URLs don't" {
         }
     }
     try std.testing.expectEqual(@as(usize, 2), icons);
+}
+
+test "heading slugs ignore the arrow after links that leave mdview" {
+    const d = try parse(std.testing.allocator, "## P\u{00E3}o de queijo ([about](https://example.org))\n\n## Method\n\n## Method\n", .github);
+    defer d.deinit();
+    try std.testing.expectEqual(@as(?usize, 0), d.findHeading("p\u{00E3}o-de-queijo-about"));
+    try std.testing.expectEqual(@as(?usize, 0), d.findHeading("p%C3%A3o-de-queijo-about"));
+    try std.testing.expectEqual(@as(?usize, 2), d.findHeading("method-1"));
+}
+
+test "handbook sample: 140 headings, every anchor resolves except the deliberate one" {
+    const d = try parse(std.testing.allocator, @embedFile("handbook.md"), .github);
+    defer d.deinit();
+    var headings: usize = 0;
+    for (d.blocks.items) |b| headings += @intFromBool(b.kind == .heading);
+    try std.testing.expectEqual(@as(usize, 140), headings);
+    var anchors: usize = 0;
+    for (d.links.items) |l| {
+        if (l.kind != .anchor) continue;
+        anchors += 1;
+        const found = d.findHeading(l.target[1..]) != null;
+        try std.testing.expectEqual(!std.mem.eql(u8, l.target, "#no-such-recipe"), found);
+    }
+    try std.testing.expectEqual(@as(usize, 9), anchors);
 }

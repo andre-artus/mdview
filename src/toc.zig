@@ -62,17 +62,11 @@ pub const Toc = struct {
         var y: f32 = pad_top;
         for (doc.blocks.items, 0..) |b, i| {
             if (b.kind != .heading) continue;
-            // Heading text without decorations (e.g. the arrow after links that leave mdview).
             var buf: [512]u16 = undefined;
-            var n: usize = 0;
-            for (doc.runsOf(b.runs)) |r| {
-                if (r.style.icon) continue;
-                const part = doc.text.items[r.start..][0..@min(r.len, buf.len - n)];
-                @memcpy(buf[n..][0..part.len], part);
-                n += part.len;
-            }
+            const text = doc.plainText(b, &buf);
+            const n = text.len;
             const depth: f32 = @floatFromInt(b.level - min_level);
-            const lay = dw.createTextLayout(buf[0..n], f, @max(40, width - 2 * pad_x - depth * indent));
+            const lay = dw.createTextLayout(text, f, @max(40, width - 2 * pad_x - depth * indent));
             if (b.level == min_level) if (lay) |l| l.setWeight(d2d.FONT_WEIGHT_SEMIBOLD, .{ .start = 0, .length = @intCast(n) });
             const h = (if (lay) |l| l.metrics().height else font_size * 1.3) + 2 * entry_pad_y;
             t.entries.append(gpa, .{ .block = @intCast(i), .level = b.level - min_level, .layout = lay, .y = y, .h = h }) catch {

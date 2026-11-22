@@ -48,6 +48,7 @@ pub fn build(b: *std.Build) void {
         .files = &.{ "md4c.c", "entity.c" },
         .flags = &.{ "-std=c99", "-DMD4C_USE_UTF8" },
     });
+    test_mod.addAnonymousImport("handbook.md", .{ .root_source_file = b.path("samples/handbook.md") });
     const tests = b.addTest(.{ .root_module = test_mod });
     b.step("test", "Run parser tests").dependOn(&b.addRunArtifact(tests).step);
 }
