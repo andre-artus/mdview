@@ -50,7 +50,10 @@ A diagram with width/height, gradients, strokes and dashes:
 
 ![Fractions](images/fractions.svg)
 
-Direct2D's SVG renderer doesn't draw `<text>`: the label below is missing, the shapes are drawn.
-(Export text as paths, e.g. `dvisvgm --no-fonts` for TikZ, to keep labels.)
+Text, CSS stylesheets, markers, patterns and masks (rendered by lunasvg):
+
+![Features](images/features.svg)
+
+A label in `<text>`:
 
 ![Labelled](images/labelled.svg)

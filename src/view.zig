@@ -821,16 +821,6 @@ fn paintImages(rt: *d2d.HwndRenderTarget, res: *const Res, imgs: *const images.S
         const look = imgs.look(bx.img);
         if (look.bitmap) |bm| {
             rt.drawBitmap(bm, r);
-        } else if (look.svg) |svg| {
-            // Laid out at its natural size; scaled into the box. Clipped so content outside
-            // the SVG's viewport doesn't spill over the page.
-            const dc = imgs.dc5 orelse continue;
-            const saved = rt.getTransform();
-            rt.pushClip(r);
-            rt.setTransform(d2d.Matrix3x2F.mul(d2d.Matrix3x2F.mul(.scaling(bx.w / look.w, bx.h / look.h), .translation(r.left, r.top)), saved));
-            dc.drawSvg(svg);
-            rt.setTransform(saved);
-            rt.popClip();
         } else if (bx.alt) |l| {
             rt.fillRoundedRect(r, theme.radius, res.brush(.code_bg));
             rt.drawRoundedRect(r, theme.radius, res.brush(.rule), 1);

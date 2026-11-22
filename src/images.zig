@@ -1,6 +1,6 @@
 //! Images in image blocks: sizes are probed when a document loads (so layout is final
-//! straight away), pixels are decoded on a background thread, and Direct2D bitmaps are
-//! created on the UI thread. Decoded images are kept by path + modification time, so a
+//! straight away), pixels are decoded on a background thread (WIC for raster images,
+//! lunasvg for SVG, at the on-screen size), and Direct2D bitmaps are created on the UI thread. Decoded images are kept by path + modification time, so a
 //! live reload of the Markdown file doesn't re-decode (or flash) unchanged images.
 
 const std = @import("std");
@@ -23,7 +23,6 @@ pub const Look = struct {
     w: f32 = 0, // natural size in pixels (upright)
     h: f32 = 0,
     bitmap: ?*d2d.Bitmap = null,
-    svg: ?*d2d.SvgDocument = null, // laid out at w x h; scale with a transform to draw
 };
 
 const Entry = struct {
@@ -34,13 +33,11 @@ const Entry = struct {
     state: State,
     pixels: ?wic.Pixels = null, // decoded, waiting for a render target
     bitmap: ?*d2d.Bitmap = null,
-    svg_data: ?[]u8 = null, // SVG file contents (parsed by Direct2D on the UI thread)
-    svg: ?*d2d.SvgDocument = null,
+    svg: bool = false, // rendered by lunasvg at the on-screen size (re-rendered on zoom/DPI changes)
+    svg_scale: f32 = 0, // scale of the last SVG render requested
     taken: bool = false, // scratch flag while re-syncing
 
     fn deinit(e: *Entry) void {
-        if (e.svg) |d| d2d.release(d);
-        if (e.svg_data) |b| gpa.free(b);
         if (e.bitmap) |b| d2d.release(b);
         if (e.pixels) |p| gpa.free(p.data);
         gpa.free(e.path);
@@ -57,7 +54,7 @@ pub const Store = struct {
     entries: std.ArrayList(Entry) = .empty,
     refs: std.ArrayList(Ref) = .empty, // parallel to doc.images
     next_id: u32 = 1,
-    dc5: ?*d2d.DeviceContext5 = null, // the render target's SVG interface (Windows 10 1703+)
+    scale: f32 = 1, // device pixels per image pixel at 100%: DPI / 96 x zoom (sizes SVG renders)
 
     /// Call once the window exists: decoding results are posted to it.
     pub fn setWindow(s: *Store, hwnd: w.HWND) void {
@@ -86,10 +83,35 @@ pub const Store = struct {
         for (old.items) |*e| if (!e.taken) e.deinit();
         old.deinit(gpa);
 
-        // Anything still waiting for pixels (new, or whose job was just cancelled) gets queued.
-        for (s.entries.items) |e| {
-            if (e.state == .pending and e.pixels == null and e.bitmap == null) worker.push(e.id, e.path);
+        // Anything still waiting for pixels (new, or whose job was just cancelled) gets queued,
+        // and SVGs rendered for another zoom level are rendered again.
+        for (s.entries.items) |*e| {
+            if (e.state == .pending and e.pixels == null and e.bitmap == null) {
+                s.queue(e);
+            } else if (e.svg and e.state == .ready and e.svg_scale != s.scale) s.queue(e);
         }
+    }
+
+    /// Zoom or DPI changed: SVGs are rendered again at the new size (the old bitmap stays
+    /// on screen, scaled, until the new one arrives).
+    pub fn setScale(s: *Store, scale: f32) void {
+        if (@abs(scale - s.scale) < 0.001) return;
+        s.scale = scale;
+        for (s.entries.items) |*e| if (e.svg and e.state != .failed and e.state != .missing) s.queue(e);
+    }
+
+    fn queue(s: *Store, e: *Entry) void {
+        if (!e.svg) return worker.push(e.id, e.path, .{ 0, 0 });
+        e.svg_scale = s.scale;
+        // Pixel size on screen at 100% width (layout may scale it down further), capped.
+        var pw = @as(f32, @floatFromInt(e.info.w)) * s.scale;
+        var ph = @as(f32, @floatFromInt(e.info.h)) * s.scale;
+        const longest = @max(pw, ph);
+        if (longest > max_side) {
+            pw *= max_side / longest;
+            ph *= max_side / longest;
+        }
+        worker.push(e.id, e.path, .{ @max(1, @as(u32, @intFromFloat(@round(pw)))), @max(1, @as(u32, @intFromFloat(@round(ph)))) });
     }
 
     fn refFor(s: *Store, src: []const u8, resolve: Resolver, old: *std.ArrayList(Entry)) Ref {
@@ -123,12 +145,13 @@ pub const Store = struct {
         };
         s.next_id +%= 1;
         if (exists and isSvg(path)) {
-            // SVG: size from the root element; Direct2D parses it when it's first drawn.
+            // SVG: size from the root element now; lunasvg renders it on the worker thread.
             if (readFile(path)) |bytes| {
+                defer gpa.free(bytes);
                 const sz = svgSize(bytes);
                 e.info = .{ .w = sz[0], .h = sz[1], .orient = 1 };
-                e.svg_data = bytes;
-                e.state = .ready;
+                e.svg = true;
+                e.state = .pending;
             } else e.state = .failed;
         } else if (exists) {
             if (s.ensureFactory()) |f| {
@@ -159,6 +182,15 @@ pub const Store = struct {
         defer gpa.destroy(r);
         for (s.entries.items) |*e| {
             if (e.id != r.id) continue;
+            if (e.svg) {
+                // A (re-)render: replace whatever is shown.
+                if (r.pixels) |p| {
+                    if (e.pixels) |old| gpa.free(old.data);
+                    e.pixels = p;
+                    e.state = .ready;
+                } else if (e.bitmap == null) e.state = .failed;
+                return true;
+            }
             if (e.state != .pending or e.pixels != null or e.bitmap != null) break; // duplicate result
             if (r.pixels) |p| {
                 e.pixels = p;
@@ -173,23 +205,12 @@ pub const Store = struct {
     /// Turns decoded pixels into bitmaps for this render target (call before painting).
     pub fn realize(s: *Store, rt: *d2d.HwndRenderTarget) void {
         for (s.entries.items) |*e| {
-            if (e.svg_data) |bytes| if (e.svg == null and e.state == .ready) {
-                if (s.dc5 == null) s.dc5 = d2d.DeviceContext5.fromTarget(rt);
-                const dc = s.dc5 orelse {
-                    e.state = .failed; // SVG needs Windows 10 1703 or later
-                    continue;
-                };
-                const stream = w.SHCreateMemStream(bytes.ptr, @intCast(bytes.len)) orelse {
-                    e.state = .failed;
-                    continue;
-                };
-                defer d2d.release(stream);
-                e.svg = dc.createSvg(stream, .{ .width = @floatFromInt(e.info.w), .height = @floatFromInt(e.info.h) });
-                if (e.svg == null) e.state = .failed;
-            };
             const p = e.pixels orelse continue;
-            e.bitmap = rt.createBitmap(p.w, p.h, p.data);
-            if (e.bitmap == null) e.state = .failed;
+            const bm = rt.createBitmap(p.w, p.h, p.data);
+            if (bm) |b| {
+                if (e.bitmap) |old| d2d.release(old);
+                e.bitmap = b;
+            } else if (e.bitmap == null) e.state = .failed;
             gpa.free(p.data);
             e.pixels = null;
         }
@@ -197,18 +218,12 @@ pub const Store = struct {
 
     /// The render target is going away: drop bitmaps and decode again for the next one.
     pub fn releaseBitmaps(s: *Store) void {
-        if (s.dc5) |dc| d2d.release(dc);
-        s.dc5 = null;
         for (s.entries.items) |*e| {
-            if (e.svg) |d| {
-                d2d.release(d); // recreated for the next render target by realize()
-                e.svg = null;
-            }
             const b = e.bitmap orelse continue;
             d2d.release(b);
             e.bitmap = null;
             e.state = .pending;
-            worker.push(e.id, e.path);
+            s.queue(e);
         }
     }
 
@@ -224,16 +239,29 @@ pub const Store = struct {
                     .w = @floatFromInt(e.info.w),
                     .h = @floatFromInt(e.info.h),
                     .bitmap = e.bitmap,
-                    .svg = e.svg,
                 };
             },
         };
     }
 };
 
-/// One background thread decoding images in document order.
+extern fn mdview_svg_render(data: [*]const u8, len: usize, width: c_int, height: c_int, out: [*]u8) bool;
+
+/// Renders an SVG file with lunasvg to premultiplied BGRA at exactly `px` (worker thread).
+fn renderSvg(path: [:0]const u16, px: [2]u32) ?wic.Pixels {
+    const bytes = readFile(path) orelse return null;
+    defer gpa.free(bytes);
+    const data = gpa.alloc(u8, @as(usize, px[0]) * px[1] * 4) catch return null;
+    if (!mdview_svg_render(bytes.ptr, bytes.len, @intCast(px[0]), @intCast(px[1]), data.ptr)) {
+        gpa.free(data);
+        return null;
+    }
+    return .{ .data = data, .w = px[0], .h = px[1] };
+}
+
+/// One background thread decoding images (and rendering SVGs) in document order.
 const worker = struct {
-    const Job = struct { id: u32, path: [:0]u16 };
+    const Job = struct { id: u32, path: [:0]u16, svg_px: [2]u32 }; // svg_px {0, 0}: raster image
     pub const Result = struct { id: u32, pixels: ?wic.Pixels };
 
     var lock: w.SRWLOCK = .{};
@@ -250,10 +278,16 @@ const worker = struct {
         _ = w.SetEvent(event.?); // jobs may have been queued before the window existed
     }
 
-    fn push(id: u32, path: [:0]const u16) void {
+    fn push(id: u32, path: [:0]const u16, svg_px: [2]u32) void {
         const copy = gpa.dupeSentinel(u16, path, 0) catch return;
         w.AcquireSRWLockExclusive(&lock);
-        jobs.append(gpa, .{ .id = id, .path = copy }) catch gpa.free(copy);
+        // A newer request for the same image replaces a queued one (e.g. while zooming).
+        for (jobs.items, 0..) |j, k| if (j.id == id) {
+            gpa.free(j.path);
+            _ = jobs.orderedRemove(k);
+            break;
+        };
+        jobs.append(gpa, .{ .id = id, .path = copy, .svg_px = svg_px }) catch gpa.free(copy);
         w.ReleaseSRWLockExclusive(&lock);
         if (event) |e| _ = w.SetEvent(e);
     }
@@ -278,7 +312,9 @@ const worker = struct {
         while (true) {
             _ = w.WaitForSingleObject(event.?, w.INFINITE);
             while (pop()) |job| {
-                const px = if (f) |fac| wic.decode(fac, job.path, max_side, gpa) else null;
+                const px = if (job.svg_px[0] > 0)
+                    renderSvg(job.path, job.svg_px)
+                else if (f) |fac| wic.decode(fac, job.path, max_side, gpa) else null;
                 gpa.free(job.path);
                 const r = gpa.create(Result) catch {
                     if (px) |p| gpa.free(p.data);

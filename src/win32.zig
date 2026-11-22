@@ -313,6 +313,3 @@ pub extern "gdi32" fn CreateSolidBrush(u32) callconv(.winapi) ?HANDLE;
 pub extern "gdi32" fn SetTextColor(HANDLE, u32) callconv(.winapi) u32;
 pub extern "gdi32" fn SetBkColor(HANDLE, u32) callconv(.winapi) u32;
 pub extern "gdi32" fn DeleteObject(HANDLE) callconv(.winapi) BOOL;
-
-/// IStream over a copy of the bytes (shlwapi); release with d2d.release.
-pub extern "shlwapi" fn SHCreateMemStream(data: [*]const u8, len: u32) callconv(.winapi) ?*anyopaque;

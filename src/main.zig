@@ -645,6 +645,7 @@ fn relayout() void {
     const old_h = app.v.height;
     const t0 = qpc();
     buildBanner();
+    app.imgs.setScale(app.dpi / 96 * app.res.zoom); // SVGs render at the on-screen size
     app.v.build(&app.res, d, &app.imgs, contentW(), chromeH());
     app.layout_ms = msSince(t0);
     app.laid_w = contentW();

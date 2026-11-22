@@ -18,7 +18,7 @@ pub fn build(b: *std.Build) void {
         .files = &.{ "md4c.c", "entity.c" },
         .flags = &.{ "-std=c99", "-DMD4C_USE_UTF8" },
     });
-    for ([_][]const u8{ "user32", "kernel32", "gdi32", "d2d1", "dwrite", "shell32", "shlwapi", "advapi32", "dwmapi", "ole32" }) |lib| {
+    for ([_][]const u8{ "user32", "kernel32", "gdi32", "d2d1", "dwrite", "shell32", "advapi32", "dwmapi", "ole32" }) |lib| {
         mod.linkSystemLibrary(lib, .{});
     }
 
@@ -38,6 +38,21 @@ pub fn build(b: *std.Build) void {
     };
     mod.addCSourceFiles(.{ .root = b.path("third_party/microtex/lib"), .files = microtex_sources, .flags = mtx_flags });
     mod.addCSourceFiles(.{ .root = b.path("cpp"), .files = &.{"math_shim.cpp"}, .flags = mtx_flags });
+    // lunasvg + plutovg for SVG images (vendored in third_party/lunasvg, see VERSION.md there).
+    mod.addIncludePath(b.path("third_party/lunasvg/include"));
+    mod.addIncludePath(b.path("third_party/lunasvg/plutovg/include"));
+    mod.addCSourceFiles(.{
+        .root = b.path("third_party/lunasvg/plutovg/source"),
+        .files = &.{ "plutovg-blend.c", "plutovg-canvas.c", "plutovg-font.c", "plutovg-ft-math.c", "plutovg-ft-raster.c", "plutovg-ft-stroker.c", "plutovg-matrix.c", "plutovg-paint.c", "plutovg-path.c", "plutovg-rasterize.c", "plutovg-surface.c" },
+        .flags = &.{ "-std=c11", "-DPLUTOVG_BUILD", "-DPLUTOVG_BUILD_STATIC", "-fno-sanitize=undefined", "-Wno-everything" },
+    });
+    const svg_flags = &[_][]const u8{ "-std=c++17", "-DLUNASVG_BUILD", "-DLUNASVG_BUILD_STATIC", "-DPLUTOVG_BUILD_STATIC", "-fno-sanitize=undefined", "-Wno-everything" };
+    mod.addCSourceFiles(.{
+        .root = b.path("third_party/lunasvg/source"),
+        .files = &.{ "graphics.cpp", "lunasvg.cpp", "svgelement.cpp", "svggeometryelement.cpp", "svglayoutstate.cpp", "svgpaintelement.cpp", "svgparser.cpp", "svgproperty.cpp", "svgrenderstate.cpp", "svgtextelement.cpp" },
+        .flags = svg_flags,
+    });
+    mod.addCSourceFiles(.{ .root = b.path("cpp"), .files = &.{"svg_shim.cpp"}, .flags = svg_flags });
     // The math font: Latin Modern Math metrics + glyph outlines (GUST Font License).
     mod.addAnonymousImport("math-font.clm2", .{ .root_source_file = b.path("third_party/microtex/lm-math/latinmodern-math.clm2") });
 
