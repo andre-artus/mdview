@@ -63,7 +63,7 @@ pub const Toc = struct {
         for (doc.blocks.items, 0..) |b, i| {
             if (b.kind != .heading) continue;
             var buf: [512]u16 = undefined;
-            const text = doc.plainText(b, &buf);
+            const text = std.mem.trim(u16, doc.plainText(b, &buf), &.{ ' ', 0x2028 });
             const n = text.len;
             const depth: f32 = @floatFromInt(b.level - min_level);
             const lay = dw.createTextLayout(text, f, @max(40, width - 2 * pad_x - depth * indent));

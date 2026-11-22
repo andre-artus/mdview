@@ -8,6 +8,7 @@ const dm = @import("doc.zig");
 const images = @import("images.zig");
 const math = @import("math.zig");
 const callout = @import("callout.zig");
+const w32 = @import("win32.zig");
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
 const TextLayout = d2d.TextLayout;
@@ -165,6 +166,9 @@ pub const View = struct {
     pub fn build(v: *View, res: *Res, doc: *const dm.Doc, imgs: *const images.Store, width: f32, top: f32) void {
         v.release();
         math.beginBuild();
+        layout_imgs = imgs;
+        layout_arena = v.arena.allocator();
+        defer layout_imgs = null;
         defer math.endBuild(); // frees formulas this layout no longer uses
         const a = v.arena.allocator();
         const blocks = doc.blocks.items;
@@ -425,6 +429,8 @@ pub const View = struct {
         rt.setTransform(.translation(x_off, -scroll));
         math.paint_ctx = .{ .rt = rt, .brush = res.scratch.?, .fg = res.palette.get(.text) };
         defer math.paint_ctx = null;
+        img_paint = .{ .rt = rt, .res = res, .imgs = imgs };
+        defer img_paint = null;
         const top = scroll - 8;
         const bottom = scroll + view_h + 8;
         const s = res.size();
@@ -603,8 +609,8 @@ fn paintTable(rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, b:
 
 fn makeText(res: *Res, doc: *const dm.Doc, text: dm.Span, runs: dm.Span, fmt: ?*TextFormat, width: f32, base_size: f32) ?*TextLayout {
     var f = fmt orelse return null;
-    // Body text with inline math uses proportional line spacing, so tall formulas get room.
-    if (f == res.body) for (doc.runsOf(runs)) |r| if (r.style.math) {
+    // Body text with inline math or pictures uses proportional line spacing, so tall ones get room.
+    if (f == res.body) for (doc.runsOf(runs)) |r| if (r.style.math or r.style.image) {
         f = res.body_math orelse f;
         break;
     };
@@ -642,7 +648,104 @@ fn makeText(res: *Res, doc: *const dm.Doc, text: dm.Span, runs: dm.Span, fmt: ?*
         }
         if (r.style.icon) lay.setSize(base_size * 0.85, range);
     }
+    placeInlineImages(res, doc, text, lay, width);
     return lay;
+}
+
+// ---------------------------------------------------------------- images inside text
+
+/// Set during View.build / View.paint for the inline image objects.
+var layout_imgs: ?*const images.Store = null;
+var layout_arena: ?std.mem.Allocator = null;
+var img_paint: ?struct { rt: *d2d.HwndRenderTarget, res: *const Res, imgs: *const images.Store } = null;
+
+/// A picture in the text flow: replaces its "[alt]" placeholder, sits on the baseline.
+const ImgObj = extern struct {
+    obj: d2d.InlineObject = .{ .vtbl = &img_vtbl },
+    index: u32, // into doc.images
+    w: f32,
+    h: f32,
+};
+
+/// Swaps each image's "[alt]" text in `text` for the picture, if it can be shown (remote and
+/// missing images keep their alt text).
+fn placeInlineImages(res: *Res, doc: *const dm.Doc, text: dm.Span, lay: *TextLayout, width: f32) void {
+    const imgs = layout_imgs orelse return;
+    const a = layout_arena orelse return;
+    const end = text.start + text.len;
+    for (doc.images.items, 0..) |img, k| {
+        if (img.text.start < text.start or img.text.len == 0) continue;
+        if (img.text.start + img.text.len > end) break; // images are in text order
+        const look = imgs.look(@intCast(k));
+        if (!(look.state == .pending or look.state == .ready) or look.w <= 0 or look.h <= 0) continue;
+        var iw = look.w * res.zoom;
+        var ih = look.h * res.zoom;
+        if (iw > width) {
+            ih *= width / iw;
+            iw = width;
+        }
+        const o = a.create(ImgObj) catch return;
+        o.* = .{ .index = @intCast(k), .w = @round(iw), .h = @round(ih) };
+        lay.setInline(&o.obj, .{ .start = img.text.start - text.start, .length = img.text.len });
+    }
+}
+
+const img_vtbl: d2d.InlineObject.Vtbl = .{
+    .unk = .{ .QueryInterface = imgQuery, .AddRef = imgAddRef, .Release = imgRelease },
+    .Draw = imgDraw,
+    .GetMetrics = imgMetrics,
+    .GetOverhangMetrics = imgOverhang,
+    .GetBreakConditions = imgBreak,
+};
+
+fn imgOf(obj: *d2d.InlineObject) *ImgObj {
+    return @fieldParentPtr("obj", obj);
+}
+
+fn imgQuery(self: *anyopaque, iid: *const d2d.GUID, out: *?*anyopaque) callconv(.winapi) w32.HRESULT {
+    const eq = std.mem.eql;
+    if (eq(u8, std.mem.asBytes(iid), std.mem.asBytes(&d2d.InlineObject.iid)) or eq(u8, std.mem.asBytes(iid), std.mem.asBytes(&d2d.IID_IUnknown))) {
+        out.* = self;
+        return 0;
+    }
+    out.* = null;
+    return @bitCast(@as(u32, 0x80004002)); // E_NOINTERFACE
+}
+// Lifetime: the view's layout arena (freed after the layouts that use them).
+fn imgAddRef(_: *anyopaque) callconv(.winapi) u32 {
+    return 1;
+}
+fn imgRelease(_: *anyopaque) callconv(.winapi) u32 {
+    return 1;
+}
+
+fn imgDraw(obj: *d2d.InlineObject, _: ?*anyopaque, _: ?*anyopaque, x: f32, y: f32, _: w32.BOOL, _: w32.BOOL, _: ?*anyopaque) callconv(.winapi) w32.HRESULT {
+    const ctx = img_paint orelse return 0;
+    const o = imgOf(obj);
+    const r: d2d.RectF = .{ .left = x, .top = y, .right = x + o.w, .bottom = y + o.h };
+    if (ctx.imgs.look(o.index).bitmap) |bm| {
+        ctx.rt.drawBitmap(bm, r);
+    } else {
+        ctx.rt.fillRoundedRect(r, 3, ctx.res.brush(.code_bg)); // still decoding
+    }
+    return 0;
+}
+
+fn imgMetrics(obj: *d2d.InlineObject, m: *d2d.InlineObjectMetrics) callconv(.winapi) w32.HRESULT {
+    const o = imgOf(obj);
+    m.* = .{ .width = o.w, .height = o.h, .baseline = o.h, .supports_sideways = 0 };
+    return 0;
+}
+
+fn imgOverhang(_: *d2d.InlineObject, m: *d2d.OverhangMetrics) callconv(.winapi) w32.HRESULT {
+    m.* = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 };
+    return 0;
+}
+
+fn imgBreak(_: *d2d.InlineObject, before: *u32, after: *u32) callconv(.winapi) w32.HRESULT {
+    before.* = 0; // DWRITE_BREAK_CONDITION_NEUTRAL
+    after.* = 0;
+    return 0;
 }
 
 fn makeMarker(res: *Res, m: dm.Marker) ?*TextLayout {

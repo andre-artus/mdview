@@ -79,6 +79,7 @@ pub const Image = struct {
     link: u32 = no_link, // enclosing link (clickable image), if any
     src_link: u32 = no_link, // the image's own link to its file
     alt: Span = .{}, // alt text (without the brackets)
+    text: Span = .{}, // the whole "[alt]" placeholder in the text (replaced by the picture in text)
 };
 
 /// A callout box: a blockquote starting with "[!type] title" (GitHub alerts, Obsidian
@@ -314,12 +315,13 @@ pub const Doc = struct {
         return null;
     }
 
-    /// A block's text without decorations (e.g. the arrow after links that leave mdview),
-    /// for heading slugs and the TOC. Truncated to `buf`.
+    /// A block's text without decorations (the arrow after links that leave mdview) or image
+    /// placeholders ("[alt]"), like a browser's text content: for heading slugs and the TOC.
+    /// Truncated to `buf`.
     pub fn plainText(self: *const Doc, b: Block, buf: []u16) []const u16 {
         var n: usize = 0;
         for (self.runsOf(b.runs)) |r| {
-            if (r.style.icon) continue;
+            if (r.style.icon or r.style.image) continue;
             const part = self.text.items[r.start..][0..@min(r.len, buf.len - n)];
             @memcpy(buf[n..][0..part.len], part);
             n += part.len;
@@ -1246,14 +1248,19 @@ const Builder = struct {
                 const d: *const md.ImgDetail = @ptrCast(@alignCast(detail.?));
                 const outer = b.link;
                 try b.pushLink(d.src.slice(), false, false);
+                const src_link = b.link;
+                // In a link ([![badge](b.svg)](url)), the picture's text belongs to that link.
+                if (outer != no_link) b.link = outer;
                 b.image += 1;
+                const start = b.textLen();
                 try b.appendStyled("[");
                 b.cur_img = @intCast(b.doc.images.items.len);
                 try b.doc.images.append(b.gpa, .{
-                    .src = b.doc.links.items[b.link].target,
+                    .src = b.doc.links.items[src_link].target,
                     .link = outer,
-                    .src_link = b.link,
+                    .src_link = src_link,
                     .alt = .{ .start = b.textLen() },
+                    .text = .{ .start = start },
                 });
             },
             else => {},
@@ -1290,12 +1297,17 @@ const Builder = struct {
                 b.popLink();
             },
             .img => {
-                if (b.cur_img != no_link) {
-                    const img = &b.doc.images.items[b.cur_img];
+                const cur = b.cur_img;
+                if (cur != no_link) {
+                    const img = &b.doc.images.items[cur];
                     img.alt.len = b.textLen() - img.alt.start;
                     b.cur_img = no_link;
                 }
                 try b.appendStyled("]");
+                if (cur != no_link) {
+                    const img = &b.doc.images.items[cur];
+                    img.text.len = b.textLen() - img.text.start;
+                }
                 b.image -|= 1;
                 b.popLink();
             },
@@ -1926,4 +1938,19 @@ test "selection helpers: words, copy text, find" {
     defer hits.deinit(std.testing.allocator);
     try d.findAll(std.testing.allocator, std.unicode.utf8ToUtf16LeStringLiteral("O"), &hits);
     try std.testing.expectEqual(@as(usize, 4), hits.items.len); // hellO, wOrld, tOO (two)
+}
+
+
+test "inline images: placeholder spans, clickable images use the outer link" {
+    const d = try parse(std.testing.allocator, "Build ![ok](ok.svg) and [![badge](b.svg)](https://x.org) done.\n", .github);
+    defer d.deinit();
+    const imgs = d.images.items;
+    try std.testing.expectEqual(@as(usize, 2), imgs.len);
+    try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("[ok]"), d.slice(imgs[0].text));
+    try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("[badge]"), d.slice(imgs[1].text));
+    // The badge's text links to the page, not to the picture file.
+    const para = d.blocks.items[0];
+    const link = d.linkAt(para.runs, imgs[1].text.start + 2).?;
+    try std.testing.expectEqualStrings("https://x.org", d.links.items[link].target);
+    try std.testing.expectEqualStrings("b.svg", d.links.items[imgs[1].src_link].target);
 }

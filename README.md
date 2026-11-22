@@ -57,8 +57,8 @@ plus SVG)
 shows them at natural size, scaled down to fit and laid out side by side. Phone photos are rotated per their EXIF tag.
 Sizes are read when the document loads; pixels are decoded on a background thread (downscaled to at most 2048 px),
 and kept across live reloads. SVG is rendered by lunasvg on the same thread at the on-screen size (re-rendered
-on zoom or DPI changes): text with system fonts, CSS stylesheets, masks, patterns, markers; no filters. Missing and remote images show their alt text in a box. Images in the middle of a sentence
-still show as `[alt]` text.
+on zoom or DPI changes): text with system fonts, CSS stylesheets, masks, patterns, markers; no filters. Missing and remote images show their alt text in a box. Images inside text (icons, badges, in table cells
+and headings) sit on the baseline at their natural size; a picture inside a link follows that link.
 
 Math: `$...$` inline (sits in the text; lines with tall formulas grow), `$$...$$` on its own line and ```` ```math ````
 blocks are centred display formulas. Rendered by MicroTeX with the Latin Modern Math font, glyph outlines drawn as
@@ -106,7 +106,6 @@ Callouts: GitHub alerts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[
 
 In this order:
 
-- [ ] Images inline in text (DirectWrite inline objects)
 - [ ] Footnotes (md4c lacks them)
 - [ ] Lazy layout for very large files
 - [ ] Horizontal scroll for wide tables / long code lines

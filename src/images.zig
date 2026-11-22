@@ -72,13 +72,8 @@ pub const Store = struct {
         s.entries = .empty;
         for (old.items) |*e| e.taken = false;
 
-        for (doc.blocks.items) |b| {
-            if (b.kind != .images) continue;
-            var idx = b.images.start;
-            while (idx < b.images.start + b.images.len) : (idx += 1) {
-                s.refs.items[idx] = s.refFor(doc.images.items[idx].src, resolve, &old);
-            }
-        }
+        // Every image: those in image-only paragraphs and those inside text.
+        for (doc.images.items, 0..) |img, idx| s.refs.items[idx] = s.refFor(img.src, resolve, &old);
 
         for (old.items) |*e| if (!e.taken) e.deinit();
         old.deinit(gpa);

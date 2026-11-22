@@ -30,7 +30,17 @@ A remote image (not loaded; click opens it in the browser):
 
 ![CommonMark logo](https://commonmark.org/help/images/favicon.png)
 
-An image in the middle of a sentence ![tiny](images/basil.png) stays as its alt text for now.
+Images inside text sit on the baseline: done ![ok](images/ok.svg), needs a look ![warning](images/warn.svg),
+and a clickable badge [![build passing](images/badge.svg)](https://github.com/sammycage/lunasvg) that links
+to a page. A large picture in a sentence ![basil](images/basil.png) makes its line taller.
+A missing one keeps its alt text: ![a missing icon](images/nope.svg).
+
+| Status | Task |
+|---|---|
+| ![ok](images/ok.svg) | Images in table cells |
+| ![warning](images/warn.svg) | Still to check |
+
+### ![ok](images/ok.svg) A heading with an icon
 
 - Images work in list items too:
 
