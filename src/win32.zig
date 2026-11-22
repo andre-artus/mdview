@@ -1,0 +1,242 @@
+//! Minimal hand-written Win32 bindings: only what mdview uses.
+
+pub const BOOL = i32;
+pub const TRUE: BOOL = 1;
+pub const FALSE: BOOL = 0;
+pub const HANDLE = *anyopaque;
+pub const HWND = *opaque {};
+pub const HINSTANCE = *opaque {};
+pub const HKEY = *opaque {};
+pub const HDROP = *opaque {};
+pub const WPARAM = usize;
+pub const LPARAM = isize;
+pub const LRESULT = isize;
+pub const HRESULT = i32;
+pub const WSTR = [*:0]const u16;
+
+pub const WNDPROC = *const fn (HWND, u32, WPARAM, LPARAM) callconv(.winapi) LRESULT;
+
+pub const POINT = extern struct { x: i32, y: i32 };
+pub const RECT = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
+pub const MSG = extern struct {
+    hwnd: ?HWND,
+    message: u32,
+    wParam: WPARAM,
+    lParam: LPARAM,
+    time: u32,
+    pt: POINT,
+    lPrivate: u32,
+};
+pub const WNDCLASSEXW = extern struct {
+    cbSize: u32 = @sizeOf(WNDCLASSEXW),
+    style: u32 = 0,
+    lpfnWndProc: WNDPROC,
+    cbClsExtra: i32 = 0,
+    cbWndExtra: i32 = 0,
+    hInstance: ?HINSTANCE = null,
+    hIcon: ?HANDLE = null,
+    hCursor: ?HANDLE = null,
+    hbrBackground: ?HANDLE = null,
+    lpszMenuName: ?WSTR = null,
+    lpszClassName: WSTR,
+    hIconSm: ?HANDLE = null,
+};
+pub const SCROLLINFO = extern struct {
+    cbSize: u32 = @sizeOf(SCROLLINFO),
+    fMask: u32,
+    nMin: i32 = 0,
+    nMax: i32 = 0,
+    nPage: u32 = 0,
+    nPos: i32 = 0,
+    nTrackPos: i32 = 0,
+};
+pub const FILETIME = extern struct { lo: u32, hi: u32 };
+pub fn filetimeTicks(ft: FILETIME) u64 {
+    return (@as(u64, ft.hi) << 32) | ft.lo;
+}
+pub const WIN32_FILE_ATTRIBUTE_DATA = extern struct {
+    dwFileAttributes: u32,
+    ftCreationTime: FILETIME,
+    ftLastAccessTime: FILETIME,
+    ftLastWriteTime: FILETIME,
+    nFileSizeHigh: u32,
+    nFileSizeLow: u32,
+};
+
+// Window messages
+pub const WM_DESTROY = 0x0002;
+pub const WM_SIZE = 0x0005;
+pub const WM_PAINT = 0x000F;
+pub const WM_CLOSE = 0x0010;
+pub const WM_QUIT = 0x0012;
+pub const WM_ERASEBKGND = 0x0014;
+pub const WM_SETTINGCHANGE = 0x001A;
+pub const WM_SETCURSOR = 0x0020;
+pub const WM_KEYDOWN = 0x0100;
+pub const WM_SYSKEYDOWN = 0x0104;
+pub const WM_TIMER = 0x0113;
+pub const WM_VSCROLL = 0x0115;
+pub const WM_MOUSEMOVE = 0x0200;
+pub const WM_LBUTTONUP = 0x0202;
+pub const WM_MOUSEWHEEL = 0x020A;
+pub const WM_XBUTTONUP = 0x020C;
+pub const WM_DROPFILES = 0x0233;
+pub const WM_DPICHANGED = 0x02E0;
+
+pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF0000;
+pub const WS_VSCROLL: u32 = 0x00200000;
+pub const CW_USEDEFAULT: i32 = @bitCast(@as(u32, 0x80000000));
+pub const CS_HREDRAW = 0x2;
+pub const CS_VREDRAW = 0x1;
+pub const SW_SHOWNORMAL = 1;
+pub const HTCLIENT = 1;
+pub const IDC_ARROW: usize = 32512;
+pub const IDC_HAND: usize = 32649;
+pub const IDI_APPLICATION: usize = 32512;
+
+pub const SB_VERT = 1;
+pub const SIF_RANGE = 0x1;
+pub const SIF_PAGE = 0x2;
+pub const SIF_POS = 0x4;
+pub const SIF_TRACKPOS = 0x10;
+pub const SIF_DISABLENOSCROLL = 0x8;
+/// Our path buffer size (long paths beyond MAX_PATH, but not the full 32K).
+pub const MAX_PATH_W = 4096;
+pub const SB_LINEUP = 0;
+pub const SB_LINEDOWN = 1;
+pub const SB_PAGEUP = 2;
+pub const SB_PAGEDOWN = 3;
+pub const SB_THUMBTRACK = 5;
+pub const SB_TOP = 6;
+pub const SB_BOTTOM = 7;
+
+pub const VK_BACK = 0x08;
+pub const VK_ESCAPE = 0x1B;
+pub const VK_SPACE = 0x20;
+pub const VK_PRIOR = 0x21;
+pub const VK_NEXT = 0x22;
+pub const VK_END = 0x23;
+pub const VK_HOME = 0x24;
+pub const VK_LEFT = 0x25;
+pub const VK_UP = 0x26;
+pub const VK_RIGHT = 0x27;
+pub const VK_DOWN = 0x28;
+pub const VK_F5 = 0x74;
+pub const VK_CONTROL = 0x11;
+pub const VK_SHIFT = 0x10;
+pub const VK_OEM_PLUS = 0xBB;
+pub const VK_OEM_MINUS = 0xBD;
+pub const VK_ADD = 0x6B;
+pub const VK_SUBTRACT = 0x6D;
+pub const MK_CONTROL = 0x8;
+
+pub const SWP_NOZORDER = 0x4;
+pub const SWP_NOACTIVATE = 0x10;
+pub const PM_REMOVE = 0x1;
+pub const QS_ALLINPUT = 0x04FF;
+pub const WAIT_OBJECT_0 = 0;
+pub const INFINITE: u32 = 0xFFFFFFFF;
+pub const MB_OK = 0x0;
+pub const MB_ICONINFORMATION = 0x40;
+pub const MB_ICONWARNING = 0x30;
+pub const MB_YESNO = 0x4;
+pub const IDYES = 6;
+
+pub extern "user32" fn RegisterClassExW(*const WNDCLASSEXW) callconv(.winapi) u16;
+pub extern "user32" fn CreateWindowExW(ex: u32, class: WSTR, title: WSTR, style: u32, x: i32, y: i32, w: i32, h: i32, parent: ?HWND, menu: ?HANDLE, inst: ?HINSTANCE, param: ?*anyopaque) callconv(.winapi) ?HWND;
+pub extern "user32" fn DefWindowProcW(HWND, u32, WPARAM, LPARAM) callconv(.winapi) LRESULT;
+pub extern "user32" fn ShowWindow(HWND, i32) callconv(.winapi) BOOL;
+pub extern "user32" fn DestroyWindow(HWND) callconv(.winapi) BOOL;
+pub extern "user32" fn PeekMessageW(*MSG, ?HWND, u32, u32, u32) callconv(.winapi) BOOL;
+pub extern "user32" fn TranslateMessage(*const MSG) callconv(.winapi) BOOL;
+pub extern "user32" fn DispatchMessageW(*const MSG) callconv(.winapi) LRESULT;
+pub extern "user32" fn MsgWaitForMultipleObjects(count: u32, handles: ?[*]const HANDLE, wait_all: BOOL, ms: u32, wake_mask: u32) callconv(.winapi) u32;
+pub extern "user32" fn PostQuitMessage(i32) callconv(.winapi) void;
+pub extern "user32" fn LoadCursorW(?HINSTANCE, usize) callconv(.winapi) ?HANDLE;
+pub extern "user32" fn LoadIconW(?HINSTANCE, usize) callconv(.winapi) ?HANDLE;
+pub extern "user32" fn SetCursor(?HANDLE) callconv(.winapi) ?HANDLE;
+pub extern "user32" fn GetClientRect(HWND, *RECT) callconv(.winapi) BOOL;
+pub extern "user32" fn InvalidateRect(HWND, ?*const RECT, BOOL) callconv(.winapi) BOOL;
+pub extern "user32" fn ValidateRect(HWND, ?*const RECT) callconv(.winapi) BOOL;
+pub extern "user32" fn SetWindowTextW(HWND, WSTR) callconv(.winapi) BOOL;
+pub extern "user32" fn SetScrollInfo(HWND, i32, *const SCROLLINFO, BOOL) callconv(.winapi) i32;
+pub extern "user32" fn GetScrollInfo(HWND, i32, *SCROLLINFO) callconv(.winapi) BOOL;
+pub extern "user32" fn GetDpiForWindow(HWND) callconv(.winapi) u32;
+pub extern "user32" fn SetWindowPos(HWND, ?HWND, i32, i32, i32, i32, u32) callconv(.winapi) BOOL;
+pub extern "user32" fn MessageBoxW(?HWND, WSTR, WSTR, u32) callconv(.winapi) i32;
+pub extern "user32" fn GetKeyState(i32) callconv(.winapi) i16;
+pub extern "user32" fn SetTimer(HWND, usize, u32, ?*anyopaque) callconv(.winapi) usize;
+pub extern "user32" fn KillTimer(HWND, usize) callconv(.winapi) BOOL;
+
+pub extern "kernel32" fn GetModuleHandleW(?WSTR) callconv(.winapi) ?HINSTANCE;
+pub extern "kernel32" fn GetModuleFileNameW(?HINSTANCE, [*]u16, u32) callconv(.winapi) u32;
+pub extern "kernel32" fn GetCommandLineW() callconv(.winapi) WSTR;
+pub extern "kernel32" fn CreateFileW(WSTR, access: u32, share: u32, sa: ?*anyopaque, disposition: u32, flags: u32, template: ?HANDLE) callconv(.winapi) HANDLE;
+pub extern "kernel32" fn ReadFile(HANDLE, [*]u8, u32, ?*u32, ?*anyopaque) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetFileSizeEx(HANDLE, *i64) callconv(.winapi) BOOL;
+pub extern "kernel32" fn CloseHandle(HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetFileAttributesExW(WSTR, i32, *WIN32_FILE_ATTRIBUTE_DATA) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetFullPathNameW(WSTR, u32, [*]u16, ?*?[*:0]u16) callconv(.winapi) u32;
+pub extern "kernel32" fn GetCurrentProcess() callconv(.winapi) HANDLE;
+pub extern "kernel32" fn GetProcessTimes(HANDLE, *FILETIME, *FILETIME, *FILETIME, *FILETIME) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetSystemTimePreciseAsFileTime(*FILETIME) callconv(.winapi) void;
+pub extern "kernel32" fn QueryPerformanceCounter(*i64) callconv(.winapi) BOOL;
+pub extern "kernel32" fn QueryPerformanceFrequency(*i64) callconv(.winapi) BOOL;
+pub extern "kernel32" fn FindFirstChangeNotificationW(WSTR, BOOL, u32) callconv(.winapi) HANDLE;
+pub extern "kernel32" fn FindNextChangeNotification(HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn FindCloseChangeNotification(HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn MultiByteToWideChar(cp: u32, flags: u32, src: [*]const u8, src_len: i32, dst: ?[*]u16, dst_len: i32) callconv(.winapi) i32;
+pub extern "kernel32" fn WideCharToMultiByte(cp: u32, flags: u32, src: [*]const u16, src_len: i32, dst: ?[*]u8, dst_len: i32, def: ?*anyopaque, used_def: ?*BOOL) callconv(.winapi) i32;
+
+pub const GENERIC_READ: u32 = 0x80000000;
+pub const FILE_SHARE_READ = 0x1;
+pub const FILE_SHARE_WRITE = 0x2;
+pub const FILE_SHARE_DELETE = 0x4;
+pub const OPEN_EXISTING = 3;
+pub const FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000;
+pub const INVALID_HANDLE_VALUE: HANDLE = @ptrFromInt(~@as(usize, 0));
+pub const FILE_NOTIFY_CHANGE_FILE_NAME = 0x1;
+pub const FILE_NOTIFY_CHANGE_SIZE = 0x8;
+pub const FILE_NOTIFY_CHANGE_LAST_WRITE = 0x10;
+pub const CP_UTF8 = 65001;
+
+pub extern "shell32" fn CommandLineToArgvW(WSTR, *i32) callconv(.winapi) ?[*][*:0]u16;
+pub extern "shell32" fn ShellExecuteW(?HWND, ?WSTR, WSTR, ?WSTR, ?WSTR, i32) callconv(.winapi) isize;
+pub extern "shell32" fn DragAcceptFiles(HWND, BOOL) callconv(.winapi) void;
+pub extern "shell32" fn DragQueryFileW(HDROP, u32, ?[*]u16, u32) callconv(.winapi) u32;
+pub extern "shell32" fn DragFinish(HDROP) callconv(.winapi) void;
+pub extern "shell32" fn SHChangeNotify(i32, u32, ?*const anyopaque, ?*const anyopaque) callconv(.winapi) void;
+pub const SHCNE_ASSOCCHANGED: i32 = 0x08000000;
+
+/// HKEY_CURRENT_USER is ((HKEY)(ULONG_PTR)((LONG)0x80000001)): sign-extended on 64-bit.
+pub const HKEY_CURRENT_USER: HKEY = @ptrFromInt(@as(usize, @bitCast(@as(isize, @as(i32, @bitCast(@as(u32, 0x80000001)))))));
+pub const REG_NONE = 0;
+pub const REG_SZ = 1;
+pub const REG_DWORD = 4;
+pub const RRF_RT_REG_DWORD = 0x10;
+pub extern "advapi32" fn RegGetValueW(HKEY, ?WSTR, ?WSTR, u32, ?*u32, ?*anyopaque, ?*u32) callconv(.winapi) i32;
+pub extern "advapi32" fn RegSetKeyValueW(HKEY, ?WSTR, ?WSTR, u32, ?*const anyopaque, u32) callconv(.winapi) i32;
+pub extern "advapi32" fn RegDeleteTreeW(HKEY, ?WSTR) callconv(.winapi) i32;
+pub extern "advapi32" fn RegDeleteKeyValueW(HKEY, ?WSTR, ?WSTR) callconv(.winapi) i32;
+
+pub extern "dwmapi" fn DwmSetWindowAttribute(HWND, u32, *const anyopaque, u32) callconv(.winapi) HRESULT;
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+
+pub extern "ole32" fn CoInitializeEx(?*anyopaque, u32) callconv(.winapi) HRESULT;
+pub const COINIT_APARTMENTTHREADED = 0x2;
+pub const COINIT_DISABLE_OLE1DDE = 0x4;
+
+pub inline fn loword(x: anytype) u16 {
+    return @truncate(@as(usize, @bitCast(x)));
+}
+pub inline fn hiword(x: anytype) u16 {
+    return @truncate(@as(usize, @bitCast(x)) >> 16);
+}
+pub inline fn xParam(l: LPARAM) i32 {
+    return @as(i16, @bitCast(loword(l)));
+}
+pub inline fn yParam(l: LPARAM) i32 {
+    return @as(i16, @bitCast(hiword(l)));
+}
+
+pub const L = @import("std").unicode.utf8ToUtf16LeStringLiteral;

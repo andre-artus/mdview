@@ -1,0 +1,840 @@
+//! Document model: md4c events flattened into a list of blocks with styled
+//! UTF-16 text runs (ready for DirectWrite). No Windows dependencies.
+
+const std = @import("std");
+const md = @import("md4c.zig");
+const Allocator = std.mem.Allocator;
+
+pub const Style = packed struct(u8) {
+    bold: bool = false,
+    italic: bool = false,
+    code: bool = false,
+    strike: bool = false,
+    underline: bool = false,
+    link: bool = false,
+    math: bool = false,
+    image: bool = false,
+
+    fn eql(a: Style, b: Style) bool {
+        return @as(u8, @bitCast(a)) == @as(u8, @bitCast(b));
+    }
+};
+
+pub const no_link = std.math.maxInt(u32);
+
+/// `start` is an absolute index into Doc.text.
+pub const Run = struct { start: u32, len: u32, style: Style, link: u32 = no_link };
+pub const Span = struct { start: u32 = 0, len: u32 = 0 };
+
+pub const Marker = union(enum) {
+    none,
+    bullet: u8, // nesting depth (0-based) picks the glyph
+    number: u32,
+    task: bool, // checked?
+};
+
+pub const Kind = enum(u8) { paragraph, heading, code, math, hr, table };
+
+pub const Block = struct {
+    kind: Kind,
+    level: u8 = 0, // heading level 1..6
+    depth: u8 = 0, // list nesting
+    quote: u8 = 0, // blockquote nesting
+    tight: bool = false, // inside a tight list item
+    first_in_item: bool = false,
+    marker: Marker = .none,
+    text: Span = .{},
+    runs: Span = .{},
+    cells: Span = .{}, // tables
+    cols: u16 = 0,
+};
+
+pub const Align = enum(u8) { default, left, center, right };
+pub const Cell = struct { text: Span, runs: Span, row: u32, col: u32, header: bool, alignment: Align };
+pub const Link = struct { target: []const u8, wiki: bool = false };
+
+pub const Dialect = enum {
+    commonmark,
+    github,
+    obsidian,
+
+    pub fn flags(d: Dialect) c_uint {
+        return switch (d) {
+            .commonmark => 0,
+            .github => md.DIALECT_GITHUB | md.FLAG_LATEXMATHSPANS,
+            .obsidian => md.DIALECT_GITHUB | md.FLAG_LATEXMATHSPANS | md.FLAG_WIKILINKS,
+        };
+    }
+    pub fn name(d: Dialect) []const u8 {
+        return switch (d) {
+            .commonmark => "CommonMark",
+            .github => "GFM",
+            .obsidian => "Obsidian",
+        };
+    }
+    /// Cheap sniffing; GFM is the default.
+    pub fn detect(src: []const u8) Dialect {
+        if (std.mem.indexOf(u8, src, "[[")) |i| {
+            if (std.mem.indexOfPos(u8, src, i, "]]") != null) return .obsidian;
+        }
+        return .github;
+    }
+};
+
+pub const Doc = struct {
+    arena: std.heap.ArenaAllocator,
+    text: std.ArrayList(u16) = .empty,
+    runs: std.ArrayList(Run) = .empty,
+    blocks: std.ArrayList(Block) = .empty,
+    cells: std.ArrayList(Cell) = .empty,
+    links: std.ArrayList(Link) = .empty,
+
+    pub fn deinit(self: *Doc) void {
+        var arena = self.arena; // Doc itself lives in the arena
+        arena.deinit();
+    }
+    pub fn slice(self: *const Doc, s: Span) []const u16 {
+        return self.text.items[s.start..][0..s.len];
+    }
+    pub fn runsOf(self: *const Doc, s: Span) []const Run {
+        return self.runs.items[s.start..][0..s.len];
+    }
+    pub fn cellsOf(self: *const Doc, s: Span) []const Cell {
+        return self.cells.items[s.start..][0..s.len];
+    }
+
+    /// Link index at an absolute text position within the given run span.
+    pub fn linkAt(self: *const Doc, runs: Span, pos: u32) ?u32 {
+        for (self.runsOf(runs)) |r| {
+            if (pos >= r.start and pos < r.start + r.len) return if (r.link != no_link) r.link else null;
+        }
+        return null;
+    }
+
+    /// Finds the heading whose GitHub-style slug equals `fragment` (UTF-8, may be percent-encoded).
+    pub fn findHeading(self: *const Doc, fragment: []const u8) ?usize {
+        var want_buf: [512]u8 = undefined;
+        const want = percentDecode(fragment, &want_buf);
+        for (self.blocks.items, 0..) |b, i| {
+            if (b.kind != .heading) continue;
+            var buf: [512]u8 = undefined;
+            const s = slugify(self.slice(b.text), &buf);
+            // Disambiguate duplicates GitHub-style: "x", "x-1", "x-2", ...
+            var dup: usize = 0;
+            for (self.blocks.items[0..i]) |p| {
+                if (p.kind != .heading) continue;
+                var pbuf: [512]u8 = undefined;
+                if (std.mem.eql(u8, slugify(self.slice(p.text), &pbuf), s)) dup += 1;
+            }
+            if (dup == 0) {
+                if (std.ascii.eqlIgnoreCase(s, want)) return i;
+            } else {
+                var full: [540]u8 = undefined;
+                const f = std.fmt.bufPrint(&full, "{s}-{d}", .{ s, dup }) catch continue;
+                if (std.ascii.eqlIgnoreCase(f, want)) return i;
+            }
+        }
+        return null;
+    }
+};
+
+fn percentDecode(s: []const u8, buf: []u8) []const u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len and n < buf.len) : (n += 1) {
+        if (s[i] == '%' and i + 2 < s.len) {
+            if (std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16)) |v| {
+                buf[n] = v;
+                i += 3;
+                continue;
+            } else |_| {}
+        }
+        buf[n] = s[i];
+        i += 1;
+    }
+    return buf[0..n];
+}
+
+/// GitHub-ish heading slug: lowercase, keep letters/digits/-/_, spaces become '-'.
+pub fn slugify(text: []const u16, buf: []u8) []const u8 {
+    var n: usize = 0;
+    var it = std.unicode.Utf16LeIterator.init(text);
+    while (it.nextCodepoint() catch null) |cp| {
+        if (cp < 0x80) {
+            const c: u8 = @intCast(cp);
+            const out: ?u8 = if (std.ascii.isAlphanumeric(c)) std.ascii.toLower(c) else switch (c) {
+                ' ' => '-',
+                '-', '_' => c,
+                else => null,
+            };
+            if (out) |o| {
+                if (n >= buf.len) break;
+                buf[n] = o;
+                n += 1;
+            }
+        } else {
+            var tmp: [4]u8 = undefined;
+            const len = std.unicode.utf8Encode(cp, &tmp) catch continue;
+            if (n + len > buf.len) break;
+            @memcpy(buf[n..][0..len], tmp[0..len]);
+            n += len;
+        }
+    }
+    return buf[0..n];
+}
+
+// ---------------------------------------------------------------- parsing
+
+pub fn parse(gpa: Allocator, source: []const u8, dialect: Dialect) !*Doc {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const doc = try arena.allocator().create(Doc);
+    doc.* = .{ .arena = arena };
+    errdefer doc.deinit();
+
+    const src = stripFrontMatter(source);
+    // UTF-16 never needs more code units than UTF-8 has bytes.
+    try doc.text.ensureTotalCapacity(doc.arena.allocator(), src.len + 64);
+
+    var b: Builder = .{ .doc = doc, .gpa = doc.arena.allocator() };
+    const parser: md.Parser = .{
+        .flags = dialect.flags(),
+        .enter_block = Builder.enterBlock,
+        .leave_block = Builder.leaveBlock,
+        .enter_span = Builder.enterSpan,
+        .leave_span = Builder.leaveSpan,
+        .text = Builder.onText,
+    };
+    const rc = md.md_parse(src.ptr, @intCast(src.len), &parser, &b);
+    if (b.failed) return error.OutOfMemory;
+    if (rc != 0) return error.ParseFailed;
+    return doc;
+}
+
+fn stripFrontMatter(src: []const u8) []const u8 {
+    var s = src;
+    if (std.mem.startsWith(u8, s, "\xEF\xBB\xBF")) s = s[3..];
+    for ([_][]const u8{ "---", "+++" }) |fence| {
+        if (!std.mem.startsWith(u8, s, fence)) continue;
+        const first_nl = std.mem.indexOfScalar(u8, s, '\n') orelse return s;
+        if (std.mem.trimEnd(u8, s[0..first_nl], " \t\r").len != 3) return s;
+        var pos = first_nl + 1;
+        while (pos < s.len) {
+            const nl = std.mem.indexOfScalarPos(u8, s, pos, '\n') orelse s.len;
+            const line = std.mem.trimEnd(u8, s[pos..nl], " \t\r");
+            if (std.mem.eql(u8, line, fence) or (fence[0] == '-' and std.mem.eql(u8, line, "..."))) {
+                return s[@min(nl + 1, s.len)..];
+            }
+            pos = nl + 1;
+        }
+    }
+    return s;
+}
+
+const List = struct { ordered: bool, next: u32, tight: bool };
+
+const Open = struct {
+    kind: Kind,
+    level: u8 = 0,
+    text_start: u32,
+    run_start: u32,
+    implicit: bool = false, // paragraph opened for bare text in a tight list item
+    html: bool = false,
+};
+
+const Builder = struct {
+    doc: *Doc,
+    gpa: Allocator,
+    failed: bool = false,
+
+    quote: u8 = 0,
+    lists: [32]List = undefined,
+    nlists: u8 = 0,
+    pending: Marker = .none,
+    item_start: bool = false,
+
+    open: ?Open = null,
+    run_floor: u32 = 0,
+
+    // tables
+    in_cell: bool = false,
+    cell_text: u32 = 0,
+    cell_align: Align = .default,
+    table_cells: u32 = 0,
+    table_cols: u16 = 0,
+    row: u32 = 0,
+    col: u32 = 0,
+    in_head: bool = false,
+
+    // inline style state
+    bold: u16 = 0,
+    italic: u16 = 0,
+    code: u16 = 0,
+    strike: u16 = 0,
+    underline: u16 = 0,
+    math: u16 = 0,
+    image: u16 = 0,
+    link: u32 = no_link,
+    link_stack: [16]u32 = undefined,
+    nlink: u8 = 0,
+
+    // HTML tag stripping state
+    in_tag: bool = false,
+
+    fn self(ud: ?*anyopaque) *Builder {
+        return @ptrCast(@alignCast(ud.?));
+    }
+
+    fn style(b: *const Builder) Style {
+        return .{
+            .bold = b.bold > 0,
+            .italic = b.italic > 0,
+            .code = b.code > 0,
+            .strike = b.strike > 0,
+            .underline = b.underline > 0,
+            .link = b.link != no_link,
+            .math = b.math > 0,
+            .image = b.image > 0,
+        };
+    }
+
+    fn textLen(b: *const Builder) u32 {
+        return @intCast(b.doc.text.items.len);
+    }
+
+    // --- block events
+
+    fn enterBlock(t: md.BLOCK, detail: ?*anyopaque, ud: ?*anyopaque) callconv(.c) c_int {
+        const b = self(ud);
+        b.enterBlockImpl(t, detail) catch {
+            b.failed = true;
+            return 1;
+        };
+        return 0;
+    }
+    fn leaveBlock(t: md.BLOCK, detail: ?*anyopaque, ud: ?*anyopaque) callconv(.c) c_int {
+        _ = detail;
+        const b = self(ud);
+        b.leaveBlockImpl(t) catch {
+            b.failed = true;
+            return 1;
+        };
+        return 0;
+    }
+
+    fn enterBlockImpl(b: *Builder, t: md.BLOCK, detail: ?*anyopaque) !void {
+        switch (t) {
+            .doc, .thead, .tbody => {},
+            else => try b.closeImplicit(),
+        }
+        switch (t) {
+            .quote => b.quote +|= 1,
+            .ul, .ol => {
+                if (b.nlists < b.lists.len) {
+                    b.lists[b.nlists] = if (t == .ul) blk: {
+                        const d: *const md.UlDetail = @ptrCast(@alignCast(detail.?));
+                        break :blk .{ .ordered = false, .next = 0, .tight = d.is_tight != 0 };
+                    } else blk: {
+                        const d: *const md.OlDetail = @ptrCast(@alignCast(detail.?));
+                        break :blk .{ .ordered = true, .next = d.start, .tight = d.is_tight != 0 };
+                    };
+                }
+                b.nlists +|= 1;
+            },
+            .li => {
+                const d: *const md.LiDetail = @ptrCast(@alignCast(detail.?));
+                b.item_start = true;
+                if (d.is_task != 0) {
+                    b.pending = .{ .task = d.task_mark != ' ' };
+                } else if (b.nlists > 0 and b.nlists <= b.lists.len) {
+                    const l = &b.lists[b.nlists - 1];
+                    if (l.ordered) {
+                        b.pending = .{ .number = l.next };
+                        l.next += 1;
+                    } else b.pending = .{ .bullet = b.nlists - 1 };
+                }
+            },
+            .hr => {
+                const start = b.textLen();
+                b.open = .{ .kind = .hr, .text_start = start, .run_start = @intCast(b.doc.runs.items.len) };
+                try b.finish();
+            },
+            .h => {
+                const d: *const md.HDetail = @ptrCast(@alignCast(detail.?));
+                b.begin(.heading, @intCast(@min(d.level, 6)));
+            },
+            .code => {
+                const d: *const md.CodeDetail = @ptrCast(@alignCast(detail.?));
+                const lang = d.lang.slice();
+                b.begin(if (std.ascii.eqlIgnoreCase(lang, "math")) .math else .code, 0);
+            },
+            .html => {
+                b.begin(.paragraph, 0);
+                b.open.?.html = true;
+                b.in_tag = false;
+            },
+            .p => b.begin(.paragraph, 0),
+            .table => {
+                const d: *const md.TableDetail = @ptrCast(@alignCast(detail.?));
+                b.table_cells = @intCast(b.doc.cells.items.len);
+                b.table_cols = @intCast(@min(d.col_count, 1024));
+                b.row = 0;
+            },
+            .thead => b.in_head = true,
+            .tbody => b.in_head = false,
+            .tr => b.col = 0,
+            .th, .td => {
+                const d: *const md.TdDetail = @ptrCast(@alignCast(detail.?));
+                b.in_cell = true;
+                b.cell_text = b.textLen();
+                b.run_floor = @intCast(b.doc.runs.items.len);
+                b.cell_align = switch (d.alignment) {
+                    .left => .left,
+                    .center => .center,
+                    .right => .right,
+                    else => .default,
+                };
+            },
+            else => {},
+        }
+    }
+
+    fn leaveBlockImpl(b: *Builder, t: md.BLOCK) !void {
+        switch (t) {
+            .quote => {
+                try b.closeImplicit();
+                b.quote -|= 1;
+            },
+            .ul, .ol => {
+                try b.closeImplicit();
+                b.nlists -|= 1;
+            },
+            .li => {
+                try b.closeImplicit();
+                if (b.pending != .none) { // empty item: still show its marker
+                    b.begin(.paragraph, 0);
+                    try b.finish();
+                }
+            },
+            .h, .code, .html, .p => try b.finish(),
+            .th, .td => {
+                const runs_start = b.run_floor;
+                try b.doc.cells.append(b.gpa, .{
+                    .text = .{ .start = b.cell_text, .len = b.textLen() - b.cell_text },
+                    .runs = .{ .start = runs_start, .len = @as(u32, @intCast(b.doc.runs.items.len)) - runs_start },
+                    .row = b.row,
+                    .col = b.col,
+                    .header = t == .th,
+                    .alignment = b.cell_align,
+                });
+                b.in_cell = false;
+                b.col += 1;
+            },
+            .tr => b.row += 1,
+            .thead => b.in_head = false,
+            .table => {
+                const n: u32 = @as(u32, @intCast(b.doc.cells.items.len)) - b.table_cells;
+                var blk = b.newBlock(.table);
+                blk.cells = .{ .start = b.table_cells, .len = n };
+                blk.cols = b.table_cols;
+                try b.doc.blocks.append(b.gpa, blk);
+            },
+            else => {},
+        }
+    }
+
+    fn begin(b: *Builder, kind: Kind, level: u8) void {
+        b.open = .{
+            .kind = kind,
+            .level = level,
+            .text_start = b.textLen(),
+            .run_start = @intCast(b.doc.runs.items.len),
+        };
+        b.run_floor = b.open.?.run_start;
+    }
+
+    fn closeImplicit(b: *Builder) !void {
+        if (b.open) |o| if (o.implicit) try b.finish();
+    }
+
+    fn newBlock(b: *Builder, kind: Kind) Block {
+        const tight = b.nlists > 0 and b.nlists <= b.lists.len and b.lists[b.nlists - 1].tight;
+        const blk: Block = .{
+            .kind = kind,
+            .depth = @intCast(@min(b.nlists, 255)),
+            .quote = b.quote,
+            .tight = tight,
+            .first_in_item = b.item_start,
+            .marker = b.pending,
+        };
+        b.pending = .none;
+        b.item_start = false;
+        return blk;
+    }
+
+    fn finish(b: *Builder) !void {
+        const o = b.open orelse return;
+        b.open = null;
+        const text = &b.doc.text;
+        if (o.kind == .code or o.kind == .math) {
+            while (text.items.len > o.text_start and text.items[text.items.len - 1] == '\n') text.items.len -= 1;
+        }
+        if (o.html) {
+            // Drop HTML blocks that had no visible text (comments, lone tags).
+            var visible = false;
+            for (text.items[o.text_start..]) |c| {
+                if (c != ' ' and c != 0x2028 and c != '\n') visible = true;
+            }
+            if (!visible) {
+                text.items.len = o.text_start;
+                b.doc.runs.items.len = o.run_start;
+                return;
+            }
+        }
+        // Runs may extend past trimmed text; clamp them.
+        const end: u32 = @intCast(text.items.len);
+        for (b.doc.runs.items[o.run_start..]) |*r| {
+            if (r.start >= end) r.len = 0 else if (r.start + r.len > end) r.len = end - r.start;
+        }
+        var blk = b.newBlock(o.kind);
+        blk.level = o.level;
+        blk.text = .{ .start = o.text_start, .len = end - o.text_start };
+        blk.runs = .{ .start = o.run_start, .len = @as(u32, @intCast(b.doc.runs.items.len)) - o.run_start };
+        try b.doc.blocks.append(b.gpa, blk);
+    }
+
+    // --- span events
+
+    fn enterSpan(t: md.SPAN, detail: ?*anyopaque, ud: ?*anyopaque) callconv(.c) c_int {
+        const b = self(ud);
+        b.enterSpanImpl(t, detail) catch {
+            b.failed = true;
+            return 1;
+        };
+        return 0;
+    }
+    fn leaveSpan(t: md.SPAN, detail: ?*anyopaque, ud: ?*anyopaque) callconv(.c) c_int {
+        _ = detail;
+        const b = self(ud);
+        b.leaveSpanImpl(t) catch {
+            b.failed = true;
+            return 1;
+        };
+        return 0;
+    }
+
+    fn pushLink(b: *Builder, target: []const u8, wiki: bool) !void {
+        if (b.nlink < b.link_stack.len) b.link_stack[b.nlink] = b.link;
+        b.nlink +|= 1;
+        b.link = @intCast(b.doc.links.items.len);
+        try b.doc.links.append(b.gpa, .{ .target = try b.gpa.dupe(u8, target), .wiki = wiki });
+    }
+    fn popLink(b: *Builder) void {
+        b.nlink -|= 1;
+        b.link = if (b.nlink < b.link_stack.len) b.link_stack[b.nlink] else no_link;
+    }
+
+    fn enterSpanImpl(b: *Builder, t: md.SPAN, detail: ?*anyopaque) !void {
+        switch (t) {
+            .em => b.italic += 1,
+            .strong => b.bold += 1,
+            .code => b.code += 1,
+            .del => b.strike += 1,
+            .u => b.underline += 1,
+            .latexmath, .latexmath_display => b.math += 1,
+            .a => {
+                const d: *const md.ADetail = @ptrCast(@alignCast(detail.?));
+                try b.pushLink(d.href.slice(), false);
+            },
+            .wikilink => {
+                const d: *const md.WikilinkDetail = @ptrCast(@alignCast(detail.?));
+                try b.pushLink(d.target.slice(), true);
+            },
+            .img => {
+                const d: *const md.ImgDetail = @ptrCast(@alignCast(detail.?));
+                try b.pushLink(d.src.slice(), false);
+                b.image += 1;
+                try b.appendStyled("[");
+            },
+            else => {},
+        }
+    }
+
+    fn leaveSpanImpl(b: *Builder, t: md.SPAN) !void {
+        switch (t) {
+            .em => b.italic -|= 1,
+            .strong => b.bold -|= 1,
+            .code => b.code -|= 1,
+            .del => b.strike -|= 1,
+            .u => b.underline -|= 1,
+            .latexmath, .latexmath_display => b.math -|= 1,
+            .a, .wikilink => b.popLink(),
+            .img => {
+                try b.appendStyled("]");
+                b.image -|= 1;
+                b.popLink();
+            },
+            else => {},
+        }
+    }
+
+    // --- text events
+
+    fn onText(t: md.TEXT, ptr: [*]const u8, size: c_uint, ud: ?*anyopaque) callconv(.c) c_int {
+        const b = self(ud);
+        b.textImpl(t, ptr[0..size]) catch {
+            b.failed = true;
+            return 1;
+        };
+        return 0;
+    }
+
+    fn textImpl(b: *Builder, t: md.TEXT, s: []const u8) !void {
+        if (b.open == null and !b.in_cell) {
+            b.begin(.paragraph, 0);
+            b.open.?.implicit = true;
+        }
+        const in_code_block = if (b.open) |o| o.kind == .code or o.kind == .math else false;
+        switch (t) {
+            .normal, .code, .latexmath => try b.appendStyled(s),
+            .nullchar => try b.appendUnits(&.{0xFFFD}),
+            .br => try b.appendUnits(&.{if (in_code_block) '\n' else 0x2028}),
+            .softbr => try b.appendUnits(&.{' '}),
+            .entity => try b.appendEntity(s),
+            .html => if (b.open != null and b.open.?.html) try b.appendHtmlBlock(s) else try b.appendInlineHtml(s),
+            else => try b.appendStyled(s),
+        }
+    }
+
+    fn appendStyled(b: *Builder, s: []const u8) !void {
+        const start = b.textLen();
+        try b.doc.text.ensureUnusedCapacity(b.gpa, s.len);
+        appendUtf8AssumeCapacity(&b.doc.text, s);
+        try b.addRun(start, b.textLen() - start);
+    }
+
+    fn appendUnits(b: *Builder, units: []const u16) !void {
+        const start = b.textLen();
+        try b.doc.text.appendSlice(b.gpa, units);
+        try b.addRun(start, @intCast(units.len));
+    }
+
+    fn appendCodepoint(b: *Builder, cp: u21) !void {
+        var buf: [2]u16 = undefined;
+        try b.appendUnits(encodeUtf16(cp, &buf));
+    }
+
+    fn addRun(b: *Builder, start: u32, len: u32) !void {
+        if (len == 0) return;
+        const st = b.style();
+        const runs = &b.doc.runs;
+        if (runs.items.len > b.run_floor) {
+            const last = &runs.items[runs.items.len - 1];
+            if (last.style.eql(st) and last.link == b.link and last.start + last.len == start) {
+                last.len += len;
+                return;
+            }
+        }
+        try runs.append(b.gpa, .{ .start = start, .len = len, .style = st, .link = b.link });
+    }
+
+    fn appendEntity(b: *Builder, s: []const u8) !void {
+        if (s.len >= 4 and s[1] == '#') {
+            const hex = s[2] == 'x' or s[2] == 'X';
+            const digits = s[(if (hex) @as(usize, 3) else 2) .. s.len - 1];
+            const v = std.fmt.parseInt(u32, digits, if (hex) 16 else 10) catch 0xFFFD;
+            const ok = v != 0 and v <= 0x10FFFF and !(v >= 0xD800 and v <= 0xDFFF);
+            return b.appendCodepoint(if (ok) @intCast(v) else 0xFFFD);
+        }
+        if (md.entity_lookup(s.ptr, s.len)) |e| {
+            try b.appendCodepoint(@intCast(e.codepoints[0]));
+            if (e.codepoints[1] != 0) try b.appendCodepoint(@intCast(e.codepoints[1]));
+            return;
+        }
+        try b.appendStyled(s);
+    }
+
+    fn appendInlineHtml(b: *Builder, s: []const u8) !void {
+        if (isTag(s, "br")) try b.appendUnits(&.{0x2028});
+        // Other inline tags (<kbd>, <sub>, ...) are dropped; their content arrives as normal text.
+    }
+
+    /// Strips tags from raw HTML blocks, keeping visible text and turning
+    /// <br> and closing block tags into line breaks.
+    fn appendHtmlBlock(b: *Builder, s: []const u8) !void {
+        var i: usize = 0;
+        while (i < s.len) {
+            const c = s[i];
+            if (b.in_tag) {
+                if (c == '>') b.in_tag = false;
+                i += 1;
+                continue;
+            }
+            if (c == '<') {
+                const rest = s[i..];
+                if (isTag(rest, "br") or isTag(rest, "/p") or isTag(rest, "/div") or isTag(rest, "/li") or
+                    isTag(rest, "/tr") or isTag(rest, "/summary") or (rest.len > 3 and rest[1] == '/' and (rest[2] == 'h' or rest[2] == 'H') and std.ascii.isDigit(rest[3])))
+                {
+                    try b.lineBreak();
+                }
+                b.in_tag = true;
+                i += 1;
+                continue;
+            }
+            // Visible text up to the next tag, with whitespace collapsed.
+            const end = std.mem.indexOfScalarPos(u8, s, i, '<') orelse s.len;
+            var j = i;
+            while (j < end) : (j += 1) {
+                const ch = s[j];
+                if (ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r') {
+                    const items = b.doc.text.items;
+                    const block_start = b.open.?.text_start;
+                    if (items.len > block_start and items[items.len - 1] != ' ' and items[items.len - 1] != 0x2028)
+                        try b.appendUnits(&.{' '});
+                } else if (ch == '&') {
+                    const semi = std.mem.indexOfScalarPos(u8, s[0..end], j, ';') orelse {
+                        try b.appendStyled(s[j .. j + 1]);
+                        continue;
+                    };
+                    try b.appendEntity(s[j .. semi + 1]);
+                    j = semi;
+                } else {
+                    var k = j;
+                    while (k < end and s[k] != ' ' and s[k] != '\t' and s[k] != '\n' and s[k] != '\r' and s[k] != '&') k += 1;
+                    try b.appendStyled(s[j..k]);
+                    j = k - 1;
+                }
+            }
+            i = end;
+        }
+    }
+
+    fn lineBreak(b: *Builder) !void {
+        const items = b.doc.text.items;
+        const block_start = b.open.?.text_start;
+        if (items.len > block_start and items[items.len - 1] != 0x2028) {
+            if (items[items.len - 1] == ' ') b.doc.text.items.len -= 1;
+            try b.appendUnits(&.{0x2028});
+        }
+    }
+};
+
+fn isTag(s: []const u8, name: []const u8) bool {
+    if (s.len < name.len + 2 or s[0] != '<') return false;
+    if (!std.ascii.eqlIgnoreCase(s[1 .. 1 + name.len], name)) return false;
+    const next = s[1 + name.len];
+    return !std.ascii.isAlphanumeric(next);
+}
+
+fn encodeUtf16(cp: u21, buf: *[2]u16) []const u16 {
+    if (cp < 0x10000) {
+        buf[0] = @intCast(cp);
+        return buf[0..1];
+    }
+    const v = cp - 0x10000;
+    buf[0] = @intCast(0xD800 + (v >> 10));
+    buf[1] = @intCast(0xDC00 + (v & 0x3FF));
+    return buf[0..2];
+}
+
+/// Lenient UTF-8 -> UTF-16; invalid sequences become U+FFFD. Needs `s.len` spare capacity.
+fn appendUtf8AssumeCapacity(out: *std.ArrayList(u16), s: []const u8) void {
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c < 0x80) {
+            out.appendAssumeCapacity(c);
+            i += 1;
+            continue;
+        }
+        var cp: u21 = 0xFFFD;
+        var n: usize = 1;
+        const cont = struct {
+            fn f(x: u8) bool {
+                return x & 0xC0 == 0x80;
+            }
+        }.f;
+        if (c >= 0xC2 and c < 0xE0 and i + 1 < s.len and cont(s[i + 1])) {
+            cp = (@as(u21, c & 0x1F) << 6) | (s[i + 1] & 0x3F);
+            n = 2;
+        } else if (c >= 0xE0 and c < 0xF0 and i + 2 < s.len and cont(s[i + 1]) and cont(s[i + 2])) {
+            const v = (@as(u21, c & 0x0F) << 12) | (@as(u21, s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F);
+            if (v >= 0x800 and !(v >= 0xD800 and v <= 0xDFFF)) cp = v;
+            n = 3;
+        } else if (c >= 0xF0 and c < 0xF5 and i + 3 < s.len and cont(s[i + 1]) and cont(s[i + 2]) and cont(s[i + 3])) {
+            const v = (@as(u21, c & 0x07) << 18) | (@as(u21, s[i + 1] & 0x3F) << 12) | (@as(u21, s[i + 2] & 0x3F) << 6) | (s[i + 3] & 0x3F);
+            if (v >= 0x10000 and v <= 0x10FFFF) cp = v;
+            n = 4;
+        }
+        var buf: [2]u16 = undefined;
+        out.appendSliceAssumeCapacity(encodeUtf16(cp, &buf));
+        i += n;
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+fn expectText(d: *const Doc, i: usize, want: []const u8) !void {
+    const got = d.slice(d.blocks.items[i].text);
+    var buf: [256]u8 = undefined;
+    var n: usize = 0;
+    for (got) |u| {
+        buf[n] = if (u < 0x80) @intCast(u) else '?';
+        n += 1;
+    }
+    try std.testing.expectEqualStrings(want, buf[0..n]);
+}
+
+test "blocks, lists and styles" {
+    const src =
+        \\---
+        \\title: x
+        \\---
+        \\# Hello *world*
+        \\
+        \\Some **bold** and `code` &amp; [link](other.md#sec).
+        \\
+        \\- one
+        \\- two
+        \\  1. nested
+        \\
+        \\```zig
+        \\const x = 1;
+        \\```
+        \\
+        \\| a | b |
+        \\|---|:-:|
+        \\| 1 | 2 |
+    ;
+    const d = try parse(std.testing.allocator, src, .github);
+    defer d.deinit();
+    const blocks = d.blocks.items;
+    try std.testing.expectEqual(@as(usize, 7), blocks.len);
+    try std.testing.expectEqual(Kind.heading, blocks[0].kind);
+    try expectText(d, 0, "Hello world");
+    try expectText(d, 1, "Some bold and code & link.");
+    try std.testing.expectEqual(@as(usize, 1), d.links.items.len);
+    try std.testing.expectEqualStrings("other.md#sec", d.links.items[0].target);
+    try std.testing.expect(blocks[2].marker == .bullet);
+    try expectText(d, 2, "one");
+    try std.testing.expect(blocks[4].marker == .number);
+    try std.testing.expectEqual(@as(u8, 2), blocks[4].depth);
+    try std.testing.expectEqual(Kind.code, blocks[5].kind);
+    try expectText(d, 5, "const x = 1;");
+    try std.testing.expectEqual(Kind.table, blocks[6].kind);
+    try std.testing.expectEqual(@as(u32, 4), blocks[6].cells.len);
+    try std.testing.expectEqual(Align.center, d.cells.items[1].alignment);
+}
+
+test "heading slugs" {
+    const d = try parse(std.testing.allocator, "# Getting Started!\n\n## Getting Started\n", .github);
+    defer d.deinit();
+    try std.testing.expectEqual(@as(?usize, 0), d.findHeading("getting-started"));
+    try std.testing.expectEqual(@as(?usize, 1), d.findHeading("getting-started-1"));
+}
+
+test "html blocks keep visible text" {
+    const d = try parse(std.testing.allocator, "<p align=\"center\">\n  <b>Hi</b> there<br>\n</p>\n\n<!-- hidden -->\n", .github);
+    defer d.deinit();
+    try std.testing.expectEqual(@as(usize, 1), d.blocks.items.len);
+}

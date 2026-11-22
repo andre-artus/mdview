@@ -1,0 +1,337 @@
+//! Minimal hand-written Direct2D / DirectWrite COM bindings.
+//! Vtable slots we don't call are padded; slot numbers are noted for reference.
+
+const w = @import("win32.zig");
+const HRESULT = w.HRESULT;
+const BOOL = w.BOOL;
+
+pub const GUID = extern struct { a: u32, b: u16, c: u16, d: [8]u8 };
+
+pub fn succeeded(hr: HRESULT) bool {
+    return hr >= 0;
+}
+pub const RECREATE_TARGET: HRESULT = @bitCast(@as(u32, 0x8899000C));
+
+const Pad = ?*const anyopaque;
+const Self = *anyopaque;
+
+pub const IUnknownVtbl = extern struct {
+    QueryInterface: *const fn (Self, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT,
+    AddRef: *const fn (Self) callconv(.winapi) u32,
+    Release: *const fn (Self) callconv(.winapi) u32,
+};
+
+pub fn release(obj: anytype) void {
+    _ = @as(*const *const IUnknownVtbl, @ptrCast(@alignCast(obj))).*.Release(@ptrCast(obj));
+}
+
+// ---------------------------------------------------------------- D2D types
+pub const ColorF = extern struct { r: f32, g: f32, b: f32, a: f32 = 1 };
+pub const Point2F = extern struct { x: f32, y: f32 };
+pub const RectF = extern struct { left: f32, top: f32, right: f32, bottom: f32 };
+pub const RoundedRect = extern struct { rect: RectF, rx: f32, ry: f32 };
+pub const SizeU = extern struct { width: u32, height: u32 };
+pub const Matrix3x2F = extern struct {
+    m11: f32 = 1, m12: f32 = 0, m21: f32 = 0, m22: f32 = 1, dx: f32 = 0, dy: f32 = 0,
+    pub fn translation(x: f32, y: f32) Matrix3x2F {
+        return .{ .dx = x, .dy = y };
+    }
+};
+pub const RenderTargetProperties = extern struct {
+    type: u32 = 0,
+    format: u32 = 0,
+    alpha_mode: u32 = 0,
+    dpi_x: f32 = 0,
+    dpi_y: f32 = 0,
+    usage: u32 = 0,
+    min_level: u32 = 0,
+};
+pub const HwndRenderTargetProperties = extern struct {
+    hwnd: w.HWND,
+    size: SizeU,
+    present_options: u32 = 0,
+};
+pub const DRAW_TEXT_OPTIONS_CLIP = 0x2;
+pub const DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT = 0x4;
+pub const ANTIALIAS_MODE_ALIASED = 1;
+
+pub const Factory = extern struct {
+    vtbl: *const extern struct {
+        unk: IUnknownVtbl,
+        _p3: [11]Pad, // 3..13
+        CreateHwndRenderTarget: *const fn (Self, *const RenderTargetProperties, *const HwndRenderTargetProperties, *?*HwndRenderTarget) callconv(.winapi) HRESULT, // 14
+    },
+    pub const iid = GUID{ .a = 0x06152247, .b = 0x6f50, .c = 0x465a, .d = .{ 0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07 } };
+};
+
+pub extern "d2d1" fn D2D1CreateFactory(factory_type: u32, riid: *const GUID, options: ?*const anyopaque, out: *?*Factory) callconv(.winapi) HRESULT;
+
+pub const SolidColorBrush = extern struct {
+    vtbl: *const extern struct {
+        unk: IUnknownVtbl,
+        _p3: [5]Pad, // 3..7
+        SetColor: *const fn (Self, *const ColorF) callconv(.winapi) void, // 8
+    },
+    pub fn setColor(self: *SolidColorBrush, c: ColorF) void {
+        self.vtbl.SetColor(self, &c);
+    }
+};
+
+pub const HwndRenderTarget = extern struct {
+    vtbl: *const extern struct {
+        unk: IUnknownVtbl,
+        _p3: [5]Pad, // 3..7
+        CreateSolidColorBrush: *const fn (Self, *const ColorF, ?*const anyopaque, *?*SolidColorBrush) callconv(.winapi) HRESULT, // 8
+        _p9: [6]Pad, // 9..14
+        DrawLine: *const fn (Self, Point2F, Point2F, *SolidColorBrush, f32, ?*anyopaque) callconv(.winapi) void, // 15
+        DrawRectangle: *const fn (Self, *const RectF, *SolidColorBrush, f32, ?*anyopaque) callconv(.winapi) void, // 16
+        FillRectangle: *const fn (Self, *const RectF, *SolidColorBrush) callconv(.winapi) void, // 17
+        DrawRoundedRectangle: *const fn (Self, *const RoundedRect, *SolidColorBrush, f32, ?*anyopaque) callconv(.winapi) void, // 18
+        FillRoundedRectangle: *const fn (Self, *const RoundedRect, *SolidColorBrush) callconv(.winapi) void, // 19
+        _p20: [8]Pad, // 20..27
+        DrawTextLayout: *const fn (Self, Point2F, *TextLayout, *SolidColorBrush, u32) callconv(.winapi) void, // 28
+        _p29: Pad, // 29
+        SetTransform: *const fn (Self, *const Matrix3x2F) callconv(.winapi) void, // 30
+        _p31: [14]Pad, // 31..44
+        PushAxisAlignedClip: *const fn (Self, *const RectF, u32) callconv(.winapi) void, // 45
+        PopAxisAlignedClip: *const fn (Self) callconv(.winapi) void, // 46
+        Clear: *const fn (Self, ?*const ColorF) callconv(.winapi) void, // 47
+        BeginDraw: *const fn (Self) callconv(.winapi) void, // 48
+        EndDraw: *const fn (Self, ?*u64, ?*u64) callconv(.winapi) HRESULT, // 49
+        _p50: Pad, // 50
+        SetDpi: *const fn (Self, f32, f32) callconv(.winapi) void, // 51
+        _p52: [6]Pad, // 52..57
+        Resize: *const fn (Self, *const SizeU) callconv(.winapi) HRESULT, // 58
+    },
+
+    pub fn createBrush(self: *HwndRenderTarget, c: ColorF) ?*SolidColorBrush {
+        var out: ?*SolidColorBrush = null;
+        _ = self.vtbl.CreateSolidColorBrush(self, &c, null, &out);
+        return out;
+    }
+    pub fn fillRect(self: *HwndRenderTarget, r: RectF, b: *SolidColorBrush) void {
+        self.vtbl.FillRectangle(self, &r, b);
+    }
+    pub fn fillRoundedRect(self: *HwndRenderTarget, r: RectF, radius: f32, b: *SolidColorBrush) void {
+        self.vtbl.FillRoundedRectangle(self, &.{ .rect = r, .rx = radius, .ry = radius }, b);
+    }
+    pub fn drawRoundedRect(self: *HwndRenderTarget, r: RectF, radius: f32, b: *SolidColorBrush, width: f32) void {
+        self.vtbl.DrawRoundedRectangle(self, &.{ .rect = r, .rx = radius, .ry = radius }, b, width, null);
+    }
+    pub fn drawLine(self: *HwndRenderTarget, a: Point2F, b_: Point2F, b: *SolidColorBrush, width: f32) void {
+        self.vtbl.DrawLine(self, a, b_, b, width, null);
+    }
+    pub fn drawText(self: *HwndRenderTarget, x: f32, y: f32, layout: *TextLayout, b: *SolidColorBrush) void {
+        self.vtbl.DrawTextLayout(self, .{ .x = x, .y = y }, layout, b, DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    }
+    pub fn setTransform(self: *HwndRenderTarget, m: Matrix3x2F) void {
+        self.vtbl.SetTransform(self, &m);
+    }
+    pub fn pushClip(self: *HwndRenderTarget, r: RectF) void {
+        self.vtbl.PushAxisAlignedClip(self, &r, ANTIALIAS_MODE_ALIASED);
+    }
+    pub fn popClip(self: *HwndRenderTarget) void {
+        self.vtbl.PopAxisAlignedClip(self);
+    }
+    pub fn clear(self: *HwndRenderTarget, c: ColorF) void {
+        self.vtbl.Clear(self, &c);
+    }
+    pub fn beginDraw(self: *HwndRenderTarget) void {
+        self.vtbl.BeginDraw(self);
+    }
+    pub fn endDraw(self: *HwndRenderTarget) HRESULT {
+        return self.vtbl.EndDraw(self, null, null);
+    }
+    pub fn setDpi(self: *HwndRenderTarget, dpi: f32) void {
+        self.vtbl.SetDpi(self, dpi, dpi);
+    }
+    pub fn resize(self: *HwndRenderTarget, width: u32, height: u32) void {
+        _ = self.vtbl.Resize(self, &.{ .width = width, .height = height });
+    }
+};
+
+// ---------------------------------------------------------------- DirectWrite
+pub const FONT_WEIGHT_NORMAL = 400;
+pub const FONT_WEIGHT_SEMIBOLD = 600;
+pub const FONT_WEIGHT_BOLD = 700;
+pub const FONT_STYLE_NORMAL = 0;
+pub const FONT_STYLE_ITALIC = 2;
+pub const FONT_STRETCH_NORMAL = 5;
+pub const TEXT_ALIGNMENT_LEADING = 0;
+pub const TEXT_ALIGNMENT_TRAILING = 1;
+pub const TEXT_ALIGNMENT_CENTER = 2;
+pub const WORD_WRAPPING_WRAP = 0;
+pub const WORD_WRAPPING_NO_WRAP = 1;
+pub const LINE_SPACING_METHOD_UNIFORM = 1;
+
+pub const TextRange = extern struct { start: u32, length: u32 };
+pub const TextMetrics = extern struct {
+    left: f32,
+    top: f32,
+    width: f32,
+    width_incl_trailing: f32,
+    height: f32,
+    layout_width: f32,
+    layout_height: f32,
+    max_bidi_depth: u32,
+    line_count: u32,
+};
+pub const HitTestMetrics = extern struct {
+    text_position: u32,
+    length: u32,
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    bidi_level: u32,
+    is_text: BOOL,
+    is_trimmed: BOOL,
+};
+
+pub const DWriteFactory = extern struct {
+    vtbl: *const extern struct {
+        unk: IUnknownVtbl,
+        GetSystemFontCollection: *const fn (Self, *?*FontCollection, BOOL) callconv(.winapi) HRESULT, // 3
+        _p4: [11]Pad, // 4..14
+        CreateTextFormat: *const fn (Self, w.WSTR, ?*anyopaque, u32, u32, u32, f32, w.WSTR, *?*TextFormat) callconv(.winapi) HRESULT, // 15
+        _p16: [2]Pad, // 16..17
+        CreateTextLayout: *const fn (Self, [*]const u16, u32, *TextFormat, f32, f32, *?*TextLayout) callconv(.winapi) HRESULT, // 18
+    },
+    pub const iid = GUID{ .a = 0xb859ee5a, .b = 0xd838, .c = 0x4b5b, .d = .{ 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48 } };
+
+    pub fn createTextFormat(self: *DWriteFactory, family: w.WSTR, weight: u32, style: u32, size: f32) ?*TextFormat {
+        var out: ?*TextFormat = null;
+        _ = self.vtbl.CreateTextFormat(self, family, null, weight, style, FONT_STRETCH_NORMAL, size, w.L("en-us"), &out);
+        return out;
+    }
+    pub fn createTextLayout(self: *DWriteFactory, text: []const u16, format: *TextFormat, max_w: f32) ?*TextLayout {
+        var out: ?*TextLayout = null;
+        _ = self.vtbl.CreateTextLayout(self, text.ptr, @intCast(text.len), format, max_w, 1e6, &out);
+        return out;
+    }
+    pub fn hasFamily(self: *DWriteFactory, name: w.WSTR) bool {
+        var coll: ?*FontCollection = null;
+        if (!succeeded(self.vtbl.GetSystemFontCollection(self, &coll, w.FALSE))) return false;
+        const c = coll orelse return false;
+        defer release(c);
+        var index: u32 = 0;
+        var exists: BOOL = 0;
+        _ = c.vtbl.FindFamilyName(c, name, &index, &exists);
+        return exists != 0;
+    }
+};
+
+pub extern "dwrite" fn DWriteCreateFactory(factory_type: u32, iid: *const GUID, out: *?*DWriteFactory) callconv(.winapi) HRESULT;
+
+pub const FontCollection = extern struct {
+    vtbl: *const extern struct {
+        unk: IUnknownVtbl,
+        _p3: [2]Pad, // 3..4
+        FindFamilyName: *const fn (Self, w.WSTR, *u32, *BOOL) callconv(.winapi) HRESULT, // 5
+    },
+};
+
+/// IDWriteTextFormat slots 3..27 (shared by IDWriteTextLayout).
+const TextFormatVtbl = extern struct {
+    unk: IUnknownVtbl,
+    SetTextAlignment: *const fn (Self, u32) callconv(.winapi) HRESULT, // 3
+    SetParagraphAlignment: *const fn (Self, u32) callconv(.winapi) HRESULT, // 4
+    SetWordWrapping: *const fn (Self, u32) callconv(.winapi) HRESULT, // 5
+    _p6: [2]Pad, // 6..7
+    SetIncrementalTabStop: *const fn (Self, f32) callconv(.winapi) HRESULT, // 8
+    _p9: Pad, // 9
+    SetLineSpacing: *const fn (Self, u32, f32, f32) callconv(.winapi) HRESULT, // 10
+    _p11: [17]Pad, // 11..27
+};
+
+pub const TextFormat = extern struct {
+    vtbl: *const TextFormatVtbl,
+    pub fn setAlignment(self: *TextFormat, a: u32) void {
+        _ = self.vtbl.SetTextAlignment(self, a);
+    }
+    pub fn setWrapping(self: *TextFormat, wrap: u32) void {
+        _ = self.vtbl.SetWordWrapping(self, wrap);
+    }
+    pub fn setTabStop(self: *TextFormat, v: f32) void {
+        _ = self.vtbl.SetIncrementalTabStop(self, v);
+    }
+    pub fn setLineSpacing(self: *TextFormat, spacing: f32, baseline: f32) void {
+        _ = self.vtbl.SetLineSpacing(self, LINE_SPACING_METHOD_UNIFORM, spacing, baseline);
+    }
+};
+
+pub const TextLayout = extern struct {
+    vtbl: *const extern struct {
+        fmt: TextFormatVtbl, // 0..27
+        SetMaxWidth: *const fn (Self, f32) callconv(.winapi) HRESULT, // 28
+        SetMaxHeight: *const fn (Self, f32) callconv(.winapi) HRESULT, // 29
+        _p30: Pad, // 30
+        SetFontFamilyName: *const fn (Self, w.WSTR, TextRange) callconv(.winapi) HRESULT, // 31
+        SetFontWeight: *const fn (Self, u32, TextRange) callconv(.winapi) HRESULT, // 32
+        SetFontStyle: *const fn (Self, u32, TextRange) callconv(.winapi) HRESULT, // 33
+        _p34: Pad, // 34
+        SetFontSize: *const fn (Self, f32, TextRange) callconv(.winapi) HRESULT, // 35
+        SetUnderline: *const fn (Self, BOOL, TextRange) callconv(.winapi) HRESULT, // 36
+        SetStrikethrough: *const fn (Self, BOOL, TextRange) callconv(.winapi) HRESULT, // 37
+        SetDrawingEffect: *const fn (Self, ?*anyopaque, TextRange) callconv(.winapi) HRESULT, // 38
+        _p39: [21]Pad, // 39..59
+        GetMetrics: *const fn (Self, *TextMetrics) callconv(.winapi) HRESULT, // 60
+        _p61: [2]Pad, // 61..62
+        DetermineMinWidth: *const fn (Self, *f32) callconv(.winapi) HRESULT, // 63
+        HitTestPoint: *const fn (Self, f32, f32, *BOOL, *BOOL, *HitTestMetrics) callconv(.winapi) HRESULT, // 64
+        HitTestTextPosition: *const fn (Self, u32, BOOL, *f32, *f32, *HitTestMetrics) callconv(.winapi) HRESULT, // 65
+        HitTestTextRange: *const fn (Self, u32, u32, f32, f32, ?[*]HitTestMetrics, u32, *u32) callconv(.winapi) HRESULT, // 66
+    },
+
+    pub fn setAlignment(self: *TextLayout, a: u32) void {
+        _ = self.vtbl.fmt.SetTextAlignment(self, a);
+    }
+    pub fn setMaxWidth(self: *TextLayout, v: f32) void {
+        _ = self.vtbl.SetMaxWidth(self, v);
+    }
+    pub fn setFamily(self: *TextLayout, name: w.WSTR, r: TextRange) void {
+        _ = self.vtbl.SetFontFamilyName(self, name, r);
+    }
+    pub fn setWeight(self: *TextLayout, weight: u32, r: TextRange) void {
+        _ = self.vtbl.SetFontWeight(self, weight, r);
+    }
+    pub fn setItalic(self: *TextLayout, r: TextRange) void {
+        _ = self.vtbl.SetFontStyle(self, FONT_STYLE_ITALIC, r);
+    }
+    pub fn setSize(self: *TextLayout, size: f32, r: TextRange) void {
+        _ = self.vtbl.SetFontSize(self, size, r);
+    }
+    pub fn setUnderline(self: *TextLayout, r: TextRange) void {
+        _ = self.vtbl.SetUnderline(self, w.TRUE, r);
+    }
+    pub fn setStrike(self: *TextLayout, r: TextRange) void {
+        _ = self.vtbl.SetStrikethrough(self, w.TRUE, r);
+    }
+    pub fn setBrush(self: *TextLayout, brush: *SolidColorBrush, r: TextRange) void {
+        _ = self.vtbl.SetDrawingEffect(self, brush, r);
+    }
+    pub fn metrics(self: *TextLayout) TextMetrics {
+        var m: TextMetrics = undefined;
+        _ = self.vtbl.GetMetrics(self, &m);
+        return m;
+    }
+    pub fn minWidth(self: *TextLayout) f32 {
+        var v: f32 = 0;
+        _ = self.vtbl.DetermineMinWidth(self, &v);
+        return v;
+    }
+    /// Returns the text position under (x, y) if the point is inside the text.
+    pub fn hitTest(self: *TextLayout, x: f32, y: f32) ?u32 {
+        var trailing: BOOL = 0;
+        var inside: BOOL = 0;
+        var m: HitTestMetrics = undefined;
+        if (!succeeded(self.vtbl.HitTestPoint(self, x, y, &trailing, &inside, &m))) return null;
+        return if (inside != 0) m.text_position else null;
+    }
+    /// Fills `out` with the rectangles covering a text range; returns how many.
+    pub fn rangeRects(self: *TextLayout, start: u32, len: u32, out: []HitTestMetrics) []HitTestMetrics {
+        var n: u32 = 0;
+        if (!succeeded(self.vtbl.HitTestTextRange(self, start, len, 0, 0, out.ptr, @intCast(out.len), &n))) return out[0..0];
+        return out[0..@min(n, out.len)];
+    }
+};

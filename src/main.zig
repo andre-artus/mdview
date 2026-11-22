@@ -1,0 +1,786 @@
+//! mdview: a small native Markdown viewer (Win32 + Direct2D + DirectWrite + md4c).
+
+const std = @import("std");
+const w = @import("win32.zig");
+const d2d = @import("d2d.zig");
+const theme = @import("theme.zig");
+const dm = @import("doc.zig");
+const view = @import("view.zig");
+const shell = @import("shell.zig");
+const L = w.L;
+
+const gpa = std.heap.c_allocator; // libc is linked for md4c anyway
+const TIMER_RELOAD = 1;
+
+const HistoryEntry = struct { path: []u16, scroll: f32 };
+
+const App = struct {
+    hwnd: ?w.HWND = null,
+    d2f: *d2d.Factory = undefined,
+    res: view.Res = undefined,
+    rt: ?*d2d.HwndRenderTarget = null,
+    doc: ?*dm.Doc = null,
+    v: view.View = .{},
+
+    dialect_override: ?dm.Dialect = null,
+    dialect: dm.Dialect = .github,
+    dark: bool = false,
+
+    dpi: f32 = 96,
+    client_w: f32 = 0, // DIPs
+    client_h: f32 = 0,
+    laid_w: f32 = -1, // width the current layout was built for (-1 = stale)
+    scroll: f32 = 0,
+    hover_link: ?u32 = null,
+
+    path: [w.MAX_PATH_W]u16 = undefined, // NUL-terminated
+    path_len: usize = 0,
+    file_time: u64 = 0,
+    watch: ?w.HANDLE = null,
+    anchor: [256]u8 = undefined, // fragment to scroll to after the next layout
+    anchor_len: usize = 0,
+
+    back: std.ArrayList(HistoryEntry) = .empty,
+    forward: std.ArrayList(HistoryEntry) = .empty,
+
+    first_paint: bool = true,
+    startup_ms: f64 = 0,
+    parse_ms: f64 = 0,
+    layout_ms: f64 = 0,
+    error_msg: ?[]const u8 = null,
+};
+var app: App = .{};
+
+// `--trace`: show per-phase startup timings (ms since process creation) in the title.
+const Mark = struct { name: []const u8, ms: f64 };
+var trace = false;
+var software = true; // D2D software rasterizer: avoids ~250 ms GPU driver startup; --gpu to opt out
+var paint_ms: f64 = 0;
+var marks: [16]Mark = undefined;
+var nmarks: usize = 0;
+fn mark(name: []const u8) void {
+    if (!trace or nmarks >= marks.len) return;
+    marks[nmarks] = .{ .name = name, .ms = msSinceProcessStart() };
+    nmarks += 1;
+}
+
+// ---------------------------------------------------------------- entry
+
+pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: c_int) c_int {
+    _ = prev;
+    _ = cmdline;
+    const entry_ms = msSinceProcessStart();
+    var argc: i32 = 0;
+    const argv = w.CommandLineToArgvW(w.GetCommandLineW(), &argc) orelse return 1;
+    var file_arg: ?[*:0]const u16 = null;
+    for (argv[1..@intCast(argc)]) |arg| {
+        const a = std.mem.span(arg);
+        if (std.mem.eql(u16, a, L("--register"))) return shell.register();
+        if (std.mem.eql(u16, a, L("--unregister"))) return shell.unregister();
+        if (std.mem.eql(u16, a, L("--gpu"))) {
+            software = false;
+            continue;
+        }
+        if (std.mem.eql(u16, a, L("--trace"))) {
+            trace = true;
+            continue;
+        }
+        file_arg = arg;
+    }
+    if (trace) {
+        marks[0] = .{ .name = "entry", .ms = entry_ms };
+        nmarks = 1;
+    }
+
+    var f: ?*d2d.Factory = null;
+    var dw: ?*d2d.DWriteFactory = null;
+    if (!d2d.succeeded(d2d.D2D1CreateFactory(0, &d2d.Factory.iid, null, &f)) or
+        !d2d.succeeded(d2d.DWriteCreateFactory(0, &d2d.DWriteFactory.iid, &dw)))
+    {
+        _ = w.MessageBoxW(null, L("Direct2D/DirectWrite is not available."), L("mdview"), w.MB_OK | w.MB_ICONWARNING);
+        return 1;
+    }
+    app.d2f = f.?;
+    mark("factories");
+    app.res = .{ .dw = dw.?, .mono = pickMono(dw.?) };
+    app.res.buildFormats();
+    app.dark = systemDark();
+    mark("fonts");
+
+    // Parse before the window exists so the first paint has content.
+    if (file_arg) |p| {
+        var full: [w.MAX_PATH_W]u16 = undefined;
+        const n = w.GetFullPathNameW(p, full.len, &full, null);
+        if (n > 0 and n < full.len) _ = loadFile(full[0..n], false);
+        mark("file");
+    }
+
+    const class = L("mdview");
+    _ = w.RegisterClassExW(&.{
+        .style = w.CS_HREDRAW | w.CS_VREDRAW,
+        .lpfnWndProc = wndProc,
+        .hInstance = inst,
+        .hCursor = w.LoadCursorW(null, w.IDC_ARROW),
+        .hIcon = w.LoadIconW(null, w.IDI_APPLICATION),
+        .lpszClassName = class,
+    });
+    const hwnd = w.CreateWindowExW(0, class, L("mdview"), w.WS_OVERLAPPEDWINDOW | w.WS_VSCROLL, w.CW_USEDEFAULT, w.CW_USEDEFAULT, w.CW_USEDEFAULT, w.CW_USEDEFAULT, null, null, inst, null) orelse return 1;
+    app.hwnd = hwnd;
+    app.dpi = @floatFromInt(w.GetDpiForWindow(hwnd));
+    applyDarkTitle();
+    w.DragAcceptFiles(hwnd, w.TRUE);
+    updateTitle();
+    mark("window");
+    _ = w.ShowWindow(hwnd, show);
+    mark("shown");
+
+    // Message loop that also wakes for file-change notifications (live reload).
+    var msg: w.MSG = undefined;
+    while (true) {
+        const handles = [1]w.HANDLE{app.watch orelse w.INVALID_HANDLE_VALUE};
+        const n: u32 = if (app.watch != null) 1 else 0;
+        const r = w.MsgWaitForMultipleObjects(n, &handles, w.FALSE, w.INFINITE, w.QS_ALLINPUT);
+        if (n == 1 and r == w.WAIT_OBJECT_0) {
+            _ = w.FindNextChangeNotification(app.watch.?);
+            _ = w.SetTimer(hwnd, TIMER_RELOAD, 120, null); // debounce editor save bursts
+        }
+        while (w.PeekMessageW(&msg, null, 0, 0, w.PM_REMOVE) != 0) {
+            if (msg.message == w.WM_QUIT) return @intCast(msg.wParam);
+            _ = w.TranslateMessage(&msg);
+            _ = w.DispatchMessageW(&msg);
+        }
+    }
+}
+
+fn pickMono(dw: *d2d.DWriteFactory) [*:0]const u16 {
+    for (theme.mono_fonts) |name| if (dw.hasFamily(name)) return name;
+    return theme.mono_fonts[theme.mono_fonts.len - 1];
+}
+
+// ---------------------------------------------------------------- window procedure
+
+fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi) w.LRESULT {
+    switch (msg) {
+        w.WM_PAINT => {
+            paint();
+            _ = w.ValidateRect(hwnd, null);
+            return 0;
+        },
+        w.WM_ERASEBKGND => return 1,
+        w.WM_SIZE => {
+            const px_w = w.loword(lp);
+            const px_h = w.hiword(lp);
+            app.client_w = @as(f32, @floatFromInt(px_w)) * 96 / app.dpi;
+            app.client_h = @as(f32, @floatFromInt(px_h)) * 96 / app.dpi;
+            if (app.rt) |rt| rt.resize(px_w, px_h);
+            clampScroll();
+            _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            return 0;
+        },
+        w.WM_DPICHANGED => {
+            app.dpi = @floatFromInt(w.loword(wp));
+            if (app.rt) |rt| rt.setDpi(app.dpi);
+            const r: *const w.RECT = @ptrFromInt(@as(usize, @bitCast(lp)));
+            _ = w.SetWindowPos(hwnd, null, r.left, r.top, r.right - r.left, r.bottom - r.top, w.SWP_NOZORDER | w.SWP_NOACTIVATE);
+            return 0;
+        },
+        w.WM_MOUSEWHEEL => {
+            const delta: f32 = @floatFromInt(@as(i16, @bitCast(w.hiword(wp))));
+            if (w.loword(wp) & w.MK_CONTROL != 0) {
+                zoom(if (delta > 0) 1.1 else 1.0 / 1.1);
+            } else {
+                scrollTo(app.scroll - delta / 120 * 3 * lineStep());
+            }
+            return 0;
+        },
+        w.WM_VSCROLL => {
+            onScrollbar(w.loword(wp));
+            return 0;
+        },
+        w.WM_KEYDOWN => if (onKey(@intCast(wp))) return 0,
+        w.WM_SYSKEYDOWN => {
+            if (wp == w.VK_LEFT) return navigate(.back);
+            if (wp == w.VK_RIGHT) return navigate(.forward);
+        },
+        w.WM_XBUTTONUP => {
+            _ = navigate(if (w.hiword(wp) == 1) .back else .forward);
+            return 1;
+        },
+        w.WM_MOUSEMOVE => {
+            const link = linkAtCursor(lp);
+            if (link != app.hover_link) {
+                app.hover_link = link;
+                _ = w.SetCursor(w.LoadCursorW(null, if (link != null) w.IDC_HAND else w.IDC_ARROW));
+            }
+            return 0;
+        },
+        w.WM_SETCURSOR => if (w.loword(lp) == w.HTCLIENT) {
+            _ = w.SetCursor(w.LoadCursorW(null, if (app.hover_link != null) w.IDC_HAND else w.IDC_ARROW));
+            return 1;
+        },
+        w.WM_LBUTTONUP => {
+            if (linkAtCursor(lp)) |link| followLink(link);
+            return 0;
+        },
+        w.WM_DROPFILES => {
+            const drop: w.HDROP = @ptrFromInt(wp);
+            var buf: [w.MAX_PATH_W]u16 = undefined;
+            const n = w.DragQueryFileW(drop, 0, &buf, buf.len);
+            w.DragFinish(drop);
+            if (n > 0) {
+                pushHistory();
+                _ = loadFile(buf[0..n], false);
+            }
+            return 0;
+        },
+        w.WM_TIMER => if (wp == TIMER_RELOAD) {
+            _ = w.KillTimer(hwnd, TIMER_RELOAD);
+            const t = lastWriteTime(app.path[0..app.path_len :0]);
+            if (t == 0) {
+                _ = w.SetTimer(hwnd, TIMER_RELOAD, 250, null); // mid atomic-save; retry
+            } else if (t != app.file_time) {
+                _ = loadFile(app.path[0..app.path_len], true);
+            }
+            return 0;
+        },
+        w.WM_SETTINGCHANGE => {
+            if (lp != 0) {
+                const s: [*:0]const u16 = @ptrFromInt(@as(usize, @bitCast(lp)));
+                if (std.mem.eql(u16, std.mem.span(s), L("ImmersiveColorSet"))) {
+                    app.dark = systemDark();
+                    app.res.setPalette(palette());
+                    applyDarkTitle();
+                    _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                }
+            }
+        },
+        w.WM_DESTROY => {
+            w.PostQuitMessage(0);
+            return 0;
+        },
+        else => {},
+    }
+    return w.DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+fn onKey(vk: u32) bool {
+    const ctrl = w.GetKeyState(w.VK_CONTROL) < 0;
+    const page = @max(lineStep(), app.client_h - 2 * lineStep());
+    if (ctrl) {
+        switch (vk) {
+            w.VK_OEM_PLUS, w.VK_ADD => zoom(1.1),
+            w.VK_OEM_MINUS, w.VK_SUBTRACT => zoom(1.0 / 1.1),
+            '0' => zoom(1 / app.res.zoom),
+            '1' => setDialect(.commonmark),
+            '2' => setDialect(.github),
+            '3' => setDialect(.obsidian),
+            'W' => _ = w.DestroyWindow(app.hwnd.?),
+            else => return false,
+        }
+        return true;
+    }
+    switch (vk) {
+        w.VK_UP => scrollTo(app.scroll - lineStep()),
+        w.VK_DOWN => scrollTo(app.scroll + lineStep()),
+        w.VK_PRIOR => scrollTo(app.scroll - page),
+        w.VK_NEXT => scrollTo(app.scroll + page),
+        w.VK_SPACE => scrollTo(app.scroll + if (w.GetKeyState(w.VK_SHIFT) < 0) -page else page),
+        w.VK_HOME => scrollTo(0),
+        w.VK_END => scrollTo(app.v.height),
+        w.VK_BACK => _ = navigate(.back),
+        w.VK_F5 => if (app.path_len > 0) {
+            _ = loadFile(app.path[0..app.path_len], true);
+        },
+        w.VK_ESCAPE => _ = w.DestroyWindow(app.hwnd.?),
+        else => return false,
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------- painting
+
+fn palette() *const theme.Palette {
+    return if (app.dark) &theme.dark else &theme.light;
+}
+
+fn ensureTarget() bool {
+    if (app.rt != null) return true;
+    const hwnd = app.hwnd orelse return false;
+    var rc: w.RECT = undefined;
+    _ = w.GetClientRect(hwnd, &rc);
+    var rt: ?*d2d.HwndRenderTarget = null;
+    const hr = app.d2f.vtbl.CreateHwndRenderTarget(app.d2f, &.{ .type = if (software) 1 else 0, .dpi_x = app.dpi, .dpi_y = app.dpi }, &.{
+        .hwnd = hwnd,
+        .size = .{ .width = @intCast(rc.right - rc.left), .height = @intCast(rc.bottom - rc.top) },
+    }, &rt);
+    if (!d2d.succeeded(hr)) return false;
+    app.rt = rt;
+    app.res.createBrushes(rt.?, palette());
+    mark("target");
+    app.laid_w = -1; // layouts hold brushes from the old target
+    return true;
+}
+
+fn discardTarget() void {
+    app.v.release();
+    app.res.releaseBrushes();
+    if (app.rt) |rt| d2d.release(rt);
+    app.rt = null;
+    app.laid_w = -1;
+}
+
+fn paint() void {
+    if (!ensureTarget()) return;
+    if (app.laid_w != app.client_w) relayout();
+    if (app.first_paint) mark("layout");
+    const rt = app.rt.?;
+    const t_paint = qpc();
+    rt.beginDraw();
+    rt.setTransform(.{});
+    rt.clear(palette().get(.bg));
+    if (app.doc) |d| {
+        app.v.paint(rt, &app.res, d, app.scroll, app.client_h);
+    } else {
+        paintMessage(rt, app.error_msg orelse "Drop a Markdown file here.\n\nRun  mdview.exe --register  to add mdview to Explorer's \"Open with\" menu.");
+    }
+    const hr_end = rt.endDraw();
+    paint_ms = msSince(t_paint);
+    if (trace and !app.first_paint) updateTitle();
+    if (hr_end == d2d.RECREATE_TARGET) {
+        discardTarget();
+        _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+    }
+    if (app.first_paint) {
+        mark("drawn");
+        app.first_paint = false;
+        app.startup_ms = msSinceProcessStart();
+        updateTitle();
+    }
+}
+
+fn paintMessage(rt: *d2d.HwndRenderTarget, msg: []const u8) void {
+    var buf: [512]u16 = undefined;
+    const n = w.MultiByteToWideChar(w.CP_UTF8, 0, msg.ptr, @intCast(msg.len), &buf, buf.len);
+    const f = app.res.body orelse return;
+    const lay = app.res.dw.createTextLayout(buf[0..@intCast(n)], f, @max(100, app.client_w - 2 * theme.margin)) orelse return;
+    defer d2d.release(lay);
+    rt.drawText(theme.margin, theme.margin, lay, app.res.brush(.muted));
+}
+
+fn relayout() void {
+    const d = app.doc orelse {
+        app.laid_w = app.client_w;
+        return;
+    };
+    const old_h = app.v.height;
+    const t0 = qpc();
+    app.v.build(&app.res, d, app.client_w);
+    app.layout_ms = msSince(t0);
+    app.laid_w = app.client_w;
+    // Keep roughly the same place when the width (and so the height) changes.
+    if (old_h > 0 and app.v.height > 0 and old_h != app.v.height) app.scroll *= app.v.height / old_h;
+    if (app.anchor_len > 0) {
+        if (d.findHeading(app.anchor[0..app.anchor_len])) |i| app.scroll = app.v.items[i].y - theme.margin / 2;
+        app.anchor_len = 0;
+    }
+    clampScroll();
+    updateTitle();
+}
+
+// ---------------------------------------------------------------- scrolling & zoom
+
+fn lineStep() f32 {
+    return app.res.size() * theme.line_height;
+}
+
+fn maxScroll() f32 {
+    return @max(0, app.v.height - app.client_h);
+}
+
+fn clampScroll() void {
+    app.scroll = std.math.clamp(app.scroll, 0, maxScroll());
+    updateScrollbar();
+}
+
+fn scrollTo(y: f32) void {
+    const ny = std.math.clamp(y, 0, maxScroll());
+    if (ny == app.scroll) return;
+    app.scroll = ny;
+    updateScrollbar();
+    app.hover_link = null;
+    _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+}
+
+fn updateScrollbar() void {
+    const hwnd = app.hwnd orelse return;
+    _ = w.SetScrollInfo(hwnd, w.SB_VERT, &.{
+        .fMask = w.SIF_RANGE | w.SIF_PAGE | w.SIF_POS | w.SIF_DISABLENOSCROLL,
+        .nMax = @intFromFloat(@max(0, app.v.height)),
+        .nPage = @intFromFloat(@max(0, app.client_h)),
+        .nPos = @intFromFloat(app.scroll),
+    }, w.TRUE);
+}
+
+fn onScrollbar(code: u16) void {
+    const page = @max(lineStep(), app.client_h - 2 * lineStep());
+    switch (code) {
+        w.SB_LINEUP => scrollTo(app.scroll - lineStep()),
+        w.SB_LINEDOWN => scrollTo(app.scroll + lineStep()),
+        w.SB_PAGEUP => scrollTo(app.scroll - page),
+        w.SB_PAGEDOWN => scrollTo(app.scroll + page),
+        w.SB_TOP => scrollTo(0),
+        w.SB_BOTTOM => scrollTo(app.v.height),
+        w.SB_THUMBTRACK => {
+            var si: w.SCROLLINFO = .{ .fMask = w.SIF_TRACKPOS };
+            _ = w.GetScrollInfo(app.hwnd.?, w.SB_VERT, &si);
+            scrollTo(@floatFromInt(si.nTrackPos));
+        },
+        else => {},
+    }
+}
+
+fn zoom(factor: f32) void {
+    app.res.zoom = std.math.clamp(app.res.zoom * factor, 0.5, 3);
+    app.res.buildFormats();
+    app.laid_w = -1;
+    _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+}
+
+// ---------------------------------------------------------------- files
+
+fn loadFile(path: []const u16, keep_scroll: bool) bool {
+    if (path.len >= app.path.len) return false;
+    var pathz: [w.MAX_PATH_W]u16 = undefined;
+    @memcpy(pathz[0..path.len], path);
+    pathz[path.len] = 0;
+
+    const src = readFileUtf8(pathz[0..path.len :0]) orelse {
+        app.error_msg = "Could not read the file.";
+        if (app.hwnd) |h| _ = w.InvalidateRect(h, null, w.FALSE);
+        return false;
+    };
+    defer gpa.free(src);
+
+    const t0 = qpc();
+    const dialect = app.dialect_override orelse dm.Dialect.detect(src);
+    const d = dm.parse(gpa, src, dialect) catch {
+        app.error_msg = "Could not parse the file.";
+        return false;
+    };
+    app.parse_ms = msSince(t0);
+
+    app.v.release();
+    if (app.doc) |old| old.deinit();
+    app.doc = d;
+    app.dialect = dialect;
+    app.error_msg = null;
+    @memcpy(app.path[0 .. path.len + 1], pathz[0 .. path.len + 1]);
+    app.path_len = path.len;
+    app.file_time = lastWriteTime(app.path[0..path.len :0]);
+    if (!keep_scroll) app.scroll = 0;
+    app.laid_w = -1;
+    app.hover_link = null;
+    watchDirectory();
+    if (app.hwnd) |h| {
+        updateTitle();
+        _ = w.InvalidateRect(h, null, w.FALSE);
+    }
+    return true;
+}
+
+/// Reads a file and returns UTF-8 (UTF-16 files with a BOM are converted).
+fn readFileUtf8(path: [:0]const u16) ?[]u8 {
+    const h = w.CreateFileW(path, w.GENERIC_READ, w.FILE_SHARE_READ | w.FILE_SHARE_WRITE | w.FILE_SHARE_DELETE, null, w.OPEN_EXISTING, w.FILE_FLAG_SEQUENTIAL_SCAN, null);
+    if (h == w.INVALID_HANDLE_VALUE) return null;
+    defer _ = w.CloseHandle(h);
+    var size: i64 = 0;
+    if (w.GetFileSizeEx(h, &size) == 0 or size > 512 * 1024 * 1024) return null;
+    const buf = gpa.alloc(u8, @intCast(size)) catch return null;
+    var got: u32 = 0;
+    if (w.ReadFile(h, buf.ptr, @intCast(buf.len), &got, null) == 0) {
+        gpa.free(buf);
+        return null;
+    }
+    const bytes = buf[0..got];
+    const le = bytes.len >= 2 and bytes[0] == 0xFF and bytes[1] == 0xFE;
+    const be = bytes.len >= 2 and bytes[0] == 0xFE and bytes[1] == 0xFF;
+    if (!le and !be) return bytes;
+
+    defer gpa.free(buf);
+    const units: []u16 = @alignCast(std.mem.bytesAsSlice(u16, bytes[2 .. 2 + (bytes.len - 2) / 2 * 2]));
+    if (be) for (units) |*u| {
+        u.* = @byteSwap(u.*);
+    };
+    if (units.len == 0) return gpa.alloc(u8, 0) catch null;
+    const n = w.WideCharToMultiByte(w.CP_UTF8, 0, units.ptr, @intCast(units.len), null, 0, null, null);
+    const out = gpa.alloc(u8, @intCast(n)) catch return null;
+    _ = w.WideCharToMultiByte(w.CP_UTF8, 0, units.ptr, @intCast(units.len), out.ptr, n, null, null);
+    return out;
+}
+
+fn lastWriteTime(path: [:0]const u16) u64 {
+    var data: w.WIN32_FILE_ATTRIBUTE_DATA = undefined;
+    if (w.GetFileAttributesExW(path, 0, &data) == 0) return 0;
+    return w.filetimeTicks(data.ftLastWriteTime);
+}
+
+fn watchDirectory() void {
+    if (app.watch) |h| _ = w.FindCloseChangeNotification(h);
+    app.watch = null;
+    const slash = std.mem.lastIndexOfScalar(u16, app.path[0..app.path_len], '\\') orelse return;
+    var dir: [w.MAX_PATH_W]u16 = undefined;
+    @memcpy(dir[0..slash], app.path[0..slash]);
+    dir[slash] = '\\';
+    dir[slash + 1] = 0;
+    const h = w.FindFirstChangeNotificationW(dir[0 .. slash + 1 :0], w.FALSE, w.FILE_NOTIFY_CHANGE_FILE_NAME | w.FILE_NOTIFY_CHANGE_LAST_WRITE | w.FILE_NOTIFY_CHANGE_SIZE);
+    if (h != w.INVALID_HANDLE_VALUE) app.watch = h;
+}
+
+fn setDialect(d: dm.Dialect) void {
+    app.dialect_override = d;
+    if (app.path_len > 0) _ = loadFile(app.path[0..app.path_len], true);
+}
+
+// ---------------------------------------------------------------- links & history
+
+fn linkAtCursor(lp: w.LPARAM) ?u32 {
+    const d = app.doc orelse return null;
+    if (app.laid_w != app.client_w) return null;
+    const scale = 96 / app.dpi;
+    const x = @as(f32, @floatFromInt(w.xParam(lp))) * scale;
+    const y = @as(f32, @floatFromInt(w.yParam(lp))) * scale + app.scroll;
+    return app.v.linkAt(d, x, y);
+}
+
+fn followLink(index: u32) void {
+    const d = app.doc orelse return;
+    const link = d.links.items[index];
+    const target = link.target;
+    if (target.len == 0) return;
+
+    if (target[0] == '#') {
+        if (d.findHeading(target[1..])) |i| {
+            pushHistory();
+            scrollTo(app.v.items[i].y - theme.margin / 2);
+        }
+        return;
+    }
+    if (schemeOf(target)) |scheme| {
+        if (std.ascii.eqlIgnoreCase(scheme, "http") or std.ascii.eqlIgnoreCase(scheme, "https") or std.ascii.eqlIgnoreCase(scheme, "mailto")) {
+            var buf: [4096]u16 = undefined;
+            if (utf8ToUtf16z(target, &buf)) |u| shellOpen(u);
+        }
+        return;
+    }
+
+    // Local file, relative to the current document.
+    const hash = std.mem.indexOfScalar(u8, target, '#');
+    const rel_enc = target[0 .. hash orelse target.len];
+    const fragment = if (hash) |h| target[h + 1 ..] else "";
+    var rel_buf: [2048]u8 = undefined;
+    const rel = percentDecode(rel_enc, &rel_buf);
+
+    var joined: [w.MAX_PATH_W]u16 = undefined;
+    var n: usize = 0;
+    const absolute = rel.len >= 2 and rel[1] == ':';
+    if (!absolute) {
+        const slash = std.mem.lastIndexOfScalar(u16, app.path[0..app.path_len], '\\') orelse return;
+        @memcpy(joined[0 .. slash + 1], app.path[0 .. slash + 1]);
+        n = slash + 1;
+    }
+    var rel16: [2048]u16 = undefined;
+    const r16 = utf8ToUtf16z(std.mem.trimStart(u8, rel, "/"), &rel16) orelse return;
+    if (n + r16.len + 4 >= joined.len) return;
+    for (r16) |c| {
+        joined[n] = if (c == '/') '\\' else c;
+        n += 1;
+    }
+    if (link.wiki and std.mem.indexOfScalar(u16, r16, '.') == null) {
+        for (L(".md")) |c| {
+            joined[n] = c;
+            n += 1;
+        }
+    }
+    joined[n] = 0;
+    var full: [w.MAX_PATH_W]u16 = undefined;
+    const fl = w.GetFullPathNameW(joined[0..n :0], full.len, &full, null);
+    if (fl == 0 or fl >= full.len) return;
+    const path = full[0..fl];
+    full[fl] = 0;
+
+    if (isMarkdown(path)) {
+        pushHistory();
+        if (loadFile(path, false)) setAnchor(fragment);
+    } else if (isRisky(path)) {
+        if (w.MessageBoxW(app.hwnd, L("This link points to a program or script. Run it?"), L("mdview"), w.MB_YESNO | w.MB_ICONWARNING) == w.IDYES)
+            shellOpen(full[0..fl :0]);
+    } else {
+        shellOpen(full[0..fl :0]);
+    }
+}
+
+fn setAnchor(fragment: []const u8) void {
+    const n = @min(fragment.len, app.anchor.len);
+    @memcpy(app.anchor[0..n], fragment[0..n]);
+    app.anchor_len = n;
+}
+
+fn shellOpen(target: [:0]const u16) void {
+    _ = w.CoInitializeEx(null, w.COINIT_APARTMENTTHREADED | w.COINIT_DISABLE_OLE1DDE);
+    _ = w.ShellExecuteW(app.hwnd, L("open"), target, null, null, w.SW_SHOWNORMAL);
+}
+
+fn pushHistory() void {
+    if (app.path_len == 0) return;
+    const p = gpa.dupe(u16, app.path[0..app.path_len]) catch return;
+    app.back.append(gpa, .{ .path = p, .scroll = app.scroll }) catch return gpa.free(p);
+    for (app.forward.items) |e| gpa.free(e.path);
+    app.forward.clearRetainingCapacity();
+}
+
+fn navigate(dir: enum { back, forward }) w.LRESULT {
+    const from = if (dir == .back) &app.back else &app.forward;
+    const to = if (dir == .back) &app.forward else &app.back;
+    const e = from.pop() orelse return 0;
+    defer gpa.free(e.path);
+    if (app.path_len > 0) {
+        if (gpa.dupe(u16, app.path[0..app.path_len])) |p| {
+            to.append(gpa, .{ .path = p, .scroll = app.scroll }) catch gpa.free(p);
+        } else |_| {}
+    }
+    const same = std.mem.eql(u16, e.path, app.path[0..app.path_len]);
+    if (same or loadFile(e.path, true)) {
+        app.scroll = e.scroll;
+        clampScroll();
+        _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+    }
+    return 0;
+}
+
+fn schemeOf(s: []const u8) ?[]const u8 {
+    const colon = std.mem.indexOfScalar(u8, s, ':') orelse return null;
+    if (colon < 2) return null; // "C:\..." is a drive, not a scheme
+    if (!std.ascii.isAlphabetic(s[0])) return null;
+    for (s[0..colon]) |c| if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '-' and c != '.') return null;
+    return s[0..colon];
+}
+
+fn extOf(path: []const u16) []const u16 {
+    const dot = std.mem.lastIndexOfScalar(u16, path, '.') orelse return &.{};
+    const slash = std.mem.lastIndexOfScalar(u16, path, '\\') orelse 0;
+    return if (dot > slash) path[dot..] else &.{};
+}
+
+fn extIn(path: []const u16, comptime list: []const []const u8) bool {
+    const ext = extOf(path);
+    inline for (list) |e| {
+        const want = L(e);
+        if (ext.len == want.len) {
+            var eq = true;
+            for (ext, want) |a, b| {
+                const la = if (a >= 'A' and a <= 'Z') a + 32 else a;
+                if (la != b) eq = false;
+            }
+            if (eq) return true;
+        }
+    }
+    return false;
+}
+
+fn isMarkdown(path: []const u16) bool {
+    return extIn(path, &.{ ".md", ".markdown", ".mdown", ".mkd", ".mkdn", ".mdwn", ".mdx", ".txt" });
+}
+
+fn isRisky(path: []const u16) bool {
+    return extIn(path, &.{ ".exe", ".com", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".msi", ".msp", ".scr", ".lnk", ".hta", ".cpl", ".reg", ".pif", ".jar", ".appref-ms", ".url" });
+}
+
+fn percentDecode(s: []const u8, buf: []u8) []const u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len and n < buf.len) : (n += 1) {
+        if (s[i] == '%' and i + 2 < s.len) {
+            if (std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16)) |v| {
+                buf[n] = v;
+                i += 3;
+                continue;
+            } else |_| {}
+        }
+        buf[n] = s[i];
+        i += 1;
+    }
+    return buf[0..n];
+}
+
+fn utf8ToUtf16z(s: []const u8, buf: []u16) ?[:0]const u16 {
+    if (s.len == 0) {
+        buf[0] = 0;
+        return buf[0..0 :0];
+    }
+    const n = w.MultiByteToWideChar(w.CP_UTF8, 0, s.ptr, @intCast(s.len), buf.ptr, @intCast(buf.len - 1));
+    if (n <= 0) return null;
+    buf[@intCast(n)] = 0;
+    return buf[0..@intCast(n) :0];
+}
+
+// ---------------------------------------------------------------- title, theme, timing
+
+fn updateTitle() void {
+    const hwnd = app.hwnd orelse return;
+    var buf: [600]u16 = undefined;
+    var n: usize = 0;
+    const name_start = if (std.mem.lastIndexOfScalar(u16, app.path[0..app.path_len], '\\')) |i| i + 1 else 0;
+    const name = app.path[name_start..app.path_len];
+    const take = @min(name.len, 300);
+    @memcpy(buf[0..take], name[0..take]);
+    n = take;
+    var info: [400]u8 = undefined;
+    const s = if (trace and !app.first_paint) traceText(&info) catch return else std.fmt.bufPrint(&info, "{s}mdview  \u{00b7}  {s}  \u{00b7}  start {d:.1} ms, parse {d:.2} ms, layout {d:.1} ms", .{
+        if (take > 0) " \u{2014} " else "", app.dialect.name(), app.startup_ms, app.parse_ms, app.layout_ms,
+    }) catch return;
+    const m = w.MultiByteToWideChar(w.CP_UTF8, 0, s.ptr, @intCast(s.len), buf[n..].ptr, @intCast(buf.len - n - 1));
+    n += @intCast(@max(0, m));
+    buf[n] = 0;
+    _ = w.SetWindowTextW(hwnd, buf[0..n :0]);
+}
+
+fn traceText(buf: []u8) ![]const u8 {
+    var n: usize = 0;
+    n += (try std.fmt.bufPrint(buf[n..], " | ", .{})).len;
+    for (marks[0..nmarks]) |m| n += (try std.fmt.bufPrint(buf[n..], "{s} {d:.0}  ", .{ m.name, m.ms })).len;
+    n += (try std.fmt.bufPrint(buf[n..], "| paint {d:.1} ms", .{paint_ms})).len;
+    return buf[0..n];
+}
+
+fn systemDark() bool {
+    var v: u32 = 1;
+    var size: u32 = 4;
+    const rc = w.RegGetValueW(w.HKEY_CURRENT_USER, L("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), L("AppsUseLightTheme"), w.RRF_RT_REG_DWORD, null, &v, &size);
+    return rc == 0 and v == 0;
+}
+
+fn applyDarkTitle() void {
+    const on: w.BOOL = if (app.dark) w.TRUE else w.FALSE;
+    _ = w.DwmSetWindowAttribute(app.hwnd orelse return, w.DWMWA_USE_IMMERSIVE_DARK_MODE, &on, @sizeOf(w.BOOL));
+}
+
+fn qpc() i64 {
+    var v: i64 = 0;
+    _ = w.QueryPerformanceCounter(&v);
+    return v;
+}
+
+fn msSince(t0: i64) f64 {
+    var f: i64 = 1;
+    _ = w.QueryPerformanceFrequency(&f);
+    return @as(f64, @floatFromInt(qpc() - t0)) * 1000.0 / @as(f64, @floatFromInt(f));
+}
+
+fn msSinceProcessStart() f64 {
+    var created: w.FILETIME = undefined;
+    var dummy: [3]w.FILETIME = undefined;
+    if (w.GetProcessTimes(w.GetCurrentProcess(), &created, &dummy[0], &dummy[1], &dummy[2]) == 0) return 0;
+    var now: w.FILETIME = undefined;
+    w.GetSystemTimePreciseAsFileTime(&now);
+    return @as(f64, @floatFromInt(w.filetimeTicks(now) -% w.filetimeTicks(created))) / 10_000.0;
+}

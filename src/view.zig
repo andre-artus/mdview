@@ -1,0 +1,426 @@
+//! Layout (block positions + DirectWrite text layouts) and painting.
+//! All coordinates are DIPs; y is in document space (scroll applied at paint).
+
+const std = @import("std");
+const d2d = @import("d2d.zig");
+const theme = @import("theme.zig");
+const dm = @import("doc.zig");
+const L = std.unicode.utf8ToUtf16LeStringLiteral;
+
+const TextLayout = d2d.TextLayout;
+const TextFormat = d2d.TextFormat;
+const Ink = theme.Ink;
+
+/// Fonts (device-independent) and brushes (bound to the render target).
+pub const Res = struct {
+    dw: *d2d.DWriteFactory,
+    mono: [*:0]const u16,
+    zoom: f32 = 1,
+    body: ?*TextFormat = null,
+    marker: ?*TextFormat = null,
+    code: ?*TextFormat = null,
+    math: ?*TextFormat = null,
+    heads: [6]?*TextFormat = @splat(null),
+    brushes: [std.enums.values(Ink).len]?*d2d.SolidColorBrush = @splat(null),
+
+    pub fn size(r: *const Res) f32 {
+        return theme.body_size * r.zoom;
+    }
+    pub fn codeSize(r: *const Res) f32 {
+        return r.size() * theme.code_scale;
+    }
+    pub fn brush(r: *const Res, ink: Ink) *d2d.SolidColorBrush {
+        return r.brushes[@intFromEnum(ink)].?;
+    }
+
+    fn format(r: *Res, family: [*:0]const u16, weight: u32, sz: f32, line: f32) ?*TextFormat {
+        const f = r.dw.createTextFormat(family, weight, d2d.FONT_STYLE_NORMAL, sz) orelse return null;
+        f.setLineSpacing(sz * line, sz * line * 0.8);
+        return f;
+    }
+
+    pub fn buildFormats(r: *Res) void {
+        r.releaseFormats();
+        const s = r.size();
+        r.body = r.format(theme.body_font, d2d.FONT_WEIGHT_NORMAL, s, theme.line_height);
+        r.marker = r.format(theme.body_font, d2d.FONT_WEIGHT_NORMAL, s, theme.line_height);
+        if (r.marker) |m| m.setAlignment(d2d.TEXT_ALIGNMENT_TRAILING);
+        const cs = r.codeSize();
+        r.code = r.format(r.mono, d2d.FONT_WEIGHT_NORMAL, cs, 1.45);
+        if (r.code) |c| c.setTabStop(cs * 0.6 * 4);
+        r.math = r.format(theme.math_font, d2d.FONT_WEIGHT_NORMAL, s * 1.15, 1.45);
+        if (r.math) |m| m.setAlignment(d2d.TEXT_ALIGNMENT_CENTER);
+        for (&r.heads, theme.heading_scale) |*h, scale| {
+            h.* = r.format(theme.body_font, d2d.FONT_WEIGHT_SEMIBOLD, s * scale, 1.25);
+        }
+    }
+    pub fn releaseFormats(r: *Res) void {
+        for ([_]*?*TextFormat{ &r.body, &r.marker, &r.code, &r.math }) |p| {
+            if (p.*) |f| d2d.release(f);
+            p.* = null;
+        }
+        for (&r.heads) |*h| {
+            if (h.*) |f| d2d.release(f);
+            h.* = null;
+        }
+    }
+
+    pub fn createBrushes(r: *Res, rt: *d2d.HwndRenderTarget, pal: *const theme.Palette) void {
+        r.releaseBrushes();
+        for (std.enums.values(Ink), 0..) |ink, i| r.brushes[i] = rt.createBrush(pal.get(ink));
+    }
+    /// Theme switch: recolour in place, so existing layouts stay valid.
+    pub fn setPalette(r: *Res, pal: *const theme.Palette) void {
+        for (std.enums.values(Ink), 0..) |ink, i| if (r.brushes[i]) |b| b.setColor(pal.get(ink));
+    }
+    pub fn releaseBrushes(r: *Res) void {
+        for (&r.brushes) |*b| {
+            if (b.*) |x| d2d.release(x);
+            b.* = null;
+        }
+    }
+};
+
+const Table = struct {
+    col_x: []f32, // ncols + 1 offsets
+    row_y: []f32, // nrows + 1 offsets
+    cells: []?*TextLayout, // parallel to the doc's cells
+};
+
+const Item = struct {
+    x: f32 = 0,
+    y: f32 = 0,
+    w: f32 = 0,
+    h: f32 = 0,
+    tx: f32 = 0, // text origin
+    ty: f32 = 0,
+    text: ?*TextLayout = null,
+    marker: ?*TextLayout = null,
+    table: ?*Table = null,
+};
+
+pub const View = struct {
+    arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    items: []Item = &.{},
+    height: f32 = 0,
+    left: f32 = 0,
+    content_w: f32 = 0,
+
+    pub fn release(v: *View) void {
+        for (v.items) |it| {
+            if (it.text) |t| d2d.release(t);
+            if (it.marker) |m| d2d.release(m);
+            if (it.table) |t| for (t.cells) |c| if (c) |l| d2d.release(l);
+        }
+        v.items = &.{};
+        v.height = 0;
+        _ = v.arena.reset(.retain_capacity);
+    }
+
+    pub fn build(v: *View, res: *Res, doc: *const dm.Doc, width: f32) void {
+        v.release();
+        const a = v.arena.allocator();
+        const blocks = doc.blocks.items;
+        v.items = a.alloc(Item, blocks.len) catch return;
+        @memset(v.items, .{});
+
+        const s = res.size();
+        v.content_w = @max(200, @min(width - 2 * theme.margin, theme.max_width * res.zoom));
+        v.left = @max(theme.margin, (width - v.content_w) / 2);
+
+        var y: f32 = theme.margin;
+        for (blocks, v.items, 0..) |b, *it, i| {
+            if (i > 0) y += gapBefore(b, s);
+            const off = @as(f32, @floatFromInt(b.depth)) * theme.indent * res.zoom +
+                @as(f32, @floatFromInt(b.quote)) * theme.quote_indent * res.zoom;
+            it.x = v.left + off;
+            it.w = @max(50, v.content_w - off);
+            it.y = y;
+            it.tx = it.x;
+            it.ty = y;
+
+            switch (b.kind) {
+                .paragraph => {
+                    it.text = makeText(res, doc, b.text, b.runs, res.body, it.w, s);
+                },
+                .heading => {
+                    const fmt = res.heads[b.level -| 1];
+                    it.text = makeText(res, doc, b.text, b.runs, fmt, it.w, s * theme.heading_scale[b.level -| 1]);
+                },
+                .code, .math => {
+                    const pad = theme.code_pad * res.zoom;
+                    it.tx = it.x + pad;
+                    it.ty = y + pad;
+                    const fmt = if (b.kind == .code) res.code else res.math;
+                    it.text = makeText(res, doc, b.text, b.runs, fmt, it.w - 2 * pad, s);
+                    if (b.kind == .math) if (it.text) |t| t.setBrush(res.brush(.math), .{ .start = 0, .length = b.text.len });
+                },
+                .hr => it.h = 2,
+                .table => layoutTable(res, doc, b, it, a),
+            }
+            if (it.text) |t| {
+                it.h = t.metrics().height;
+                if (b.kind == .code or b.kind == .math) it.h += 2 * theme.code_pad * res.zoom;
+                if (b.kind == .heading and b.level <= 2) it.h += 0.3 * s + 1;
+            }
+            if (b.marker != .none) it.marker = makeMarker(res, b.marker);
+            y += it.h;
+        }
+        v.height = y + theme.margin * 2;
+    }
+
+    fn gapBefore(b: dm.Block, s: f32) f32 {
+        return s * switch (b.kind) {
+            .heading => theme.heading_gap,
+            else => if (b.tight) theme.tight_gap else theme.para_gap,
+        };
+    }
+
+    /// Index of the block at document y, if any.
+    pub fn itemAt(v: *const View, y: f32) ?usize {
+        var lo: usize = 0;
+        var hi: usize = v.items.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (v.items[mid].y <= y) lo = mid + 1 else hi = mid;
+        }
+        if (lo == 0) return null;
+        const it = v.items[lo - 1];
+        return if (y < it.y + it.h) lo - 1 else null;
+    }
+
+    /// Link index under a document-space point.
+    pub fn linkAt(v: *const View, doc: *const dm.Doc, x: f32, y: f32) ?u32 {
+        const i = v.itemAt(y) orelse return null;
+        const it = v.items[i];
+        const b = doc.blocks.items[i];
+        if (it.table) |t| {
+            const lx = x - it.x;
+            const ly = y - it.y;
+            for (doc.cellsOf(b.cells), t.cells) |c, lay| {
+                const cx = t.col_x[c.col];
+                const cy = t.row_y[c.row];
+                if (lx < cx or lx >= t.col_x[c.col + 1] or ly < cy or ly >= t.row_y[c.row + 1]) continue;
+                const l = lay orelse return null;
+                const pos = l.hitTest(lx - cx - theme.cell_pad_x, ly - cy - theme.cell_pad_y) orelse return null;
+                return doc.linkAt(c.runs, c.text.start + pos);
+            }
+            return null;
+        }
+        const t = it.text orelse return null;
+        const pos = t.hitTest(x - it.tx, y - it.ty) orelse return null;
+        return doc.linkAt(b.runs, b.text.start + pos);
+    }
+
+    pub fn paint(v: *const View, rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, scroll: f32, view_h: f32) void {
+        rt.setTransform(.translation(0, -scroll));
+        const top = scroll - 8;
+        const bottom = scroll + view_h + 8;
+        const s = res.size();
+
+        // First block that may be visible (blocks are sorted by y).
+        var lo: usize = 0;
+        var hi: usize = v.items.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (v.items[mid].y + v.items[mid].h < top) lo = mid + 1 else hi = mid;
+        }
+        // Back up so quote bars spanning gaps still paint.
+        lo -|= 1;
+
+        for (v.items[lo..], doc.blocks.items[lo..]) |it, b| {
+            if (it.y > bottom) break;
+
+            // Blockquote bars: span the gap above so consecutive quoted blocks join up.
+            var q: u8 = 0;
+            while (q < b.quote) : (q += 1) {
+                const bx = v.left + @as(f32, @floatFromInt(q)) * theme.quote_indent * res.zoom + 2;
+                const gap = gapBefore(b, s);
+                rt.fillRect(.{ .left = bx, .top = it.y - gap, .right = bx + 3, .bottom = it.y + it.h }, res.brush(.quote_bar));
+            }
+
+            if (it.marker) |m| rt.drawText(it.x - theme.indent * res.zoom, it.y + markerShift(b, it, res), m, res.brush(.muted));
+
+            const fg: Ink = if (b.quote > 0) .muted else .text;
+            switch (b.kind) {
+                .hr => rt.fillRect(.{ .left = it.x, .top = it.y, .right = it.x + it.w, .bottom = it.y + 2 }, res.brush(.rule)),
+                .code, .math => {
+                    rt.fillRoundedRect(.{ .left = it.x, .top = it.y, .right = it.x + it.w, .bottom = it.y + it.h }, theme.radius, res.brush(.code_bg));
+                    if (it.text) |t| rt.drawText(it.tx, it.ty, t, res.brush(.code));
+                },
+                .heading => if (it.text) |t| {
+                    rt.drawText(it.tx, it.ty, t, res.brush(.heading));
+                    if (b.level <= 2) {
+                        const ly = it.y + it.h - 1;
+                        rt.fillRect(.{ .left = it.x, .top = ly, .right = it.x + it.w, .bottom = ly + 1 }, res.brush(.rule));
+                    }
+                },
+                .paragraph => if (it.text) |t| {
+                    paintInlineCode(rt, res, doc, b.runs, b.text.start, t, it.tx, it.ty);
+                    rt.drawText(it.tx, it.ty, t, res.brush(fg));
+                },
+                .table => if (it.table) |t| paintTable(rt, res, doc, b, it, t),
+            }
+        }
+        rt.setTransform(.{});
+    }
+};
+
+/// Marker sits on the first line; code blocks have padding above their text.
+fn markerShift(b: dm.Block, it: Item, res: *const Res) f32 {
+    _ = it;
+    return switch (b.kind) {
+        .code, .math => theme.code_pad * res.zoom - 2,
+        else => 0,
+    };
+}
+
+fn paintInlineCode(rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, runs: dm.Span, base: u32, t: *TextLayout, x: f32, y: f32) void {
+    for (doc.runsOf(runs)) |r| {
+        if (!r.style.code or r.len == 0) continue;
+        var rects: [16]d2d.HitTestMetrics = undefined;
+        for (t.rangeRects(r.start - base, r.len, &rects)) |m| {
+            rt.fillRoundedRect(.{
+                .left = x + m.left - 3,
+                .top = y + m.top + 2,
+                .right = x + m.left + m.width + 3,
+                .bottom = y + m.top + m.height - 1,
+            }, 4, res.brush(.inline_bg));
+        }
+    }
+}
+
+fn paintTable(rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, b: dm.Block, it: Item, t: *const Table) void {
+    const nrows = t.row_y.len - 1;
+    const right = it.x + t.col_x[t.col_x.len - 1];
+    var r: usize = 0;
+    while (r < nrows) : (r += 1) {
+        const ink: ?Ink = if (r == 0) .table_head else if (r % 2 == 0) .table_alt else null;
+        if (ink) |k| rt.fillRect(.{ .left = it.x, .top = it.y + t.row_y[r], .right = right, .bottom = it.y + t.row_y[r + 1] }, res.brush(k));
+    }
+    const border = res.brush(.table_border);
+    for (t.row_y) |ry| rt.drawLine(.{ .x = it.x, .y = it.y + ry }, .{ .x = right, .y = it.y + ry }, border, 1);
+    for (t.col_x) |cx| rt.drawLine(.{ .x = it.x + cx, .y = it.y }, .{ .x = it.x + cx, .y = it.y + it.h }, border, 1);
+    for (doc.cellsOf(b.cells), t.cells) |c, lay| {
+        const l = lay orelse continue;
+        const x = it.x + t.col_x[c.col] + theme.cell_pad_x;
+        const y = it.y + t.row_y[c.row] + theme.cell_pad_y;
+        paintInlineCode(rt, res, doc, c.runs, c.text.start, l, x, y);
+        rt.drawText(x, y, l, res.brush(.text));
+    }
+}
+
+fn makeText(res: *Res, doc: *const dm.Doc, text: dm.Span, runs: dm.Span, fmt: ?*TextFormat, width: f32, base_size: f32) ?*TextLayout {
+    const f = fmt orelse return null;
+    const lay = res.dw.createTextLayout(doc.slice(text), f, @max(width, 1)) orelse return null;
+    for (doc.runsOf(runs)) |r| {
+        if (r.len == 0) continue;
+        const range: d2d.TextRange = .{ .start = r.start - text.start, .length = r.len };
+        if (r.style.bold) lay.setWeight(d2d.FONT_WEIGHT_BOLD, range);
+        if (r.style.italic or r.style.image) lay.setItalic(range);
+        if (r.style.strike) lay.setStrike(range);
+        if (r.style.underline) lay.setUnderline(range);
+        if (r.style.code) {
+            lay.setFamily(res.mono, range);
+            lay.setSize(base_size * theme.code_scale, range);
+            lay.setBrush(res.brush(.code), range);
+        }
+        if (r.style.math) {
+            lay.setFamily(theme.math_font, range);
+            lay.setBrush(res.brush(.math), range);
+        }
+        if (r.style.link) lay.setBrush(res.brush(.link), range);
+    }
+    return lay;
+}
+
+fn makeMarker(res: *Res, m: dm.Marker) ?*TextLayout {
+    var buf: [16]u16 = undefined;
+    const text: []const u16 = switch (m) {
+        .none => return null,
+        .bullet => |depth| switch (depth % 3) {
+            0 => L("•"),
+            1 => L("◦"),
+            else => L("▪"),
+        },
+        .task => |done| if (done) L("☑") else L("☐"),
+        .number => |n| blk: {
+            var tmp: [16]u8 = undefined;
+            const s = std.fmt.bufPrint(&tmp, "{d}.", .{n}) catch "?.";
+            for (s, 0..) |c, i| buf[i] = c;
+            break :blk buf[0..s.len];
+        },
+    };
+    const f = res.marker orelse return null;
+    return res.dw.createTextLayout(text, f, theme.indent * res.zoom - 8);
+}
+
+fn layoutTable(res: *Res, doc: *const dm.Doc, b: dm.Block, it: *Item, a: std.mem.Allocator) void {
+    const cells = doc.cellsOf(b.cells);
+    if (cells.len == 0 or b.cols == 0) return;
+    var nrows: usize = 0;
+    for (cells) |c| nrows = @max(nrows, c.row + 1);
+    const ncols: usize = b.cols;
+
+    const t = a.create(Table) catch return;
+    t.cells = a.alloc(?*TextLayout, cells.len) catch return;
+    t.col_x = a.alloc(f32, ncols + 1) catch return;
+    t.row_y = a.alloc(f32, nrows + 1) catch return;
+    const natural = a.alloc(f32, ncols) catch return;
+    const minimum = a.alloc(f32, ncols) catch return;
+    @memset(natural, 0);
+    @memset(minimum, 0);
+
+    const s = res.size();
+    const px = theme.cell_pad_x;
+    const py = theme.cell_pad_y;
+
+    // Measure each cell unconstrained.
+    for (cells, t.cells) |c, *slot| {
+        slot.* = makeText(res, doc, c.text, c.runs, res.body, 1e5, s);
+        const l = slot.* orelse continue;
+        if (c.header) l.setWeight(d2d.FONT_WEIGHT_SEMIBOLD, .{ .start = 0, .length = c.text.len });
+        if (c.col >= ncols) continue;
+        natural[c.col] = @max(natural[c.col], l.metrics().width_incl_trailing + 2 * px);
+        minimum[c.col] = @max(minimum[c.col], l.minWidth() + 2 * px);
+    }
+
+    // Distribute width: natural if it fits, otherwise shrink towards minimums.
+    var sum_nat: f32 = 0;
+    var sum_min: f32 = 0;
+    for (natural, minimum) |n, m| {
+        sum_nat += n;
+        sum_min += m;
+    }
+    const avail = it.w;
+    t.col_x[0] = 0;
+    for (0..ncols) |c| {
+        const width = if (sum_nat <= avail or sum_nat <= sum_min)
+            natural[c]
+        else if (sum_min >= avail)
+            minimum[c]
+        else
+            minimum[c] + (natural[c] - minimum[c]) * (avail - sum_min) / (sum_nat - sum_min);
+        t.col_x[c + 1] = t.col_x[c] + @ceil(width);
+    }
+
+    // Re-wrap to final widths and size rows.
+    const row_h = a.alloc(f32, nrows) catch return;
+    @memset(row_h, 0);
+    for (cells, t.cells) |c, lay| {
+        const l = lay orelse continue;
+        if (c.col >= ncols) continue;
+        l.setMaxWidth(@max(1, t.col_x[c.col + 1] - t.col_x[c.col] - 2 * px));
+        l.setAlignment(switch (c.alignment) {
+            .center => d2d.TEXT_ALIGNMENT_CENTER,
+            .right => d2d.TEXT_ALIGNMENT_TRAILING,
+            else => d2d.TEXT_ALIGNMENT_LEADING,
+        });
+        row_h[c.row] = @max(row_h[c.row], l.metrics().height + 2 * py);
+    }
+    t.row_y[0] = 0;
+    for (row_h, 0..) |h, r| t.row_y[r + 1] = t.row_y[r] + @ceil(h);
+
+    it.table = t;
+    it.h = t.row_y[nrows];
+}

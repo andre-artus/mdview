@@ -1,0 +1,65 @@
+# mdview
+
+A small, fast, native Markdown viewer for Windows: Zig + Win32 + Direct2D/DirectWrite + [md4c](https://github.com/mity/md4c).
+No web view, no runtime; about 230 KB in a ReleaseSmall build.
+
+## Build
+
+```powershell
+zig build -Doptimize=ReleaseSmall      # zig-out\bin\mdview.exe
+zig build test                         # parser tests
+zig build run -- samples\sample.md
+```
+
+Requires Zig 0.17.1. md4c is fetched by the build (see `build.zig.zon`). MSVC is not needed.
+
+## Use
+
+```powershell
+mdview.exe file.md
+mdview.exe --register      # add to Explorer's "Open with" (per user, no admin)
+mdview.exe --unregister
+mdview.exe --trace file.md # per-phase startup timings + paint time in the title bar
+mdview.exe --gpu file.md   # hardware render target (slower to start, see below)
+```
+
+| Key | Action |
+|---|---|
+| ↑ ↓ PgUp PgDn Space Home End, wheel | Scroll |
+| Ctrl + wheel, Ctrl +/−/0 | Zoom |
+| Alt+← / Alt+→, Backspace, mouse back/forward | History |
+| F5 | Reload (also automatic when the file changes on disk) |
+| Ctrl+1 / 2 / 3 | CommonMark / GFM / Obsidian (wiki links) |
+| Esc, Ctrl+W | Close |
+
+Links: `#anchors` scroll to headings (GitHub slugs). Relative `.md` links open in place. Other local files
+open with their default app, and you're asked first for programs and scripts. http(s) and mailto links open in the browser.
+
+## Layout
+
+| File | What |
+|---|---|
+| `src/main.zig` | Window, message loop, scrolling, file loading, links, history, live reload |
+| `src/doc.zig` | md4c events → flat blocks with styled UTF-16 runs (no Windows deps, has tests) |
+| `src/view.zig` | Block layout with DirectWrite, painting with Direct2D, hit-testing |
+| `src/theme.zig` | Colours (light/dark follows Windows) and typography |
+| `src/d2d.zig`, `src/win32.zig`, `src/md4c.zig` | Hand-written bindings: only what's used |
+| `src/shell.zig` | `--register` / `--unregister` |
+
+## Notes
+
+- **Software rendering by default.** Creating a GPU device loads the graphics driver, which took about 250 ms on first paint
+  on the dev machine. The D2D software rasterizer paints a full 1900×1050 frame in about 3–4 ms, so it reaches the
+  first frame in about 100 ms instead of about 350 ms.
+- The remaining startup time is mostly Windows itself: about 20 ms in the loader, and 40–60 ms in `ShowWindow`.
+  Dropping the themed system scrollbar for a drawn one would save about 15–20 ms.
+
+## Next
+
+- [ ] Math with MicroTeX (needs a Direct2D graphics backend for it; Cambria Math ships with Windows)
+- [ ] Images (WIC; SVG via `ID2D1SvgDocument`)
+- [ ] TOC sidebar
+- [ ] Text selection + copy, Ctrl+F
+- [ ] Footnotes, GitHub alerts (`> [!NOTE]`), Obsidian callouts (md4c lacks these)
+- [ ] Lazy layout for very large files; horizontal scroll for wide tables / long code lines
+- [ ] App icon resource
