@@ -128,9 +128,29 @@ const Item = struct {
     boxes: []ImgBox = &.{},
     formula: ?*math.Formula = null, // display math block
     marker_dy: f32 = 0, // list marker offset (see markerShift)
+    marker_dx: f32 = 0, // markers wider than the indent ("10.") start further left
     fx: f32 = 0, // formula top-left
     fy: f32 = 0,
+    live: bool = false, // holds its layouts (text, marker, table, image boxes)
+    measured: bool = false, // `h` is exact, not an estimate (or will be once `pending_h` is committed)
+    pending_h: f32 = 0, // measured in the background, applied at the next `realize`
 };
+
+/// A place in the document: a block and how far its top is below the top of the view.
+pub const Place = struct { block: usize, off: f32 };
+
+/// A run of consecutive blocks inside one callout box.
+const BoxRun = struct { first: u32, last: u32 };
+
+/// Average character widths, measured once per build, for estimating block heights.
+const Est = struct { cw: f32 = 7, mono_cw: f32 = 8 };
+
+const no_dirty = std.math.maxInt(usize);
+/// Documents with less text than this are measured in full when built (exact scrollbar
+/// from the start); larger ones are measured around the viewport and in the background.
+const eager_chars = 30_000;
+/// Most blocks that keep their layouts in a lazy view; the farthest ones are released.
+const live_cap = 1500;
 
 /// Text to highlight while painting: the selection and find matches (positions in doc.text).
 pub const Highlights = struct {
@@ -144,130 +164,365 @@ pub const View = struct {
     arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
     items: []Item = &.{},
     boxes: []callout.Box = &.{}, // callout boxes, in document order
+    runs: []BoxRun = &.{}, // the blocks each box wraps (parallel to `boxes`)
     height: f32 = 0,
     left: f32 = 0,
     content_w: f32 = 0,
+    top: f32 = 0,
+    est: Est = .{},
+    lazy: bool = false,
+    live: std.ArrayList(u32) = .empty, // items holding layouts
+    pending: std.ArrayList(u32) = .empty, // items measured in the background, not yet applied
+    dirty_from: usize = no_dirty, // first item whose height changed since the last `position`
+    idle_next: usize = 0, // next item for background measuring
+    gc_pending: bool = false, // free unused formulas once the first screen is laid out
 
     pub fn release(v: *View) void {
-        for (v.items) |it| {
-            if (it.text) |t| d2d.release(t);
-            if (it.marker) |m| d2d.release(m);
-            if (it.table) |t| for (t.cells) |c| if (c) |l| d2d.release(l);
-            for (it.boxes) |bx| if (bx.alt) |l| d2d.release(l);
-        }
+        for (v.live.items) |i| v.releaseItem(&v.items[i]);
         for (v.boxes) |bx| if (bx.title) |t| d2d.release(t);
         v.boxes = &.{};
+        v.runs = &.{};
         v.items = &.{};
+        v.live = .empty;
+        v.pending = .empty;
+        v.dirty_from = no_dirty;
+        v.idle_next = 0;
         v.height = 0;
         _ = v.arena.reset(.retain_capacity);
     }
 
-    /// `top`: space reserved above the document (e.g. for the warning bar).
+    fn releaseItem(v: *View, it: *Item) void {
+        _ = v;
+        if (it.text) |t| d2d.release(t);
+        if (it.marker) |m| d2d.release(m);
+        if (it.table) |t| for (t.cells) |c| if (c) |l| d2d.release(l);
+        for (it.boxes) |bx| if (bx.alt) |l| d2d.release(l);
+        it.text = null;
+        it.marker = null;
+        it.table = null;
+        it.boxes = &.{};
+        it.formula = null;
+        it.live = false;
+    }
+
+    /// Sets up the layout for a width: block positions from estimated heights, exact ones for
+    /// small documents. `realize` lays out what's on screen. `top`: space reserved above the
+    /// document (e.g. for the warning bar).
     pub fn build(v: *View, res: *Res, doc: *const dm.Doc, imgs: *const images.Store, width: f32, top: f32) void {
         v.release();
         math.beginBuild();
-        layout_imgs = imgs;
-        layout_arena = v.arena.allocator();
-        defer layout_imgs = null;
-        defer math.endBuild(); // frees formulas this layout no longer uses
         const a = v.arena.allocator();
         const blocks = doc.blocks.items;
         v.items = a.alloc(Item, blocks.len) catch return;
         @memset(v.items, .{});
-
-        const s = res.size();
+        v.top = top;
         v.content_w = @max(200, @min(width - 2 * theme.margin, theme.max_width * res.zoom));
         v.left = @max(theme.margin, (width - v.content_w) / 2);
+        v.est = calibrate(res);
+        v.lazy = doc.text.items.len > eager_chars;
 
+        var runs: std.ArrayList(BoxRun) = .empty;
         var boxes: std.ArrayList(callout.Box) = .empty;
-        var open_box: ?callout.Box = null;
-
-        var y: f32 = top + theme.margin;
         for (blocks, v.items, 0..) |b, *it, i| {
-            // Callout boxes wrap runs of blocks: close the box this block isn't in any more,
-            // and open a new one (with room for padding and the title) where one starts.
-            if (open_box) |*bx| if (b.callout != bx.callout) {
-                y += callout.pad;
-                bx.y1 = y;
-                boxes.append(a, bx.*) catch {};
-                open_box = null;
-            };
-            if (i > 0) y += gapBefore(b, s);
-            if (b.callout != 0 and open_box == null) {
-                open_box = v.startBox(res, doc, b.callout, y);
-                y += callout.pad + open_box.?.title_h;
-            }
             const off = @as(f32, @floatFromInt(b.depth)) * theme.indent * res.zoom +
                 @as(f32, @floatFromInt(b.quote)) * theme.quote_indent * res.zoom;
             it.x = v.left + off;
             const right_pad: f32 = if (b.callout != 0) theme.quote_indent * res.zoom else 0; // inside a box
             it.w = @max(50, v.content_w - off - right_pad);
-            it.y = y;
-            it.tx = it.x;
-            it.ty = y;
-
-            switch (b.kind) {
-                .paragraph => {
-                    it.text = makeText(res, doc, b.text, b.runs, res.body, it.w, s);
-                },
-                .heading => {
-                    const fmt = res.heads[b.level -| 1];
-                    it.text = makeText(res, doc, b.text, b.runs, fmt, it.w, s * theme.heading_scale[b.level -| 1]);
-                },
-                .math => if (math.get(doc.slice(b.text), s * theme.math_scale, true)) |f| {
-                    // Display math: centred, with some air above and below.
-                    const pad = 0.4 * s;
-                    it.formula = f;
-                    it.h = f.height() + 2 * pad;
-                    it.fx = it.x + @max(0, (it.w - f.width) / 2);
-                    it.fy = y + pad;
+            it.h = v.estimate(res, doc, b, it.w);
+            // Callout boxes wrap runs of blocks.
+            if (b.callout != 0) {
+                if (i > 0 and blocks[i - 1].callout == b.callout) {
+                    runs.items[runs.items.len - 1].last = @intCast(i);
                 } else {
-                    // MicroTeX couldn't parse it: show the source, marked as an error.
-                    const pad = theme.code_pad * res.zoom;
-                    it.tx = it.x + pad;
-                    it.ty = y + pad;
+                    runs.append(a, .{ .first = @intCast(i), .last = @intCast(i) }) catch return;
+                    boxes.append(a, v.startBox(res, doc, b.callout, 0)) catch return;
+                }
+            }
+        }
+        v.runs = runs.items;
+        v.boxes = boxes.items;
+
+        if (!v.lazy) {
+            for (0..v.items.len) |i| v.measure(res, doc, imgs, i);
+            v.idle_next = v.items.len;
+        }
+        v.position(doc, res, 0);
+        if (v.lazy) v.gc_pending = true else math.endBuild(); // frees formulas this layout no longer uses
+    }
+
+    /// Rough height of a block from its text length, before it's laid out.
+    fn estimate(v: *const View, res: *const Res, doc: *const dm.Doc, b: dm.Block, width: f32) f32 {
+        const s = res.size();
+        const text = doc.slice(b.text);
+        return switch (b.kind) {
+            .hr => 2,
+            .paragraph => estLines(text, width, v.est.cw) * s * theme.line_height,
+            .heading => blk: {
+                const scale = theme.heading_scale[b.level -| 1];
+                const lines = estLines(text, width, v.est.cw * scale * 1.04);
+                break :blk lines * s * scale * 1.25 + (if (b.level <= 2) 0.3 * s + 1 else 0);
+            },
+            .code, .raw => blk: {
+                const pad = theme.code_pad * res.zoom;
+                const lines = if (b.kind == .raw and b.raw == .tikz) 1 else estLines(text, width - 2 * pad, v.est.mono_cw);
+                break :blk lines * res.codeSize() * 1.45 + 2 * pad;
+            },
+            .math => 3.2 * s,
+            .table => blk: {
+                const cells = doc.cellsOf(b.cells);
+                const rows: f32 = if (cells.len > 0) @floatFromInt(cells[cells.len - 1].row + 1) else 1;
+                break :blk rows * (s * theme.line_height + 2 * theme.cell_pad_y) + 1;
+            },
+            .images => 200 * res.zoom,
+        };
+    }
+
+    /// Lays out one block (creating its text layouts) at its current position.
+    fn measure(v: *View, res: *Res, doc: *const dm.Doc, imgs: *const images.Store, i: usize) void {
+        const it = &v.items[i];
+        if (it.live) return;
+        const b = doc.blocks.items[i];
+        const a = v.arena.allocator();
+        layout_imgs = imgs;
+        layout_arena = a;
+        defer layout_imgs = null;
+        const s = res.size();
+        const y = it.y;
+        it.tx = it.x;
+        it.ty = y;
+
+        switch (b.kind) {
+            .paragraph => {
+                it.text = makeText(res, doc, b.text, b.runs, res.body, it.w, s);
+            },
+            .heading => {
+                const fmt = res.heads[b.level -| 1];
+                it.text = makeText(res, doc, b.text, b.runs, fmt, it.w, s * theme.heading_scale[b.level -| 1]);
+            },
+            .math => if (math.get(doc.slice(b.text), s * theme.math_scale, true)) |f| {
+                // Display math: centred, with some air above and below.
+                const pad = 0.4 * s;
+                it.formula = f;
+                it.h = f.height() + 2 * pad;
+                it.fx = it.x + @max(0, (it.w - f.width) / 2);
+                it.fy = y + pad;
+            } else {
+                // MicroTeX couldn't parse it: show the source, marked as an error.
+                const pad = theme.code_pad * res.zoom;
+                it.tx = it.x + pad;
+                it.ty = y + pad;
+                it.text = makeText(res, doc, b.text, .{}, res.code, it.w - 2 * pad, s);
+                if (it.text) |t| t.setBrush(res.brush(.link_broken), .{ .start = 0, .length = b.text.len });
+            },
+            .code => {
+                const pad = theme.code_pad * res.zoom;
+                it.tx = it.x + pad;
+                it.ty = y + pad;
+                it.text = makeText(res, doc, b.text, b.runs, res.code, it.w - 2 * pad, s);
+            },
+            .raw => {
+                // Raw LaTeX mdview can't typeset: a note for TikZ, the source otherwise.
+                const pad = theme.code_pad * res.zoom;
+                it.tx = it.x + pad;
+                it.ty = y + pad;
+                if (b.raw == .tikz) {
+                    if (res.body) |f| it.text = res.dw.createTextLayout(L("TikZ drawing (not shown)"), f, it.w - 2 * pad);
+                } else {
                     it.text = makeText(res, doc, b.text, .{}, res.code, it.w - 2 * pad, s);
-                    if (it.text) |t| t.setBrush(res.brush(.link_broken), .{ .start = 0, .length = b.text.len });
-                },
-                .code => {
-                    const pad = theme.code_pad * res.zoom;
-                    it.tx = it.x + pad;
-                    it.ty = y + pad;
-                    it.text = makeText(res, doc, b.text, b.runs, res.code, it.w - 2 * pad, s);
-                },
-                .raw => {
-                    // Raw LaTeX mdview can't typeset: a note for TikZ, the source otherwise.
-                    const pad = theme.code_pad * res.zoom;
-                    it.tx = it.x + pad;
-                    it.ty = y + pad;
-                    if (b.raw == .tikz) {
-                        if (res.body) |f| it.text = res.dw.createTextLayout(L("TikZ drawing (not shown)"), f, it.w - 2 * pad);
-                    } else {
-                        it.text = makeText(res, doc, b.text, .{}, res.code, it.w - 2 * pad, s);
-                    }
-                },
-                .hr => it.h = 2,
-                .table => layoutTable(res, doc, b, it, a),
-                .images => layoutImages(res, doc, imgs, b, it, a),
+                }
+            },
+            .hr => it.h = 2,
+            .table => layoutTable(res, doc, b, it, a),
+            .images => layoutImages(res, doc, imgs, b, it, a),
+        }
+        if (it.text) |t| {
+            it.h = t.metrics().height;
+            if (b.kind == .code or b.kind == .math or b.kind == .raw) it.h += 2 * theme.code_pad * res.zoom;
+            if (b.kind == .heading and b.level <= 2) it.h += 0.3 * s + 1;
+        }
+        if (b.marker != .none) {
+            it.marker = makeMarker(res, b.marker, &it.marker_dx);
+            it.marker_dy = markerShift(b, it.*, res);
+        }
+        it.live = true;
+        it.measured = true;
+        v.live.append(a, @intCast(i)) catch {};
+    }
+
+    fn markDirty(v: *View, i: usize) void {
+        v.dirty_from = @min(v.dirty_from, i);
+    }
+
+    /// Recomputes block positions (and callout boxes, and the total height) from item `from` on.
+    fn position(v: *View, doc: *const dm.Doc, res: *const Res, from: usize) void {
+        const blocks = doc.blocks.items;
+        const s = res.size();
+        if (v.items.len == 0) return;
+        var y: f32 = v.top + theme.margin;
+        if (from > 0) {
+            const p = v.items[from - 1];
+            y = p.y + p.h;
+        }
+        // The first box that opens at or after `from`.
+        var k: usize = 0;
+        {
+            var hi: usize = v.runs.len;
+            while (k < hi) {
+                const mid = (k + hi) / 2;
+                if (v.runs[mid].first < from) k = mid + 1 else hi = mid;
             }
-            if (it.text) |t| {
-                it.h = t.metrics().height;
-                if (b.kind == .code or b.kind == .math or b.kind == .raw) it.h += 2 * theme.code_pad * res.zoom;
-                if (b.kind == .heading and b.level <= 2) it.h += 0.3 * s + 1;
+        }
+        for (v.items[from..], blocks[from..], from..) |*it, b, i| {
+            const prev: u16 = if (i > 0) blocks[i - 1].callout else 0;
+            if (prev != 0 and b.callout != prev) y += callout.pad; // the box above ends
+            if (i > 0) y += gapBefore(b, s);
+            if (b.callout != 0 and b.callout != prev and k < v.boxes.len) {
+                y += callout.pad + v.boxes[k].title_h; // a box starts
+                k += 1;
             }
-            if (b.marker != .none) {
-                it.marker = makeMarker(res, b.marker);
-                it.marker_dy = markerShift(b, it.*, res);
-            }
+            const d = y - it.y;
+            it.y = y;
+            it.ty += d;
+            it.fy += d;
             y += it.h;
         }
-        if (open_box) |*bx| {
-            y += callout.pad;
-            bx.y1 = y;
-            boxes.append(a, bx.*) catch {};
-        }
-        v.boxes = boxes.items;
+        if (blocks[blocks.len - 1].callout != 0) y += callout.pad;
         v.height = y + theme.margin * 2;
+        for (v.boxes, v.runs) |*bx, r| {
+            bx.y0 = v.items[r.first].y - callout.pad - bx.title_h;
+            const last = v.items[r.last];
+            bx.y1 = last.y + last.h + callout.pad;
+        }
+    }
+
+    /// First item whose bottom is at or below `y`.
+    fn firstEndingAfter(v: *const View, y: f32) usize {
+        var lo: usize = 0;
+        var hi: usize = v.items.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (v.items[mid].y + v.items[mid].h < y) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
+    /// First item starting at or below `y`.
+    fn firstStartingAt(v: *const View, y: f32) usize {
+        var lo: usize = 0;
+        var hi: usize = v.items.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (v.items[mid].y < y) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
+    /// Lays out the blocks in and around the visible part, `[scroll + view_top, scroll + view_h)`,
+    /// applies heights measured in the background, and updates positions. Keeps the first
+    /// visible block where it is on screen (or the bottom of the document, if scrolled to the
+    /// end) by adjusting `scroll`. Returns true if the scroll position or height changed.
+    pub fn realize(v: *View, res: *Res, doc: *const dm.Doc, imgs: *const images.Store, scroll: *f32, view_top: f32, view_h: f32) bool {
+        if (v.items.len == 0) return false;
+        const old_scroll = scroll.*;
+        const old_height = v.height;
+        const at_bottom = scroll.* > 0 and scroll.* >= v.height - view_h - 1;
+        const anchor = @min(v.firstStartingAt(scroll.* + view_top), v.items.len - 1);
+        const off = v.items[anchor].y - scroll.*;
+
+        for (v.pending.items) |i| {
+            const it = &v.items[i];
+            if (it.pending_h != it.h) v.markDirty(i);
+            it.h = it.pending_h;
+        }
+        v.pending.clearRetainingCapacity();
+
+        const pad = view_h / 2; // lay out a bit beyond the screen, for smooth scrolling
+        var lo: usize = 0;
+        var hi: usize = 0;
+        var round: usize = 0;
+        while (round < 8) : (round += 1) {
+            if (v.dirty_from != no_dirty) {
+                v.position(doc, res, v.dirty_from);
+                v.dirty_from = no_dirty;
+                const max = @max(0, v.height - view_h);
+                scroll.* = std.math.clamp(if (at_bottom) max else v.items[anchor].y - off, 0, max);
+            }
+            lo = v.firstEndingAfter(scroll.* - pad);
+            hi = @max(lo, v.firstStartingAt(scroll.* + view_h + pad));
+            for (lo..hi) |i| {
+                const it = &v.items[i];
+                if (it.live) continue;
+                const old = it.h;
+                v.measure(res, doc, imgs, i);
+                if (it.h != old) v.markDirty(i);
+            }
+            if (v.dirty_from == no_dirty) break;
+        }
+        if (v.gc_pending) {
+            math.endBuild();
+            v.gc_pending = false;
+        }
+        if (v.lazy and v.live.items.len > live_cap) v.evict(lo -| 300, hi + 300);
+        return scroll.* != old_scroll or v.height != old_height;
+    }
+
+    /// Releases the layouts of blocks outside items [keep_lo, keep_hi).
+    fn evict(v: *View, keep_lo: usize, keep_hi: usize) void {
+        var n: usize = 0;
+        for (v.live.items) |i| {
+            if (i >= keep_lo and i < keep_hi) {
+                v.live.items[n] = i;
+                n += 1;
+            } else v.releaseItem(&v.items[i]);
+        }
+        v.live.items.len = n;
+    }
+
+    /// Lays out the block holding a text position (one that may be off screen), so its exact
+    /// position is known: before scrolling to a find match or a footnote reference.
+    pub fn ensurePos(v: *View, res: *Res, doc: *const dm.Doc, imgs: *const images.Store, pos: u32) void {
+        const i = blockAt(doc, pos) orelse return;
+        const it = &v.items[i];
+        if (it.live) return;
+        const old = it.h;
+        v.measure(res, doc, imgs, i);
+        if (it.h != old) v.markDirty(i);
+        if (v.dirty_from != no_dirty) {
+            v.position(doc, res, v.dirty_from);
+            v.dirty_from = no_dirty;
+        }
+    }
+
+    /// The first block starting at or below document position `y` (the top of the view).
+    pub fn placeAt(v: *const View, y: f32) ?Place {
+        if (v.items.len == 0) return null;
+        const i = @min(v.firstStartingAt(y), v.items.len - 1);
+        return .{ .block = i, .off = v.items[i].y - y };
+    }
+
+    /// True while some blocks have only estimated heights.
+    pub fn idlePending(v: *const View) bool {
+        return v.lazy and v.idle_next < v.items.len;
+    }
+
+    /// Background measuring: lays out (and releases again) not-yet-measured blocks, about
+    /// `budget` characters' worth. The heights apply at the next `realize`.
+    pub fn idle(v: *View, res: *Res, doc: *const dm.Doc, imgs: *const images.Store, budget: usize) void {
+        var spent: usize = 0;
+        while (v.idle_next < v.items.len and spent < budget) : (v.idle_next += 1) {
+            const i = v.idle_next;
+            const it = &v.items[i];
+            if (it.measured) continue;
+            const old = it.h;
+            v.measure(res, doc, imgs, i);
+            it.pending_h = it.h;
+            it.h = old;
+            v.releaseItem(it);
+            if (v.live.items.len > 0 and v.live.items[v.live.items.len - 1] == i) v.live.items.len -= 1;
+            v.pending.append(v.arena.allocator(), @intCast(i)) catch {};
+            spent += doc.blocks.items[i].text.len + 40;
+        }
     }
 
     fn startBox(v: *const View, res: *Res, doc: *const dm.Doc, id: u16, y: f32) callout.Box {
@@ -473,7 +728,7 @@ pub const View = struct {
                 rt.fillRect(.{ .left = bx, .top = bar_top, .right = bx + 3, .bottom = it.y + it.h }, res.brush(.quote_bar));
             }
 
-            if (it.marker) |m| rt.drawText(it.x - theme.indent * res.zoom, it.y + it.marker_dy, m, res.brush(.muted));
+            if (it.marker) |m| rt.drawText(it.x - theme.indent * res.zoom + it.marker_dx, it.y + it.marker_dy, m, res.brush(.muted));
 
             const quoted = b.quote > @intFromBool(cq != 0); // quote levels other than a callout box
             const fg: Ink = if (quoted) .muted else if (b.kind == .heading) .heading else .text;
@@ -528,6 +783,49 @@ pub const View = struct {
         rt.setTransform(.{});
     }
 };
+
+/// Lines a text needs at a width, from an average character width (line breaks count).
+fn estLines(text: []const u16, width: f32, cw: f32) f32 {
+    const per = @max(1, @floor(width / cw));
+    var lines: f32 = 0;
+    var seg: f32 = 0;
+    for (text) |c| {
+        if (c == 0x2028 or c == '\n') {
+            lines += @max(1, @ceil(seg / per));
+            seg = 0;
+        } else seg += 1;
+    }
+    return lines + @max(1, @ceil(seg / per));
+}
+
+/// Average character widths of the body and code fonts, from a sample sentence.
+fn calibrate(res: *Res) Est {
+    const sample = L("The quick brown fox jumps over the lazy dog, then five wizards box quickly at noon.");
+    const n: f32 = @floatFromInt(sample.len);
+    var e: Est = .{ .cw = res.size() * 0.5, .mono_cw = res.codeSize() * 0.6 };
+    if (res.body) |f| if (res.dw.createTextLayout(sample, f, 100000)) |l| {
+        e.cw = l.metrics().width / n;
+        d2d.release(l);
+    };
+    if (res.code) |f| if (res.dw.createTextLayout(sample, f, 100000)) |l| {
+        e.mono_cw = l.metrics().width / n;
+        d2d.release(l);
+    };
+    return e;
+}
+
+/// The block whose text holds a position (table blocks: their cells).
+fn blockAt(doc: *const dm.Doc, pos: u32) ?usize {
+    for (doc.blocks.items, 0..) |b, i| {
+        if (b.kind == .table) {
+            const cells = doc.cellsOf(b.cells);
+            if (cells.len > 0 and pos >= cells[0].text.start and pos <= cells[cells.len - 1].text.start + cells[cells.len - 1].text.len) return i;
+            continue;
+        }
+        if (pos >= b.text.start and pos <= b.text.start + b.text.len) return i;
+    }
+    return null;
+}
 
 /// Vertical offset for a list marker so it sits on the block's first baseline (lines with
 /// inline formulas can have a different baseline from plain text).
@@ -754,7 +1052,9 @@ fn imgBreak(_: *d2d.InlineObject, before: *u32, after: *u32) callconv(.winapi) w
     return 0;
 }
 
-fn makeMarker(res: *Res, m: dm.Marker) ?*TextLayout {
+/// A list marker, right-aligned in the indent. One wider than that ("10.") gets a wider box
+/// (so it doesn't wrap) starting `dx` further left.
+fn makeMarker(res: *Res, m: dm.Marker, dx: *f32) ?*TextLayout {
     var buf: [16]u16 = undefined;
     const text: []const u16 = switch (m) {
         .none => return null,
@@ -772,7 +1072,12 @@ fn makeMarker(res: *Res, m: dm.Marker) ?*TextLayout {
         },
     };
     const f = res.marker orelse return null;
-    return res.dw.createTextLayout(text, f, theme.indent * res.zoom - 8);
+    const lay = res.dw.createTextLayout(text, f, 1000) orelse return null;
+    const box = theme.indent * res.zoom - 8;
+    const wide = lay.metrics().width + 1;
+    lay.setMaxWidth(@max(box, wide));
+    dx.* = @min(0, box - wide);
+    return lay;
 }
 
 fn layoutTable(res: *Res, doc: *const dm.Doc, b: dm.Block, it: *Item, a: std.mem.Allocator) void {

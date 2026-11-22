@@ -137,6 +137,7 @@ pub const SWP_NOACTIVATE = 0x10;
 pub const PM_REMOVE = 0x1;
 pub const QS_ALLINPUT = 0x04FF;
 pub const WAIT_OBJECT_0 = 0;
+pub const WAIT_TIMEOUT = 258;
 pub const INFINITE: u32 = 0xFFFFFFFF;
 pub const MB_OK = 0x0;
 pub const MB_ICONINFORMATION = 0x40;

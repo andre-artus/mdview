@@ -104,6 +104,11 @@ Hovering a number previews the note; clicking jumps to it, and its ↩ jumps bac
 - **Software rendering by default.** Creating a GPU device loads the graphics driver, which took about 250 ms on first paint
   on the dev machine. The D2D software rasterizer paints a full 1900×1050 frame in about 3–4 ms, so it reaches the
   first frame in about 100 ms instead of about 350 ms.
+- **Large files are laid out lazily.** Creating DirectWrite layouts costs about 1 ms per KB of text, and they
+  use a lot of memory, so documents over about 30k characters start from estimated block heights. Only what's on
+  screen gets laid out; the rest is measured in the background when idle, keeping the view steady while the
+  scrollbar settles. Layouts far from the view are released. An 11 MB file opens in under a second (parsing is
+  most of that) and uses about 200 MB, instead of 11 s and 3 GB. The table of contents works the same way.
 - The remaining startup time is mostly Windows itself: about 20 ms in the loader, and 40–60 ms in `ShowWindow`.
   Dropping the themed system scrollbar for a drawn one would save about 15–20 ms.
 
@@ -111,7 +116,6 @@ Hovering a number previews the note; clicking jumps to it, and its ↩ jumps bac
 
 In this order:
 
-- [ ] Lazy layout for very large files
 - [ ] Horizontal scroll for wide tables / long code lines
 - [ ] App icon resource
 

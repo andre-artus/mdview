@@ -18,10 +18,13 @@ const font_size: f32 = 13.5;
 const Entry = struct {
     block: u32, // index into doc.blocks
     level: u8,
-    layout: ?*d2d.TextLayout,
+    layout: ?*d2d.TextLayout = null, // made when the entry first comes into view
     y: f32, // relative to the top of the list
-    h: f32,
+    h: f32, // one line until laid out
 };
+
+/// Height of a one-line entry (before its layout exists).
+const line_h: f32 = font_size * 1.33 + 2 * entry_pad_y;
 
 pub const Toc = struct {
     entries: std.ArrayList(Entry) = .empty,
@@ -35,6 +38,7 @@ pub const Toc = struct {
     // (near the end of a document the jump can't bring it to the top).
     pin: ?usize = null,
     pin_scroll: f32 = 0,
+    min_level: u8 = 1,
 
     pub fn init(t: *Toc, dw: *d2d.DWriteFactory) void {
         t.fmt = dw.createTextFormat(theme.body_font, d2d.FONT_WEIGHT_NORMAL, d2d.FONT_STYLE_NORMAL, font_size);
@@ -46,36 +50,75 @@ pub const Toc = struct {
         t.entries.clearRetainingCapacity();
     }
 
-    /// Rebuilds the list for a (new or reloaded) document.
-    pub fn build(t: *Toc, gpa: std.mem.Allocator, dw: *d2d.DWriteFactory, doc: *const dm.Doc) void {
+    /// Rebuilds the list for a (new or reloaded) document. Entry layouts are made as entries
+    /// come into view (a long document can have many thousands of headings).
+    pub fn build(t: *Toc, gpa: std.mem.Allocator, doc: *const dm.Doc) void {
         t.release();
         t.hover = null;
         t.current = null;
         t.pin = null;
-        const f = t.fmt orelse return;
 
         var min_level: u8 = 6;
         for (doc.blocks.items) |b| if (b.kind == .heading) {
             min_level = @min(min_level, b.level);
         };
+        t.min_level = min_level;
 
         var y: f32 = pad_top;
         for (doc.blocks.items, 0..) |b, i| {
             if (b.kind != .heading) continue;
-            var buf: [512]u16 = undefined;
-            const text = std.mem.trim(u16, doc.plainText(b, &buf), &.{ ' ', 0x2028 });
-            const n = text.len;
-            const depth: f32 = @floatFromInt(b.level - min_level);
-            const lay = dw.createTextLayout(text, f, @max(40, width - 2 * pad_x - depth * indent));
-            if (b.level == min_level) if (lay) |l| l.setWeight(d2d.FONT_WEIGHT_SEMIBOLD, .{ .start = 0, .length = @intCast(n) });
-            const h = (if (lay) |l| l.metrics().height else font_size * 1.3) + 2 * entry_pad_y;
-            t.entries.append(gpa, .{ .block = @intCast(i), .level = b.level - min_level, .layout = lay, .y = y, .h = h }) catch {
-                if (lay) |l| d2d.release(l);
-                break;
-            };
-            y += h;
+            t.entries.append(gpa, .{ .block = @intCast(i), .level = b.level - min_level, .y = y, .h = line_h }) catch break;
+            y += line_h;
         }
         t.height = y + pad_top;
+    }
+
+    /// Lays out the entries in view (and a screen beyond); entries that wrap grow, moving
+    /// the ones below. Keeps the first entry in view where it is.
+    pub fn realize(t: *Toc, dw: *d2d.DWriteFactory, doc: *const dm.Doc, panel_h: f32) void {
+        const f = t.fmt orelse return;
+        var changed = false;
+        const first = t.hit(1, 0) orelse t.firstFrom(t.scroll);
+        const off = if (first < t.entries.items.len) t.entries.items[first].y - t.scroll else 0;
+        var i = t.firstFrom(t.scroll - panel_h);
+        while (i < t.entries.items.len) : (i += 1) {
+            const e = &t.entries.items[i];
+            if (e.y > t.scroll + 2 * panel_h) break;
+            if (e.layout != null) continue;
+            const b = doc.blocks.items[e.block];
+            var buf: [512]u16 = undefined;
+            const text = std.mem.trim(u16, doc.plainText(b, &buf), &.{ ' ', 0x2028 });
+            const depth: f32 = @floatFromInt(e.level);
+            const lay = dw.createTextLayout(text, f, @max(40, width - 2 * pad_x - depth * indent)) orelse continue;
+            if (e.level == 0) lay.setWeight(d2d.FONT_WEIGHT_SEMIBOLD, .{ .start = 0, .length = @intCast(text.len) });
+            e.layout = lay;
+            const h = lay.metrics().height + 2 * entry_pad_y;
+            if (h != e.h) {
+                e.h = h;
+                changed = true;
+            }
+        }
+        if (!changed) return;
+        var y: f32 = pad_top;
+        for (t.entries.items) |*e| {
+            e.y = y;
+            y += e.h;
+        }
+        t.height = y + pad_top;
+        if (first < t.entries.items.len) t.scroll = t.entries.items[first].y - off;
+        t.clampScroll(panel_h);
+    }
+
+    /// First entry ending below list position `y`.
+    fn firstFrom(t: *const Toc, y: f32) usize {
+        var lo: usize = 0;
+        var hi: usize = t.entries.items.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            const e = t.entries.items[mid];
+            if (e.y + e.h <= y) lo = mid + 1 else hi = mid;
+        }
+        return lo;
     }
 
     pub fn clampScroll(t: *Toc, panel_h: f32) void {
@@ -86,9 +129,8 @@ pub const Toc = struct {
     pub fn hit(t: *const Toc, x: f32, y: f32) ?usize {
         if (x < 0 or x >= width) return null;
         const ly = y + t.scroll;
-        for (t.entries.items, 0..) |e, i| {
-            if (ly >= e.y and ly < e.y + e.h) return i;
-        }
+        const i = t.firstFrom(ly);
+        if (i < t.entries.items.len and ly >= t.entries.items[i].y) return i;
         return null;
     }
 
@@ -106,10 +148,17 @@ pub const Toc = struct {
     pub fn track(t: *Toc, v: *const view.View, doc_top: f32, scroll: f32, panel_h: f32) bool {
         if (t.pin != null and scroll != t.pin_scroll) t.pin = null;
         var cur: ?usize = t.pin;
-        if (cur == null) for (t.entries.items, 0..) |e, i| {
-            if (e.block >= v.items.len) break;
-            if (v.items[e.block].y <= doc_top) cur = i else break;
-        };
+        if (cur == null) {
+            // Last entry whose heading starts at or above the top of the view.
+            var lo: usize = 0;
+            var hi: usize = t.entries.items.len;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                const blk = t.entries.items[mid].block;
+                if (blk < v.items.len and v.items[blk].y <= doc_top) lo = mid + 1 else hi = mid;
+            }
+            if (lo > 0) cur = lo - 1;
+        }
         if (cur == null and t.entries.items.len > 0) cur = 0;
         if (cur == t.current) return false;
         t.current = cur;
@@ -132,7 +181,8 @@ pub const Toc = struct {
         }
         rt.pushClip(.{ .left = 0, .top = top, .right = width - 1, .bottom = top + panel_h });
         defer rt.popClip();
-        for (t.entries.items, 0..) |e, i| {
+        const first = t.firstFrom(t.scroll);
+        for (t.entries.items[first..], first..) |e, i| {
             const y = top + e.y - t.scroll;
             if (y + e.h < top) continue;
             if (y > top + panel_h) break;

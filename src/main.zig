@@ -79,6 +79,8 @@ const App = struct {
     watch: ?w.HANDLE = null,
     anchor: [256]u8 = undefined, // fragment to scroll to after the next layout
     anchor_len: usize = 0,
+    keep_place: ?view.Place = null, // where the view was before a reload (see relayout)
+    last_commit: i64 = 0, // when background-measured heights were last applied
 
     back: std.ArrayList(HistoryEntry) = .empty,
     forward: std.ArrayList(HistoryEntry) = .empty,
@@ -196,7 +198,12 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
     while (true) {
         const handles = [1]w.HANDLE{app.watch orelse w.INVALID_HANDLE_VALUE};
         const n: u32 = if (app.watch != null) 1 else 0;
-        const r = w.MsgWaitForMultipleObjects(n, &handles, w.FALSE, w.INFINITE, w.QS_ALLINPUT);
+        const busy = idleWork();
+        const r = w.MsgWaitForMultipleObjects(n, &handles, w.FALSE, if (busy) 0 else w.INFINITE, w.QS_ALLINPUT);
+        if (busy and r == w.WAIT_TIMEOUT) {
+            idleSlice();
+            continue;
+        }
         if (n == 1 and r == w.WAIT_OBJECT_0) {
             _ = w.FindNextChangeNotification(app.watch.?);
             _ = w.SetTimer(hwnd, TIMER_RELOAD, 120, null); // debounce editor save bursts
@@ -206,6 +213,22 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
             _ = w.TranslateMessage(&msg);
             _ = w.DispatchMessageW(&msg);
         }
+    }
+}
+
+/// Blocks still to measure in the background (large documents)?
+fn idleWork() bool {
+    return app.doc != null and app.laid_w == contentW() and app.v.idlePending();
+}
+
+/// Measures a few milliseconds' worth of blocks; applies the heights a few times a second
+/// (repainting, which keeps the view in place and updates the scrollbar).
+fn idleSlice() void {
+    const d = app.doc orelse return;
+    app.v.idle(&app.res, d, &app.imgs, 6000);
+    if (!app.v.idlePending() or msSince(app.last_commit) > 250) {
+        app.last_commit = qpc();
+        _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
     }
 }
 
@@ -552,6 +575,7 @@ fn discardTarget() void {
 fn paint() void {
     if (!ensureTarget()) return;
     if (app.laid_w != contentW()) relayout();
+    syncView();
     if (app.first_paint) mark("layout");
     const rt = app.rt.?;
     const t_paint = qpc();
@@ -570,6 +594,7 @@ fn paint() void {
         if (app.toc_open) {
             app.toc.clampScroll(panelH());
             _ = app.toc.track(&app.v, tocDocTop(), app.scroll, panelH());
+            app.toc.realize(app.res.dw, d, panelH());
             app.toc.paint(rt, &app.res, chromeH(), panelH());
         }
     } else {
@@ -641,15 +666,17 @@ fn relayout() void {
         app.laid_w = contentW();
         return;
     };
-    const old_h = app.v.height;
+    // Keep the first visible block in place when the width (and so the height) changes.
+    const place = app.keep_place orelse app.v.placeAt(app.scroll + chromeH());
+    app.keep_place = null;
     const t0 = qpc();
     buildBanner();
     app.imgs.setScale(app.dpi / 96 * app.res.zoom); // SVGs render at the on-screen size
     app.v.build(&app.res, d, &app.imgs, contentW(), chromeH());
-    app.layout_ms = msSince(t0);
     app.laid_w = contentW();
-    // Keep roughly the same place when the width (and so the height) changes.
-    if (old_h > 0 and app.v.height > 0 and old_h != app.v.height) app.scroll *= app.v.height / old_h;
+    if (place) |pl| if (pl.block < app.v.items.len) {
+        app.scroll = app.v.items[pl.block].y - pl.off - chromeH();
+    };
     var anchored: ?usize = null;
     if (app.anchor_len > 0) {
         anchored = d.findHeading(app.anchor[0..app.anchor_len]);
@@ -657,6 +684,9 @@ fn relayout() void {
         app.anchor_len = 0;
     }
     clampScroll();
+    syncView();
+    app.layout_ms = msSince(t0);
+    app.last_commit = qpc();
     if (anchored) |i| app.toc.pinBlock(@intCast(i), app.scroll);
     if (app.find_open) refreshMatches();
     positionFind();
@@ -678,10 +708,19 @@ fn clampScroll() void {
     updateScrollbar();
 }
 
+/// Lays out what's on screen (large documents are laid out lazily); may adjust the scroll
+/// position to keep the view steady as estimated heights become exact.
+fn syncView() void {
+    const d = app.doc orelse return;
+    if (app.laid_w != contentW()) return;
+    if (app.v.realize(&app.res, d, &app.imgs, &app.scroll, chromeH(), app.client_h)) updateScrollbar();
+}
+
 fn scrollTo(y: f32) void {
     const ny = std.math.clamp(y, 0, maxScroll());
     if (ny == app.scroll) return;
     app.scroll = ny;
+    syncView();
     updateScrollbar();
     setHoverLink(null);
     _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
@@ -745,6 +784,7 @@ fn loadFile(path: []const u16, keep_scroll: bool) bool {
     };
     app.parse_ms = msSince(t0);
 
+    app.keep_place = if (keep_scroll) app.v.placeAt(app.scroll + chromeH()) else null;
     app.v.release();
     if (app.doc) |old| old.deinit();
     app.doc = d;
@@ -758,7 +798,7 @@ fn loadFile(path: []const u16, keep_scroll: bool) bool {
     app.file_time = lastWriteTime(app.path[0..path.len :0]);
     checkLinks(d);
     app.imgs.sync(d, resolveImage);
-    app.toc.build(gpa, app.res.dw, d);
+    app.toc.build(gpa, d);
     if (!keep_scroll) app.toc.scroll = 0;
     if (!keep_scroll) app.scroll = 0;
     app.laid_w = -1;
@@ -924,7 +964,10 @@ fn followLink(index: u32) void {
             const note = findFootnote(d, link.target) orelse return;
             if (std.mem.startsWith(u8, link.target, "#fn-")) {
                 jumpToBlock(note.block);
-            } else if (app.v.rangeTop(d, .{ .start = note.ref_pos, .len = 1 })) |r| {
+            } else if (blk: {
+                app.v.ensurePos(&app.res, d, &app.imgs, note.ref_pos);
+                break :blk app.v.rangeTop(d, .{ .start = note.ref_pos, .len = 1 });
+            }) |r| {
                 pushHistory(); // back to the reference
                 scrollTo(r.y - chromeH() - (app.client_h - chromeH()) / 3);
             }
@@ -1482,6 +1525,7 @@ fn findStep(dir: i32) void {
 fn scrollToMatch() void {
     const d = app.doc orelse return;
     const i = app.match_current orelse return;
+    app.v.ensurePos(&app.res, d, &app.imgs, app.matches.items[i].start);
     const r = app.v.rangeTop(d, app.matches.items[i]) orelse return;
     const view_top = app.scroll + chromeH() + find_h + 20;
     const view_bottom = app.scroll + app.client_h - 20;

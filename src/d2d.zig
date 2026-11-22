@@ -469,10 +469,10 @@ pub const TextLayout = extern struct {
     pub fn setInline(self: *TextLayout, obj: *InlineObject, r: TextRange) void {
         _ = self.vtbl.SetInlineObject(self, obj, r);
     }
-    /// Baseline of the first line (distance from the top).
     pub fn setWrapping(self: *TextLayout, wrap: u32) void {
         _ = self.vtbl.fmt.SetWordWrapping(@ptrCast(self), wrap);
     }
+    /// Baseline of the first line (distance from the top).
     pub fn firstBaseline(self: *TextLayout) f32 {
         // GetLineMetrics fills nothing unless the buffer holds every line.
         var lm: [1024]LineMetrics = undefined;

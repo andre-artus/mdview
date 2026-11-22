@@ -204,6 +204,7 @@ pub const Doc = struct {
     images: std.ArrayList(Image) = .empty,
     callouts: std.ArrayList(Callout) = .empty,
     footnotes: std.ArrayList(Footnote) = .empty, // in number order (1, 2, ...)
+    anchors: std.StringHashMapUnmanaged(u32) = .empty, // heading slug -> block (see findHeading)
 
     pub fn deinit(self: *Doc) void {
         var arena = self.arena; // Doc itself lives in the arena
@@ -343,34 +344,30 @@ pub const Doc = struct {
     pub fn findHeading(self: *const Doc, fragment: []const u8) ?usize {
         var want_buf: [512]u8 = undefined;
         const want = percentDecode(fragment, &want_buf);
+        var lower: [512]u8 = undefined;
+        if (want.len > lower.len) return null;
+        return self.anchors.get(std.ascii.lowerString(&lower, want)) orelse null;
+    }
 
-        // Slug hashes of the headings seen so far, to number duplicates ("x", "x-1", "x-2", ...).
-        var nh: usize = 0;
-        for (self.blocks.items) |b| nh += @intFromBool(b.kind == .heading);
-        var stack: [256]u64 = undefined;
-        const hashes = if (nh <= stack.len) stack[0..nh] else std.heap.page_allocator.alloc(u64, nh) catch return null;
-        defer if (nh > stack.len) std.heap.page_allocator.free(hashes);
-        var k: usize = 0;
-
+    /// Heading anchors, GitHub-style: the slug, with "-1", "-2", ... for repeats. Lowercase keys.
+    fn buildAnchors(self: *Doc) !void {
+        const a = self.arena.allocator();
+        var seen: std.StringHashMapUnmanaged(u32) = .empty; // slug -> times seen
+        defer seen.deinit(a);
         for (self.blocks.items, 0..) |b, i| {
             if (b.kind != .heading) continue;
             var tbuf: [512]u16 = undefined;
             var buf: [512]u8 = undefined;
-            const s = slugify(self.plainText(b, &tbuf), &buf);
-            const h = std.hash.Wyhash.hash(0, s);
-            var dup: usize = 0;
-            for (hashes[0..k]) |ph| dup += @intFromBool(ph == h);
-            hashes[k] = h;
-            k += 1;
-            if (dup == 0) {
-                if (std.ascii.eqlIgnoreCase(s, want)) return i;
-            } else {
-                var full: [540]u8 = undefined;
-                const f = std.fmt.bufPrint(&full, "{s}-{d}", .{ s, dup }) catch continue;
-                if (std.ascii.eqlIgnoreCase(f, want)) return i;
-            }
+            const slug = slugify(self.plainText(b, &tbuf), &buf);
+            const key = try a.alloc(u8, slug.len);
+            _ = std.ascii.lowerString(key, slug);
+            const n = try seen.getOrPut(a, key);
+            if (!n.found_existing) n.value_ptr.* = 0;
+            const full = if (n.value_ptr.* == 0) key else try std.fmt.allocPrint(a, "{s}-{d}", .{ key, n.value_ptr.* });
+            n.value_ptr.* += 1;
+            const e = try self.anchors.getOrPut(a, full);
+            if (!e.found_existing) e.value_ptr.* = @intCast(i);
         }
-        return null;
     }
 };
 
@@ -469,6 +466,7 @@ pub fn parse(gpa: Allocator, source: []const u8, dialect: Dialect) !*Doc {
         }
         b.nlists = 0;
     }
+    try doc.buildAnchors();
     return doc;
 }
 
