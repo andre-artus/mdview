@@ -7,6 +7,7 @@ const theme = @import("theme.zig");
 const dm = @import("doc.zig");
 const images = @import("images.zig");
 const math = @import("math.zig");
+const callout = @import("callout.zig");
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
 const TextLayout = d2d.TextLayout;
@@ -133,6 +134,7 @@ const Item = struct {
 pub const View = struct {
     arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
     items: []Item = &.{},
+    boxes: []callout.Box = &.{}, // callout boxes, in document order
     height: f32 = 0,
     left: f32 = 0,
     content_w: f32 = 0,
@@ -144,6 +146,8 @@ pub const View = struct {
             if (it.table) |t| for (t.cells) |c| if (c) |l| d2d.release(l);
             for (it.boxes) |bx| if (bx.alt) |l| d2d.release(l);
         }
+        for (v.boxes) |bx| if (bx.title) |t| d2d.release(t);
+        v.boxes = &.{};
         v.items = &.{};
         v.height = 0;
         _ = v.arena.reset(.retain_capacity);
@@ -163,13 +167,29 @@ pub const View = struct {
         v.content_w = @max(200, @min(width - 2 * theme.margin, theme.max_width * res.zoom));
         v.left = @max(theme.margin, (width - v.content_w) / 2);
 
+        var boxes: std.ArrayList(callout.Box) = .empty;
+        var open_box: ?callout.Box = null;
+
         var y: f32 = top + theme.margin;
         for (blocks, v.items, 0..) |b, *it, i| {
+            // Callout boxes wrap runs of blocks: close the box this block isn't in any more,
+            // and open a new one (with room for padding and the title) where one starts.
+            if (open_box) |*bx| if (b.callout != bx.callout) {
+                y += callout.pad;
+                bx.y1 = y;
+                boxes.append(a, bx.*) catch {};
+                open_box = null;
+            };
             if (i > 0) y += gapBefore(b, s);
+            if (b.callout != 0 and open_box == null) {
+                open_box = v.startBox(res, doc, b.callout, y);
+                y += callout.pad + open_box.?.title_h;
+            }
             const off = @as(f32, @floatFromInt(b.depth)) * theme.indent * res.zoom +
                 @as(f32, @floatFromInt(b.quote)) * theme.quote_indent * res.zoom;
             it.x = v.left + off;
-            it.w = @max(50, v.content_w - off);
+            const right_pad: f32 = if (b.callout != 0) theme.quote_indent * res.zoom else 0; // inside a box
+            it.w = @max(50, v.content_w - off - right_pad);
             it.y = y;
             it.tx = it.x;
             it.ty = y;
@@ -229,7 +249,39 @@ pub const View = struct {
             }
             y += it.h;
         }
+        if (open_box) |*bx| {
+            y += callout.pad;
+            bx.y1 = y;
+            boxes.append(a, bx.*) catch {};
+        }
+        v.boxes = boxes.items;
         v.height = y + theme.margin * 2;
+    }
+
+    fn startBox(v: *const View, res: *Res, doc: *const dm.Doc, id: u16, y: f32) callout.Box {
+        const c = doc.callouts.items[id - 1];
+        const x0 = v.left + @as(f32, @floatFromInt(c.depth)) * theme.indent * res.zoom +
+            @as(f32, @floatFromInt(c.quote -| 1)) * theme.quote_indent * res.zoom;
+        var box: callout.Box = .{ .callout = id, .x0 = x0, .y0 = y, .x1 = v.left + v.content_w };
+        const title_w = @max(50, box.x1 - box.x0 - 2 * callout.pad);
+        if (c.title.len > 0) {
+            // The callout's own title, with its styling (emphasis, inline math, ...).
+            box.title = makeText(res, doc, c.title, c.title_runs, res.body, title_w, res.size());
+            if (box.title) |t| t.setWeight(d2d.FONT_WEIGHT_SEMIBOLD, .{ .start = 0, .length = c.title.len });
+        } else {
+            const text = callout.titleText(c, doc); // alerts: "Note", "Tip", ...
+            if (text.len > 0) if (res.body) |f| {
+                box.title = res.dw.createTextLayout(text, f, title_w);
+                if (box.title) |t| t.setWeight(d2d.FONT_WEIGHT_SEMIBOLD, .{ .start = 0, .length = @intCast(text.len) });
+            };
+        }
+        box.title_h = callout.titleHeight(c, box.title);
+        return box;
+    }
+
+    /// Blockquote levels that are callout boxes don't get a bar or muted text.
+    fn calloutQuote(doc: *const dm.Doc, b: dm.Block) u8 {
+        return if (b.callout != 0) doc.callouts.items[b.callout - 1].quote else 0;
     }
 
     fn gapBefore(b: dm.Block, s: f32) f32 {
@@ -305,6 +357,12 @@ pub const View = struct {
         // Back up so quote bars spanning gaps still paint.
         lo -|= 1;
 
+        for (v.boxes) |bx| {
+            if (bx.y1 < top) continue;
+            if (bx.y0 > bottom) break;
+            callout.paint(rt, res.scratch.?, bx, doc.callouts.items[bx.callout - 1], res.palette);
+        }
+
         for (v.items[lo..], doc.blocks.items[lo..], lo..) |it, b, i| {
             if (it.y > bottom) break;
 
@@ -312,8 +370,10 @@ pub const View = struct {
             // level too, so consecutive quoted blocks join up (but the quote's first block doesn't
             // reach into the gap before it).
             const prev_quote = if (i > 0) doc.blocks.items[i - 1].quote else 0;
+            const cq = calloutQuote(doc, b);
             var q: u8 = 0;
             while (q < b.quote) : (q += 1) {
+                if (q + 1 == cq) continue; // that level is drawn as a box
                 const bx = v.left + @as(f32, @floatFromInt(q)) * theme.quote_indent * res.zoom + 2;
                 const bar_top = if (q < prev_quote) it.y - gapBefore(b, s) else it.y;
                 rt.fillRect(.{ .left = bx, .top = bar_top, .right = bx + 3, .bottom = it.y + it.h }, res.brush(.quote_bar));
@@ -321,7 +381,8 @@ pub const View = struct {
 
             if (it.marker) |m| rt.drawText(it.x - theme.indent * res.zoom, it.y + it.marker_dy, m, res.brush(.muted));
 
-            const fg: Ink = if (b.quote > 0) .muted else if (b.kind == .heading) .heading else .text;
+            const quoted = b.quote > @intFromBool(cq != 0); // quote levels other than a callout box
+            const fg: Ink = if (quoted) .muted else if (b.kind == .heading) .heading else .text;
             math.paint_ctx.?.fg = res.palette.get(fg); // inline formulas take the block's text colour
             switch (b.kind) {
                 .hr => rt.fillRect(.{ .left = it.x, .top = it.y, .right = it.x + it.w, .bottom = it.y + 2 }, res.brush(.rule)),

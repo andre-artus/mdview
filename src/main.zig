@@ -72,6 +72,7 @@ var app: App = .{};
 // `--trace`: show per-phase startup timings (ms since process creation) in the title.
 const Mark = struct { name: []const u8, ms: f64 };
 var trace = false;
+var theme_override: ?bool = null; // --light / --dark: ignore the Windows setting
 var software = true; // D2D software rasterizer: avoids ~250 ms GPU driver startup; --gpu to opt out
 var paint_ms: f64 = 0;
 var marks: [16]Mark = undefined;
@@ -95,6 +96,10 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
         const a = std.mem.span(arg);
         if (std.mem.eql(u16, a, L("--register"))) return shell.register();
         if (std.mem.eql(u16, a, L("--unregister"))) return shell.unregister();
+        if (std.mem.eql(u16, a, L("--light")) or std.mem.eql(u16, a, L("--dark"))) {
+            theme_override = std.mem.eql(u16, a, L("--dark"));
+            continue;
+        }
         if (std.mem.eql(u16, a, L("--gpu"))) {
             software = false;
             continue;
@@ -1035,6 +1040,7 @@ fn traceText(buf: []u8) ![]const u8 {
 }
 
 fn systemDark() bool {
+    if (theme_override) |d| return d;
     var v: u32 = 1;
     var size: u32 = 4;
     const rc = w.RegGetValueW(w.HKEY_CURRENT_USER, L("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), L("AppsUseLightTheme"), w.RRF_RT_REG_DWORD, null, &v, &size);

@@ -23,6 +23,7 @@ mdview.exe --register      # add to Explorer's "Open with" (per user, no admin)
 mdview.exe --unregister
 mdview.exe --trace file.md # per-phase startup timings + paint time in the title bar
 mdview.exe --gpu file.md   # hardware render target (slower to start, see below)
+mdview.exe --light file.md # or --dark: ignore the Windows light/dark setting
 ```
 
 | Key | Action |
@@ -57,7 +58,11 @@ cached Direct2D geometries. Formulas MicroTeX can't parse show their source in r
 Pandoc-style Markdown: like Pandoc, `$$...$$` is always a display formula on its own line (also right after a line of
 text, or inside list items), and a `$$` block spread over several lines is never read as Markdown. Raw LaTeX outside
 math becomes a block of its own: `\newpage`/`\clearpage`/`\pagebreak` disappear, math environments (`align`, ...)
-are typeset, `tikzpicture` shows a "not shown" note, and other environments (e.g. `tcolorbox`) show their source.
+are typeset, `tikzpicture` shows a "not shown" note, `tcolorbox` becomes a callout box (title, `colback`/`colframe`,
+`\tcblower` divider), and other environments show their source.
+
+Callouts: GitHub alerts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`) and Obsidian callouts
+(`> [!example] Custom title`, any type) are drawn as boxes; titles keep their formatting and inline math.
 
 ## Layout
 
@@ -68,6 +73,7 @@ are typeset, `tikzpicture` shows a "not shown" note, and other environments (e.g
 | `src/view.zig` | Block layout with DirectWrite, painting with Direct2D, hit-testing |
 | `src/images.zig`, `src/wic.zig` | Image cache, background decoding (WIC), EXIF orientation |
 | `src/math.zig`, `cpp/math_shim.cpp` | LaTeX math: MicroTeX glue, drawing-command compiler, inline objects |
+| `src/callout.zig` | Callout boxes: colours (incl. xcolor expressions), drawing |
 | `src/toc.zig` | Table of contents sidebar: headings, current-section highlight |
 | `src/toolbar.zig` | Back/forward toolbar drawn with Direct2D (Segoe MDL2 icons) |
 | `src/theme.zig` | Colours (light/dark follows Windows) and typography |
@@ -89,6 +95,6 @@ are typeset, `tikzpicture` shows a "not shown" note, and other environments (e.g
 
 - [ ] SVG images (via `ID2D1SvgDocument`); images inline in text (DirectWrite inline objects)
 - [ ] Text selection + copy, Ctrl+F
-- [ ] Footnotes, GitHub alerts (`> [!NOTE]`), Obsidian callouts (md4c lacks these)
+- [ ] Footnotes (md4c lacks them)
 - [ ] Lazy layout for very large files; horizontal scroll for wide tables / long code lines
 - [ ] App icon resource

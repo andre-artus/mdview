@@ -54,6 +54,7 @@ pub const Block = struct {
     cells: Span = .{}, // tables
     images: Span = .{}, // image-only paragraphs
     raw: RawKind = .none, // for .raw blocks
+    callout: u16 = 0, // innermost callout box this block is in (index + 1), 0 = none
     cols: u16 = 0,
 };
 
@@ -78,6 +79,41 @@ pub const Image = struct {
     link: u32 = no_link, // enclosing link (clickable image), if any
     src_link: u32 = no_link, // the image's own link to its file
     alt: Span = .{}, // alt text (without the brackets)
+};
+
+/// A callout box: a blockquote starting with "[!type] title" (GitHub alerts, Obsidian
+/// callouts), or a LaTeX tcolorbox (converted to that form by the pre-pass).
+pub const CalloutKind = enum(u8) {
+    note,
+    tip,
+    important,
+    warning,
+    caution,
+    box, // tcolorbox: colours from its options, title in a bar
+
+    fn parse(name: []const u8) CalloutKind {
+        const map = [_]struct { []const u8, CalloutKind }{
+            .{ "tcolorbox", .box },  .{ "note", .note },       .{ "info", .note },        .{ "abstract", .note },
+            .{ "summary", .note },   .{ "todo", .note },       .{ "example", .note },     .{ "quote", .note },
+            .{ "tip", .tip },        .{ "hint", .tip },        .{ "success", .tip },      .{ "check", .tip },
+            .{ "done", .tip },       .{ "important", .important }, .{ "warning", .warning }, .{ "attention", .warning },
+            .{ "question", .warning }, .{ "help", .warning },  .{ "faq", .warning },      .{ "caution", .caution },
+            .{ "danger", .caution }, .{ "error", .caution },   .{ "failure", .caution },  .{ "fail", .caution },
+            .{ "bug", .caution },
+        };
+        for (map) |m| if (std.ascii.eqlIgnoreCase(name, m[0])) return m[1];
+        return .note;
+    }
+};
+
+pub const Callout = struct {
+    kind: CalloutKind,
+    title: Span = .{}, // may be empty (alerts then show their type, e.g. "Note")
+    title_runs: Span = .{}, // styling of the title (bold, inline math, ...)
+    quote: u8, // the blockquote level that forms the box
+    depth: u8, // list nesting around the box
+    back: []const u8 = "", // xcolor specs from tcolorbox options, e.g. "lightgray!25"
+    frame: []const u8 = "",
 };
 
 pub const Link = struct {
@@ -156,6 +192,7 @@ pub const Doc = struct {
     cells: std.ArrayList(Cell) = .empty,
     links: std.ArrayList(Link) = .empty,
     images: std.ArrayList(Image) = .empty,
+    callouts: std.ArrayList(Callout) = .empty,
 
     pub fn deinit(self: *Doc) void {
         var arena = self.arena; // Doc itself lives in the arena
@@ -357,9 +394,13 @@ fn fenceRawLatex(a: Allocator, src: []const u8) ![]const u8 {
                 continue;
             }
             if (envName(t)) |name| if (findEnd(lines.items, i, name)) |j| {
-                try out.appendSlice(a, raw_fence ++ "{=latex}\n");
-                try appendCollapsingTikz(a, &out, lines.items[i .. j + 1]);
-                try out.appendSlice(a, raw_fence ++ "\n");
+                if (std.mem.eql(u8, name, "tcolorbox")) {
+                    try appendTcolorbox(a, &out, lines.items[i .. j + 1]);
+                } else {
+                    try out.appendSlice(a, raw_fence ++ "{=latex}\n");
+                    try appendCollapsingTikz(a, &out, lines.items[i .. j + 1]);
+                    try out.appendSlice(a, raw_fence ++ "\n");
+                }
                 i = j;
                 changed = true;
                 continue;
@@ -457,6 +498,81 @@ fn appendCollapsingTikz(a: Allocator, out: *std.ArrayList(u8), lines: []const []
     }
 }
 
+/// `\begin{tcolorbox}[title=T, colback=C, colframe=F] ... \tcblower ... \end{tcolorbox}`
+/// becomes a callout blockquote: `> [!tcolorbox|colback=C|colframe=F] T`, the body as
+/// Markdown, `\tcblower` as a divider, and nested TikZ as a raw (placeholder) block.
+fn appendTcolorbox(a: Allocator, out: *std.ArrayList(u8), lines: []const []const u8) !void {
+    const first = lineContent(lines[0]);
+    var rest = first["\\begin{tcolorbox}".len..];
+    var title: []const u8 = "";
+    var back: []const u8 = "";
+    var frame: []const u8 = "";
+    if (rest.len > 0 and rest[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, rest, ']') orelse rest.len - 1;
+        var opts = OptionIterator{ .s = rest[1..close] };
+        while (opts.next()) |kv| {
+            if (std.mem.eql(u8, kv.key, "title")) title = kv.value;
+            if (std.mem.eql(u8, kv.key, "colback")) back = kv.value;
+            if (std.mem.eql(u8, kv.key, "colframe")) frame = kv.value;
+        }
+        rest = rest[@min(close + 1, rest.len)..];
+    }
+    try out.appendSlice(a, "\n> [!tcolorbox");
+    if (back.len > 0) try out.print(a, "|colback={s}", .{back});
+    if (frame.len > 0) try out.print(a, "|colframe={s}", .{frame});
+    try out.print(a, "] {s}\n>\n", .{title});
+
+    var body: std.ArrayList([]const u8) = .empty;
+    if (std.mem.trim(u8, rest, " \t\r").len > 0) try body.append(a, rest);
+    for (lines[1 .. lines.len - 1]) |l| try body.append(a, l);
+    const last = lineContent(lines[lines.len - 1]);
+    const before_end = last[0 .. std.mem.indexOf(u8, last, "\\end{tcolorbox}") orelse 0];
+    if (std.mem.trim(u8, before_end, " \t\r").len > 0) try body.append(a, before_end);
+
+    var k: usize = 0;
+    while (k < body.items.len) : (k += 1) {
+        const l = std.mem.trim(u8, body.items[k], " \t\r");
+        if (std.mem.startsWith(u8, l, "\\tcblower")) {
+            try out.appendSlice(a, ">\n> ---\n>\n");
+        } else if (std.mem.indexOf(u8, l, "\\begin{tikzpicture}") != null) {
+            while (k < body.items.len and std.mem.indexOf(u8, body.items[k], "\\end{tikzpicture}") == null) k += 1;
+            try out.appendSlice(a, ">\n> " ++ raw_fence ++ "{=latex}\n> \\begin{tikzpicture}\n> \\end{tikzpicture}\n> " ++ raw_fence ++ "\n>\n");
+        } else {
+            try out.print(a, "> {s}\n", .{l});
+        }
+    }
+    try out.appendSlice(a, "\n");
+}
+
+/// key=value pairs of a LaTeX option list, split at top-level commas; braces around a
+/// value are removed.
+const OptionIterator = struct {
+    s: []const u8,
+    pos: usize = 0,
+
+    fn next(it: *OptionIterator) ?struct { key: []const u8, value: []const u8 } {
+        while (it.pos < it.s.len) {
+            var depth: usize = 0;
+            const start = it.pos;
+            while (it.pos < it.s.len) : (it.pos += 1) {
+                switch (it.s[it.pos]) {
+                    '{' => depth += 1,
+                    '}' => depth -|= 1,
+                    ',' => if (depth == 0) break,
+                    else => {},
+                }
+            }
+            const item = std.mem.trim(u8, it.s[start..it.pos], " \t");
+            it.pos += 1;
+            const eq = std.mem.indexOfScalar(u8, item, '=') orelse continue;
+            var v = std.mem.trim(u8, item[eq + 1 ..], " \t");
+            if (v.len >= 2 and v[0] == '{' and v[v.len - 1] == '}') v = v[1 .. v.len - 1];
+            return .{ .key = std.mem.trim(u8, item[0..eq], " \t"), .value = v };
+        }
+        return null;
+    }
+};
+
 const page_commands = [_][]const u8{ "newpage", "clearpage", "cleardoublepage", "pagebreak" };
 
 fn isPageCommandLine(t: []const u8) bool {
@@ -538,6 +654,7 @@ const Open = struct {
     html: bool = false,
     img_start: u32 = 0,
     img_only: bool = true, // nothing but images (and whitespace) so far
+    first_break: u32 = std.math.maxInt(u32), // text position of the first line break
 };
 
 const Builder = struct {
@@ -579,6 +696,8 @@ const Builder = struct {
     nlink: u8 = 0,
     cur_img: u32 = no_link,
     split_display: bool = false, // a $$...$$ span was split out of its paragraph
+    quote_callout: [32]u16 = @splat(0), // callout (index + 1) formed by each quote level
+    check_callout: u8 = 0, // quote level whose first paragraph may be a "[!type]" header
 
     // HTML tag stripping state
     in_tag: bool = false,
@@ -632,7 +751,11 @@ const Builder = struct {
             else => try b.closeImplicit(),
         }
         switch (t) {
-            .quote => b.quote +|= 1,
+            .quote => {
+                b.quote +|= 1;
+                if (b.quote < b.quote_callout.len) b.quote_callout[b.quote] = 0;
+                b.check_callout = b.quote;
+            },
             .ul, .ol => {
                 if (b.nlists < b.lists.len) {
                     b.lists[b.nlists] = if (t == .ul) blk: {
@@ -708,6 +831,7 @@ const Builder = struct {
         switch (t) {
             .quote => {
                 try b.closeImplicit();
+                if (b.quote < b.quote_callout.len) b.quote_callout[b.quote] = 0;
                 b.quote -|= 1;
             },
             .ul, .ol => {
@@ -769,6 +893,53 @@ const Builder = struct {
         b.run_floor = b.open.?.run_start;
     }
 
+    fn innermostCallout(b: *const Builder) u16 {
+        var q: usize = @min(b.quote, b.quote_callout.len - 1);
+        while (q > 0) : (q -= 1) if (b.quote_callout[q] != 0) return b.quote_callout[q];
+        return 0;
+    }
+
+    /// If `t` (a paragraph's text) starts with "[!type|opts] title", registers a callout for
+    /// the current quote level and returns where the paragraph's own text starts after the
+    /// header line.
+    fn calloutHeader(b: *Builder, t: []const u16, abs_start: u32, first_break: u32) !?u32 {
+        if (t.len < 4 or t[0] != '[' or t[1] != '!') return null;
+        const close = std.mem.indexOfScalar(u16, t, ']') orelse return null;
+        const line_end: usize = if (first_break >= abs_start and first_break - abs_start < t.len) first_break - abs_start else t.len;
+        if (close > line_end or close < 3) return null;
+        var head: [256]u8 = undefined;
+        if (close - 2 > head.len) return null;
+        for (t[2..close], 0..) |c, k| {
+            if (c > 0x7f) return null;
+            head[k] = @intCast(c);
+        }
+        var parts = std.mem.splitScalar(u8, head[0 .. close - 2], '|');
+        const name = parts.first();
+        if (name.len == 0) return null;
+        for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return null;
+        var co: Callout = .{
+            .kind = CalloutKind.parse(name),
+            .quote = b.quote,
+            .depth = @intCast(@min(b.nlists, 255)),
+        };
+        while (parts.next()) |opt| {
+            const eq = std.mem.indexOfScalar(u8, opt, '=') orelse continue;
+            const v = try b.gpa.dupe(u8, opt[eq + 1 ..]);
+            if (std.mem.eql(u8, opt[0..eq], "colback")) co.back = v;
+            if (std.mem.eql(u8, opt[0..eq], "colframe")) co.frame = v;
+        }
+        // Title: rest of the header line (Obsidian's +/- fold marker dropped).
+        var ts = close + 1;
+        if (ts < line_end and (t[ts] == '+' or t[ts] == '-')) ts += 1;
+        while (ts < line_end and isBlank(t[ts])) ts += 1;
+        var te = line_end;
+        while (te > ts and isBlank(t[te - 1])) te -= 1;
+        co.title = .{ .start = abs_start + @as(u32, @intCast(ts)), .len = @intCast(te - ts) };
+        try b.doc.callouts.append(b.gpa, co);
+        if (b.quote < b.quote_callout.len) b.quote_callout[b.quote] = @intCast(b.doc.callouts.items.len);
+        return abs_start + @as(u32, @intCast(@min(line_end + 1, t.len)));
+    }
+
     fn closeImplicit(b: *Builder) !void {
         if (b.open) |o| if (o.implicit) try b.finish();
     }
@@ -782,7 +953,9 @@ const Builder = struct {
             .tight = tight,
             .first_in_item = b.item_start,
             .marker = b.pending,
+            .callout = b.innermostCallout(),
         };
+        if (b.check_callout == b.quote) b.check_callout = 0;
         b.pending = .none;
         b.item_start = false;
         return blk;
@@ -812,6 +985,44 @@ const Builder = struct {
                 } else if (r.start < text_start) {
                     r.len -= text_start - r.start;
                     r.start = text_start;
+                }
+            }
+        }
+        var title_runs: [32]Run = undefined;
+        var title_n: usize = 0;
+        var title_of: u16 = 0; // callout whose title runs are copied after this block's runs
+        if (o.kind == .paragraph and !o.html and b.check_callout != 0 and b.check_callout == b.quote) {
+            b.check_callout = 0;
+            if (try b.calloutHeader(text.items[text_start..], text_start, o.first_break)) |body| {
+                // Keep the title's styling (it may hold emphasis or inline math).
+                title_of = @intCast(b.doc.callouts.items.len);
+                const ts = b.doc.callouts.items[title_of - 1].title;
+                for (b.doc.runs.items[o.run_start..]) |r| {
+                    const a0 = @max(r.start, ts.start);
+                    const a1 = @min(r.start + r.len, ts.start + ts.len);
+                    if (a1 > a0 and title_n < title_runs.len) {
+                        title_runs[title_n] = r;
+                        title_runs[title_n].start = a0;
+                        title_runs[title_n].len = a1 - a0;
+                        title_n += 1;
+                    }
+                }
+                // The header line is the box's title, not text: keep only what follows it.
+                var s2 = body;
+                while (s2 < text.items.len and isBlank(text.items[s2])) s2 += 1;
+                if (s2 >= text.items.len) {
+                    b.doc.runs.items.len = o.run_start;
+                    try b.addTitleRuns(title_of, title_runs[0..title_n]);
+                    return;
+                }
+                text_start = s2;
+                for (b.doc.runs.items[o.run_start..]) |*r| {
+                    if (r.start + r.len <= text_start) {
+                        r.len = 0;
+                    } else if (r.start < text_start) {
+                        r.len -= text_start - r.start;
+                        r.start = text_start;
+                    }
                 }
             }
         }
@@ -851,6 +1062,14 @@ const Builder = struct {
         blk.text = .{ .start = text_start, .len = end - text_start };
         blk.runs = .{ .start = o.run_start, .len = @as(u32, @intCast(b.doc.runs.items.len)) - o.run_start };
         try b.doc.blocks.append(b.gpa, blk);
+        if (title_of != 0) try b.addTitleRuns(title_of, title_runs[0..title_n]);
+    }
+
+    /// Stores a callout title's runs after the current block's runs (so block spans stay intact).
+    fn addTitleRuns(b: *Builder, id: u16, runs: []const Run) !void {
+        const start: u32 = @intCast(b.doc.runs.items.len);
+        try b.doc.runs.appendSlice(b.gpa, runs);
+        b.doc.callouts.items[id - 1].title_runs = .{ .start = start, .len = @intCast(runs.len) };
     }
 
     // --- span events
@@ -998,7 +1217,12 @@ const Builder = struct {
             .normal, .code, .latexmath => try b.appendStyled(s),
             .nullchar => try b.appendUnits(&.{0xFFFD}),
             .br => try b.appendUnits(&.{if (in_code_block) '\n' else 0x2028}),
-            .softbr => try b.appendUnits(&.{' '}),
+            .softbr => {
+                if (b.open) |*o| if (o.first_break == std.math.maxInt(u32)) {
+                    o.first_break = b.textLen();
+                };
+                try b.appendUnits(&.{' '});
+            },
             .entity => try b.appendEntity(s),
             .html => if (b.open != null and b.open.?.html) try b.appendHtmlBlock(s) else try b.appendInlineHtml(s),
             else => try b.appendStyled(s),
@@ -1462,19 +1686,70 @@ test "raw LaTeX: page commands vanish, environments become raw blocks" {
     const d = try parse(std.testing.allocator, src, .github);
     defer d.deinit();
     const b = d.blocks.items;
-    try std.testing.expectEqual(@as(usize, 6), b.len);
+    try std.testing.expectEqual(@as(usize, 7), b.len);
     try std.testing.expectEqual(Kind.paragraph, b[0].kind); // "Before"; \newpage dropped
-    try std.testing.expectEqual(Kind.raw, b[1].kind);
-    try std.testing.expectEqual(RawKind.other, b[1].raw);
-    // The nested TikZ picture (and the $...$ inside it) collapsed to a note.
-    const box = d.slice(b[1].text);
-    try std.testing.expect(std.mem.indexOf(u16, box, &.{ '[', 'T', 'i', 'k', 'Z' }) != null);
-    try std.testing.expect(std.mem.indexOf(u16, box, &.{ '1', '.', '2', '0' }) == null);
+    // The tcolorbox is a callout box; its TikZ picture (and the $...$ in it) a placeholder.
+    try std.testing.expectEqual(@as(usize, 1), d.callouts.items.len);
+    try expectText(d, 1, "Keep decimals.");
+    try std.testing.expectEqual(@as(u16, 1), b[1].callout);
     try std.testing.expectEqual(Kind.raw, b[2].kind);
     try std.testing.expectEqual(RawKind.tikz, b[2].raw);
-    try std.testing.expectEqual(Kind.math, b[3].kind); // \begin{array} inside $$ untouched
-    try std.testing.expectEqual(Kind.code, b[4].kind); // code fences untouched
-    try std.testing.expectEqual(Kind.math, b[5].kind); // math environment -> display math
+    try std.testing.expectEqual(@as(u16, 1), b[2].callout);
+    try std.testing.expectEqual(Kind.raw, b[3].kind); // a top-level TikZ picture
+    try std.testing.expectEqual(RawKind.tikz, b[3].raw);
+    try std.testing.expectEqual(@as(u16, 0), b[3].callout);
+    try std.testing.expectEqual(Kind.math, b[4].kind); // \begin{array} inside $$ untouched
+    try std.testing.expectEqual(Kind.code, b[5].kind); // code fences untouched
+    try std.testing.expectEqual(Kind.math, b[6].kind); // math environment -> display math
+}
+
+test "callouts: GitHub alerts, Obsidian callouts, tcolorbox" {
+    const src =
+        \\> [!NOTE]
+        \\> Useful information.
+        \\
+        \\> [!tip]- Custom *title*
+        \\> Body text.
+        \\>
+        \\> - a list item
+        \\
+        \\> Just a quote.
+        \\
+        \\\begin{tcolorbox}[title=shift decimal to the right,colback=lightgray!25, colframe=darkgray, width=\textwidth]
+        \\Upper part.
+        \\\tcblower
+        \\Lower part.
+        \\\end{tcolorbox}
+        \\After.
+        \\
+    ;
+    const d = try parse(std.testing.allocator, src, .github);
+    defer d.deinit();
+    const b = d.blocks.items;
+    const c = d.callouts.items;
+    try std.testing.expectEqual(@as(usize, 3), c.len);
+    try std.testing.expectEqual(CalloutKind.note, c[0].kind);
+    try std.testing.expectEqual(@as(u32, 0), c[0].title.len);
+    try std.testing.expectEqual(CalloutKind.tip, c[1].kind);
+    try std.testing.expectEqual(@as(u32, 12), c[1].title.len); // "Custom title" (emphasis kept as text)
+    try std.testing.expectEqual(CalloutKind.box, c[2].kind);
+    try std.testing.expectEqualStrings("lightgray!25", c[2].back);
+    try std.testing.expectEqualStrings("darkgray", c[2].frame);
+    try std.testing.expectEqual(@as(u32, 26), c[2].title.len); // "shift decimal to the right"
+
+    // NOTE body / tip body / list item / plain quote / upper / divider / lower / After
+    try std.testing.expectEqual(@as(usize, 8), b.len);
+    try expectText(d, 0, "Useful information.");
+    try std.testing.expectEqual(@as(u16, 1), b[0].callout);
+    try expectText(d, 1, "Body text.");
+    try std.testing.expectEqual(@as(u16, 2), b[1].callout);
+    try std.testing.expectEqual(@as(u16, 2), b[2].callout); // list inside the callout
+    try std.testing.expectEqual(@as(u16, 0), b[3].callout); // an ordinary quote isn't a callout
+    try std.testing.expectEqual(@as(u16, 3), b[4].callout);
+    try std.testing.expectEqual(Kind.hr, b[5].kind); // \tcblower
+    try std.testing.expectEqual(@as(u16, 3), b[6].callout);
+    try expectText(d, 7, "After.");
+    try std.testing.expectEqual(@as(u16, 0), b[7].callout);
 }
 
 
