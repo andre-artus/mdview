@@ -29,6 +29,7 @@ mdview.exe --gpu file.md   # hardware render target (slower to start, see below)
 | Ctrl + wheel, Ctrl +/−/0 | Zoom |
 | Alt+← / Alt+→, Backspace, mouse back/forward | History |
 | F5 | Reload (also automatic when the file changes on disk) |
+| Ctrl+B, toolbar button | Table of contents (remembered between runs) |
 | Ctrl+1 / 2 / 3 | CommonMark / GFM / Obsidian (wiki links) |
 | Esc, Ctrl+W | Close |
 
@@ -47,6 +48,7 @@ open with their default app, and you're asked first for programs and scripts. ht
 | `src/main.zig` | Window, message loop, scrolling, file loading, links, history, live reload |
 | `src/doc.zig` | md4c events → flat blocks with styled UTF-16 runs (no Windows deps, has tests) |
 | `src/view.zig` | Block layout with DirectWrite, painting with Direct2D, hit-testing |
+| `src/toc.zig` | Table of contents sidebar: headings, current-section highlight |
 | `src/toolbar.zig` | Back/forward toolbar drawn with Direct2D (Segoe MDL2 icons) |
 | `src/theme.zig` | Colours (light/dark follows Windows) and typography |
 | `src/d2d.zig`, `src/win32.zig`, `src/md4c.zig` | Hand-written bindings: only what's used |
@@ -64,7 +66,6 @@ open with their default app, and you're asked first for programs and scripts. ht
 
 - [ ] Math with MicroTeX (needs a Direct2D graphics backend for it; Cambria Math ships with Windows)
 - [ ] Images (WIC; SVG via `ID2D1SvgDocument`)
-- [ ] TOC sidebar
 - [ ] Text selection + copy, Ctrl+F
 - [ ] Footnotes, GitHub alerts (`> [!NOTE]`), Obsidian callouts (md4c lacks these)
 - [ ] Lazy layout for very large files; horizontal scroll for wide tables / long code lines

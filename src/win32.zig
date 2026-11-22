@@ -163,6 +163,7 @@ pub extern "user32" fn ValidateRect(HWND, ?*const RECT) callconv(.winapi) BOOL;
 pub extern "user32" fn SetWindowTextW(HWND, WSTR) callconv(.winapi) BOOL;
 pub extern "user32" fn SetScrollInfo(HWND, i32, *const SCROLLINFO, BOOL) callconv(.winapi) i32;
 pub extern "user32" fn GetScrollInfo(HWND, i32, *SCROLLINFO) callconv(.winapi) BOOL;
+pub extern "user32" fn ScreenToClient(HWND, *POINT) callconv(.winapi) BOOL;
 pub extern "user32" fn GetDpiForWindow(HWND) callconv(.winapi) u32;
 pub extern "user32" fn SetWindowPos(HWND, ?HWND, i32, i32, i32, i32, u32) callconv(.winapi) BOOL;
 pub extern "user32" fn MessageBoxW(?HWND, WSTR, WSTR, u32) callconv(.winapi) i32;

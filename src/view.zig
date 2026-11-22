@@ -213,8 +213,9 @@ pub const View = struct {
         return doc.linkAt(b.runs, b.text.start + pos);
     }
 
-    pub fn paint(v: *const View, rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, scroll: f32, view_h: f32) void {
-        rt.setTransform(.translation(0, -scroll));
+    /// `x_off`: where the content area starts (right of the TOC panel, if open).
+    pub fn paint(v: *const View, rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, x_off: f32, scroll: f32, view_h: f32) void {
+        rt.setTransform(.translation(x_off, -scroll));
         const top = scroll - 8;
         const bottom = scroll + view_h + 8;
         const s = res.size();
