@@ -54,6 +54,11 @@ blocks are centred display formulas. Rendered by MicroTeX with the Latin Modern 
 cached Direct2D geometries. Formulas MicroTeX can't parse show their source in red. MicroTeX quirks: use `\textcolor`
 (it ignores `\color` outside arrays) with `#RRGGBB` colours, and `\lim` puts its limits beside it, not below.
 
+Pandoc-style Markdown: like Pandoc, `$$...$$` is always a display formula on its own line (also right after a line of
+text, or inside list items), and a `$$` block spread over several lines is never read as Markdown. Raw LaTeX outside
+math becomes a block of its own: `\newpage`/`\clearpage`/`\pagebreak` disappear, math environments (`align`, ...)
+are typeset, `tikzpicture` shows a "not shown" note, and other environments (e.g. `tcolorbox`) show their source.
+
 ## Layout
 
 | File | What |

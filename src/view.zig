@@ -125,6 +125,7 @@ const Item = struct {
     table: ?*Table = null,
     boxes: []ImgBox = &.{},
     formula: ?*math.Formula = null, // display math block
+    marker_dy: f32 = 0, // list marker offset (see markerShift)
     fx: f32 = 0, // formula top-left
     fy: f32 = 0,
 };
@@ -202,16 +203,30 @@ pub const View = struct {
                     it.ty = y + pad;
                     it.text = makeText(res, doc, b.text, b.runs, res.code, it.w - 2 * pad, s);
                 },
+                .raw => {
+                    // Raw LaTeX mdview can't typeset: a note for TikZ, the source otherwise.
+                    const pad = theme.code_pad * res.zoom;
+                    it.tx = it.x + pad;
+                    it.ty = y + pad;
+                    if (b.raw == .tikz) {
+                        if (res.body) |f| it.text = res.dw.createTextLayout(L("TikZ drawing (not shown)"), f, it.w - 2 * pad);
+                    } else {
+                        it.text = makeText(res, doc, b.text, .{}, res.code, it.w - 2 * pad, s);
+                    }
+                },
                 .hr => it.h = 2,
                 .table => layoutTable(res, doc, b, it, a),
                 .images => layoutImages(res, doc, imgs, b, it, a),
             }
             if (it.text) |t| {
                 it.h = t.metrics().height;
-                if (b.kind == .code or b.kind == .math) it.h += 2 * theme.code_pad * res.zoom;
+                if (b.kind == .code or b.kind == .math or b.kind == .raw) it.h += 2 * theme.code_pad * res.zoom;
                 if (b.kind == .heading and b.level <= 2) it.h += 0.3 * s + 1;
             }
-            if (b.marker != .none) it.marker = makeMarker(res, b.marker);
+            if (b.marker != .none) {
+                it.marker = makeMarker(res, b.marker);
+                it.marker_dy = markerShift(b, it.*, res);
+            }
             y += it.h;
         }
         v.height = y + theme.margin * 2;
@@ -304,7 +319,7 @@ pub const View = struct {
                 rt.fillRect(.{ .left = bx, .top = bar_top, .right = bx + 3, .bottom = it.y + it.h }, res.brush(.quote_bar));
             }
 
-            if (it.marker) |m| rt.drawText(it.x - theme.indent * res.zoom, it.y + markerShift(b, it, res), m, res.brush(.muted));
+            if (it.marker) |m| rt.drawText(it.x - theme.indent * res.zoom, it.y + it.marker_dy, m, res.brush(.muted));
 
             const fg: Ink = if (b.quote > 0) .muted else if (b.kind == .heading) .heading else .text;
             math.paint_ctx.?.fg = res.palette.get(fg); // inline formulas take the block's text colour
@@ -331,6 +346,12 @@ pub const View = struct {
                     paintInlineCode(rt, res, doc, b.runs, b.text.start, t, it.tx, it.ty);
                     rt.drawText(it.tx, it.ty, t, res.brush(fg));
                 },
+                .raw => {
+                    const r: d2d.RectF = .{ .left = it.x, .top = it.y, .right = it.x + it.w, .bottom = it.y + it.h };
+                    rt.fillRoundedRect(r, theme.radius, res.brush(.code_bg));
+                    rt.drawRoundedRect(r, theme.radius, res.brush(.rule), 1);
+                    if (it.text) |t| rt.drawText(it.tx, it.ty, t, res.brush(.muted));
+                },
                 .table => if (it.table) |t| paintTable(rt, res, doc, b, it, t),
                 .images => paintImages(rt, res, imgs, it),
             }
@@ -339,11 +360,14 @@ pub const View = struct {
     }
 };
 
-/// Marker sits on the first line; code blocks have padding above their text.
+/// Vertical offset for a list marker so it sits on the block's first baseline (lines with
+/// inline formulas can have a different baseline from plain text).
 fn markerShift(b: dm.Block, it: Item, res: *const Res) f32 {
-    _ = it;
+    const m = it.marker orelse return 0;
+    if (it.formula) |f| return it.fy - it.y + f.ascent - m.firstBaseline();
     return switch (b.kind) {
-        .code, .math => theme.code_pad * res.zoom - 2,
+        .paragraph, .heading => if (it.text) |t| t.firstBaseline() - m.firstBaseline() else 0,
+        .code, .math, .raw => theme.code_pad * res.zoom - 2,
         else => 0,
     };
 }

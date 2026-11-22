@@ -36,7 +36,10 @@ pub const Marker = union(enum) {
     task: bool, // checked?
 };
 
-pub const Kind = enum(u8) { paragraph, heading, code, math, hr, table, images };
+pub const Kind = enum(u8) { paragraph, heading, code, math, hr, table, images, raw };
+
+/// Raw LaTeX blocks (Pandoc-style raw_tex) that mdview can't typeset itself.
+pub const RawKind = enum(u8) { none, tikz, other };
 
 pub const Block = struct {
     kind: Kind,
@@ -50,6 +53,7 @@ pub const Block = struct {
     runs: Span = .{},
     cells: Span = .{}, // tables
     images: Span = .{}, // image-only paragraphs
+    raw: RawKind = .none, // for .raw blocks
     cols: u16 = 0,
 };
 
@@ -280,7 +284,7 @@ pub fn parse(gpa: Allocator, source: []const u8, dialect: Dialect) !*Doc {
     doc.* = .{ .arena = arena };
     errdefer doc.deinit();
 
-    const src = stripFrontMatter(source);
+    const src = try fenceRawLatex(doc.arena.allocator(), stripFrontMatter(source));
     // UTF-16 never needs more code units than UTF-8 has bytes.
     try doc.text.ensureTotalCapacity(doc.arena.allocator(), src.len + 64);
 
@@ -297,6 +301,210 @@ pub fn parse(gpa: Allocator, source: []const u8, dialect: Dialect) !*Doc {
     if (b.failed) return error.OutOfMemory;
     if (rc != 0) return error.ParseFailed;
     return doc;
+}
+
+fn isBlank(c: u16) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x2028;
+}
+
+// ---------------------------------------------------------------- raw LaTeX (Pandoc's raw_tex)
+
+const raw_fence = "~~~~~~";
+
+/// Pandoc treats `\begin{env}...\end{env}` and lone commands like `\newpage` at the start of
+/// a line (outside math) as raw LaTeX. md4c would make them paragraph text, with any `$...$`
+/// inside them typeset as math. This pass wraps them in ```{=latex} fences (Pandoc's raw
+/// attribute syntax), which the builder turns into .raw blocks. Nested TikZ pictures, which
+/// can't be shown, collapse to a one-line note.
+fn fenceRawLatex(a: Allocator, src: []const u8) ![]const u8 {
+    if (std.mem.indexOf(u8, src, "\\") == null and std.mem.indexOf(u8, src, "$$") == null) return src;
+    var lines: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, src, '\n');
+    while (it.next()) |l| try lines.append(a, l);
+
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(a, src.len + 64);
+    var fence: ?[]const u8 = null; // open code fence (``` or ~~~ run)
+    var in_math = false; // inside a $$ ... $$ display spanning lines
+    var changed = false;
+    var i: usize = 0;
+    while (i < lines.items.len) : (i += 1) {
+        const line = lines.items[i];
+        const t = lineContent(line);
+        if (fence) |f| {
+            if (std.mem.startsWith(u8, t, f) and std.mem.trim(u8, t[f.len..], " \t\r").len == 0) fence = null;
+        } else if (fenceOpen(t)) |f| {
+            fence = f;
+        } else if (!in_math) {
+            // A $$ that opens a line and closes on a later one: make it a math fence, so its
+            // lines aren't read as Markdown (e.g. "+ 2.50 \\" in an array is not a list item).
+            if (displayEnd(lines.items, i)) |j| {
+                const indent = line[0 .. line.len - std.mem.trimStart(u8, line, " ").len];
+                try out.appendSlice(a, indent);
+                try out.appendSlice(a, raw_fence ++ "math\n");
+                for (lines.items[i .. j + 1], i..) |l, k| {
+                    var body = std.mem.trimEnd(u8, l, " \t\r");
+                    if (k == i) body = std.mem.trimStart(u8, body, " ")[2..];
+                    if (k == j) body = body[0 .. body.len - 2];
+                    if (std.mem.trim(u8, body, " \t").len == 0) continue;
+                    try out.appendSlice(a, body);
+                    try out.append(a, '\n');
+                }
+                try out.appendSlice(a, indent);
+                try out.appendSlice(a, raw_fence ++ "\n");
+                i = j;
+                changed = true;
+                continue;
+            }
+            if (envName(t)) |name| if (findEnd(lines.items, i, name)) |j| {
+                try out.appendSlice(a, raw_fence ++ "{=latex}\n");
+                try appendCollapsingTikz(a, &out, lines.items[i .. j + 1]);
+                try out.appendSlice(a, raw_fence ++ "\n");
+                i = j;
+                changed = true;
+                continue;
+            };
+            if (isPageCommandLine(t)) {
+                try out.appendSlice(a, raw_fence ++ "{=latex}\n");
+                try out.appendSlice(a, t);
+                try out.appendSlice(a, "\n" ++ raw_fence ++ "\n");
+                changed = true;
+                continue;
+            }
+        }
+        if (fence == null and std.mem.count(u8, line, "$$") % 2 == 1) in_math = !in_math;
+        try out.appendSlice(a, line);
+        if (i + 1 < lines.items.len) try out.append(a, '\n');
+    }
+    return if (changed) out.items else src;
+}
+
+/// If line `i` opens a display formula with `$$` (and nothing closes it on the same line),
+/// the index of the line whose end closes it.
+fn displayEnd(lines: []const []const u8, i: usize) ?usize {
+    const first = std.mem.trim(u8, lines[i], " \t\r");
+    if (!std.mem.startsWith(u8, first, "$$") or std.mem.count(u8, first, "$$") != 1) return null;
+    var k = i + 1;
+    while (k < lines.len) : (k += 1) {
+        const l = std.mem.trim(u8, lines[k], " \t\r");
+        if (l.len == 0) return null; // a blank line ends the paragraph: not a formula
+        const n = std.mem.count(u8, l, "$$");
+        if (n == 0) continue;
+        return if (n == 1 and std.mem.endsWith(u8, l, "$$")) k else null;
+    }
+    return null;
+}
+
+/// Line without up to 3 leading spaces and a trailing CR.
+fn lineContent(line: []const u8) []const u8 {
+    var s = line;
+    var n: usize = 0;
+    while (n < 3 and s.len > 0 and s[0] == ' ') : (n += 1) s = s[1..];
+    return std.mem.trimEnd(u8, s, "\r");
+}
+
+fn fenceOpen(t: []const u8) ?[]const u8 {
+    for ([_]u8{ '`', '~' }) |ch| {
+        var n: usize = 0;
+        while (n < t.len and t[n] == ch) n += 1;
+        if (n >= 3) return t[0..n];
+    }
+    return null;
+}
+
+/// "tcolorbox" from a line starting with "\begin{tcolorbox}...".
+fn envName(t: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, t, "\\begin{")) return null;
+    const close = std.mem.indexOfScalarPos(u8, t, 7, '}') orelse return null;
+    const name = t[7..close];
+    if (name.len == 0) return null;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '*') return null;
+    return name;
+}
+
+/// Index of the line holding the matching \end{name} (nesting of the same name counted).
+fn findEnd(lines: []const []const u8, start: usize, name: []const u8) ?usize {
+    var depth: usize = 0;
+    var begin_buf: [80]u8 = undefined;
+    var end_buf: [80]u8 = undefined;
+    const begin_tag = std.fmt.bufPrint(&begin_buf, "\\begin{{{s}}}", .{name}) catch return null;
+    const end_tag = std.fmt.bufPrint(&end_buf, "\\end{{{s}}}", .{name}) catch return null;
+    for (lines[start..], start..) |l, k| {
+        depth += std.mem.count(u8, l, begin_tag);
+        const ends = std.mem.count(u8, l, end_tag);
+        if (ends >= depth) return k;
+        depth -= ends;
+    }
+    return null;
+}
+
+fn appendCollapsingTikz(a: Allocator, out: *std.ArrayList(u8), lines: []const []const u8) !void {
+    var in_tikz: usize = 0;
+    for (lines, 0..) |l, k| {
+        const inner = k > 0 and k + 1 < lines.len; // the outer \begin/\end lines stay
+        if (inner and in_tikz == 0 and std.mem.indexOf(u8, l, "\\begin{tikzpicture}") != null) {
+            try out.appendSlice(a, "[TikZ drawing not shown]\n");
+            in_tikz = 1;
+            if (std.mem.indexOf(u8, l, "\\end{tikzpicture}") != null) in_tikz = 0;
+            continue;
+        }
+        if (in_tikz > 0) {
+            if (std.mem.indexOf(u8, l, "\\end{tikzpicture}") != null) in_tikz = 0;
+            continue;
+        }
+        try out.appendSlice(a, std.mem.trimEnd(u8, l, "\r"));
+        try out.append(a, '\n');
+    }
+}
+
+const page_commands = [_][]const u8{ "newpage", "clearpage", "cleardoublepage", "pagebreak" };
+
+fn isPageCommandLine(t: []const u8) bool {
+    const s = std.mem.trimEnd(u8, t, " \t");
+    if (s.len < 2 or s[0] != '\\') return false;
+    for (page_commands) |c| {
+        if (std.mem.startsWith(u8, s[1..], c)) {
+            const rest = s[1 + c.len ..];
+            if (rest.len == 0 or rest[0] == '[') return true;
+        }
+    }
+    return false;
+}
+
+/// Name of the environment a raw block starts with (UTF-16 text), if any.
+fn rawEnvName(t: []const u16) ?[]const u8 {
+    const S = struct {
+        var buf: [64]u8 = undefined;
+    };
+    const prefix = "\\begin{";
+    if (t.len < prefix.len) return null;
+    for (prefix, 0..) |c, k| if (t[k] != c) return null;
+    var n: usize = 0;
+    var k: usize = prefix.len;
+    while (k < t.len and t[k] != '}' and n < S.buf.len) : (k += 1) {
+        if (t[k] > 0x7f) return null;
+        S.buf[n] = @intCast(t[k]);
+        n += 1;
+    }
+    return S.buf[0..n];
+}
+
+fn isMathEnv(name: []const u8) bool {
+    const envs = [_][]const u8{ "equation", "align", "gather", "multline", "eqnarray", "displaymath", "math", "flalign", "alignat" };
+    const base = std.mem.trimEnd(u8, name, "*");
+    for (envs) |e| if (std.mem.eql(u8, base, e)) return true;
+    return false;
+}
+
+fn isPageCommand(t: []const u16) bool {
+    var buf: [32]u8 = undefined;
+    var n: usize = 0;
+    for (t) |c| {
+        if (n == buf.len or c > 0x7f) return false;
+        buf[n] = @intCast(c);
+        n += 1;
+    }
+    return isPageCommandLine(buf[0..n]);
 }
 
 fn stripFrontMatter(src: []const u8) []const u8 {
@@ -330,8 +538,6 @@ const Open = struct {
     html: bool = false,
     img_start: u32 = 0,
     img_only: bool = true, // nothing but images (and whitespace) so far
-    math_only: bool = true, // nothing but display math (and whitespace) so far
-    ndisplay: u32 = 0, // $$...$$ spans in this block
 };
 
 const Builder = struct {
@@ -372,6 +578,7 @@ const Builder = struct {
     link_stack: [16]u32 = undefined,
     nlink: u8 = 0,
     cur_img: u32 = no_link,
+    split_display: bool = false, // a $$...$$ span was split out of its paragraph
 
     // HTML tag stripping state
     in_tag: bool = false,
@@ -463,7 +670,8 @@ const Builder = struct {
             .code => {
                 const d: *const md.CodeDetail = @ptrCast(@alignCast(detail.?));
                 const lang = d.lang.slice();
-                b.begin(if (std.ascii.eqlIgnoreCase(lang, "math")) .math else .code, 0);
+                const kind: Kind = if (std.ascii.eqlIgnoreCase(lang, "math")) .math else if (std.mem.eql(u8, lang, "{=latex}")) .raw else .code;
+                b.begin(kind, 0);
             },
             .html => {
                 b.begin(.paragraph, 0);
@@ -540,6 +748,16 @@ const Builder = struct {
         }
     }
 
+    /// Ends the open paragraph before a display formula: kept if it has visible text,
+    /// otherwise dropped (its list marker, if any, moves on to the formula).
+    fn endParagraphPart(b: *Builder) !void {
+        const o = b.open orelse return;
+        for (b.doc.text.items[o.text_start..]) |c| if (!isBlank(c)) return b.finish();
+        b.doc.text.items.len = o.text_start;
+        b.doc.runs.items.len = o.run_start;
+        b.open = null;
+    }
+
     fn begin(b: *Builder, kind: Kind, level: u8) void {
         b.open = .{
             .kind = kind,
@@ -574,8 +792,38 @@ const Builder = struct {
         const o = b.open orelse return;
         b.open = null;
         const text = &b.doc.text;
-        if (o.kind == .code or o.kind == .math) {
+        if (o.kind == .code or o.kind == .math or o.kind == .raw) {
             while (text.items.len > o.text_start and text.items[text.items.len - 1] == '\n') text.items.len -= 1;
+        }
+        var text_start = o.text_start;
+        var kind = o.kind;
+        var raw: RawKind = .none;
+        if (o.kind == .paragraph and !o.html) {
+            // Trim surrounding whitespace (left over when display math was split out).
+            while (text.items.len > text_start and isBlank(text.items[text.items.len - 1])) text.items.len -= 1;
+            if (text.items.len == text_start and b.pending == .none) {
+                b.doc.runs.items.len = o.run_start; // nothing left: no block
+                return;
+            }
+            while (text_start < text.items.len and isBlank(text.items[text_start])) text_start += 1;
+            for (b.doc.runs.items[o.run_start..]) |*r| {
+                if (r.start + r.len <= text_start) {
+                    r.len = 0;
+                } else if (r.start < text_start) {
+                    r.len -= text_start - r.start;
+                    r.start = text_start;
+                }
+            }
+        }
+        if (o.kind == .raw) {
+            const t = text.items[text_start..];
+            if (rawEnvName(t)) |name| {
+                if (isMathEnv(name)) kind = .math else raw = if (std.mem.eql(u8, name, "tikzpicture")) .tikz else .other;
+            } else if (isPageCommand(t)) {
+                text.items.len = o.text_start; // \newpage and friends mean nothing on screen
+                b.doc.runs.items.len = o.run_start;
+                return;
+            } else raw = .other;
         }
         if (o.html) {
             // Drop HTML blocks that had no visible text (comments, lone tags).
@@ -596,12 +844,11 @@ const Builder = struct {
         }
         const nimg: u32 = @as(u32, @intCast(b.doc.images.items.len)) - o.img_start;
         const images_only = o.kind == .paragraph and !o.html and nimg > 0 and o.img_only;
-        // A paragraph that is just one $$...$$ is a display-math block (like a ```math fence).
-        const math_only = o.kind == .paragraph and !o.html and o.ndisplay == 1 and o.math_only;
-        var blk = b.newBlock(if (images_only) .images else if (math_only) .math else o.kind);
+        var blk = b.newBlock(if (images_only) .images else kind);
         if (images_only) blk.images = .{ .start = o.img_start, .len = nimg };
+        blk.raw = raw;
         blk.level = o.level;
-        blk.text = .{ .start = o.text_start, .len = end - o.text_start };
+        blk.text = .{ .start = text_start, .len = end - text_start };
         blk.runs = .{ .start = o.run_start, .len = @as(u32, @intCast(b.doc.runs.items.len)) - o.run_start };
         try b.doc.blocks.append(b.gpa, blk);
     }
@@ -651,9 +898,15 @@ const Builder = struct {
             .u => b.underline += 1,
             .latexmath => b.math += 1,
             .latexmath_display => {
+                // Like Pandoc/GitHub: $$...$$ is a display formula on its own line, even when
+                // it shares a paragraph with text. Split the paragraph around it.
+                if (b.open) |o| if (o.kind == .paragraph and !o.html) {
+                    try b.endParagraphPart();
+                    b.begin(.math, 0);
+                    b.split_display = true;
+                };
                 b.math += 1;
                 b.display += 1;
-                if (b.open) |*o| o.ndisplay += 1;
             },
             .a => {
                 const d: *const md.ADetail = @ptrCast(@alignCast(detail.?));
@@ -692,6 +945,10 @@ const Builder = struct {
             .latexmath_display => {
                 b.math -|= 1;
                 b.display -|= 1;
+                if (b.split_display) {
+                    b.split_display = false;
+                    try b.finish(); // text after the formula starts a new (implicit) paragraph
+                }
             },
             .a, .wikilink => {
                 // Mark links that leave mdview with a trailing arrow (part of the link,
@@ -768,18 +1025,14 @@ const Builder = struct {
 
     fn addRun(b: *Builder, start: u32, len: u32) !void {
         if (len == 0) return;
-        // Visible text outside images / display math (decorations aside) means the paragraph
-        // isn't image-only / math-only.
-        if (b.icon == 0) if (b.open) |*o| {
-            const outside_img = b.image == 0 and o.img_only;
-            const outside_math = !(b.math > 0 and b.display > 0) and o.math_only;
-            if (outside_img or outside_math) for (b.doc.text.items[start..][0..len]) |c| {
-                if (c != ' ' and c != 0x09 and c != 0x2028) {
-                    if (outside_img) o.img_only = false;
-                    if (outside_math) o.math_only = false;
+        // Visible text outside images (decorations aside) means this isn't an image-only paragraph.
+        if (b.image == 0 and b.icon == 0) if (b.open) |*o| if (o.img_only) {
+            for (b.doc.text.items[start..][0..len]) |c| {
+                if (!isBlank(c)) {
+                    o.img_only = false;
                     break;
                 }
-            };
+            }
         };
         const st = b.style();
         const runs = &b.doc.runs;
@@ -1120,21 +1373,142 @@ test "image-only paragraphs become image blocks" {
     try std.testing.expectEqual(Kind.paragraph, blocks[3].kind);
 }
 
-test "math: inline spans, display spans and display-only paragraphs" {
+test "math: inline spans stay in the text, display spans and fences become blocks" {
     const src = "Euler: $e^{i\\pi}+1=0$ and $$x^2$$ inline.\n\n$$\\int_0^1 x\\,dx$$\n\n```math\n\\sum_k k\n```\n";
     const d = try parse(std.testing.allocator, src, .github);
     defer d.deinit();
     const blocks = d.blocks.items;
-    try std.testing.expectEqual(@as(usize, 3), blocks.len);
+    // "Euler: ... and" / x^2 / "inline." / integral / sum
+    try std.testing.expectEqual(@as(usize, 5), blocks.len);
     try std.testing.expectEqual(Kind.paragraph, blocks[0].kind);
     var inline_math: usize = 0;
-    var display_math: usize = 0;
     for (d.runsOf(blocks[0].runs)) |r| {
         if (r.style.math and !r.style.display) inline_math += 1;
-        if (r.style.math and r.style.display) display_math += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), inline_math);
-    try std.testing.expectEqual(@as(usize, 1), display_math);
     try std.testing.expectEqual(Kind.math, blocks[1].kind);
-    try std.testing.expectEqual(Kind.math, blocks[2].kind);
+    try expectText(d, 2, "inline.");
+    try std.testing.expectEqual(Kind.math, blocks[3].kind);
+    try std.testing.expectEqual(Kind.math, blocks[4].kind);
+}
+
+
+test "display math gets its own block, also inside list items" {
+    const src =
+        \\**Law:**
+        \\$$a + b = b + a$$
+        \\Example: $5 + 3 = 3 + 5$
+        \\
+        \\1. First
+        \\   $$
+        \\   x = 1
+        \\   $$
+        \\   More text.
+        \\
+        \\$$\int_0^1 x\,dx$$
+        \\
+    ;
+    const d = try parse(std.testing.allocator, src, .github);
+    defer d.deinit();
+    const b = d.blocks.items;
+    try std.testing.expectEqual(@as(usize, 7), b.len);
+    try std.testing.expectEqual(Kind.paragraph, b[0].kind);
+    try expectText(d, 0, "Law:");
+    try std.testing.expectEqual(Kind.math, b[1].kind);
+    try std.testing.expectEqual(Kind.paragraph, b[2].kind);
+    try std.testing.expect(std.mem.startsWith(u16, d.slice(b[2].text), &.{ 'E', 'x' }));
+    try std.testing.expect(b[3].marker == .number);
+    try expectText(d, 3, "First");
+    try std.testing.expectEqual(Kind.math, b[4].kind);
+    try std.testing.expectEqual(@as(u8, 1), b[4].depth);
+    try std.testing.expectEqual(Kind.paragraph, b[5].kind);
+    try expectText(d, 5, "More text.");
+    try std.testing.expectEqual(Kind.math, b[6].kind);
+}
+
+test "raw LaTeX: page commands vanish, environments become raw blocks" {
+    const src =
+        \\Before
+        \\
+        \\\newpage
+        \\
+        \\\begin{tcolorbox}[title=Note, colback=lightgray!25]
+        \\Keep decimals.
+        \\\begin{tikzpicture}
+        \\  \node at (0,0) {$1.20$};
+        \\\end{tikzpicture}
+        \\\end{tcolorbox}
+        \\
+        \\\begin{tikzpicture}
+        \\  \draw (0,0) -- (1,1);
+        \\\end{tikzpicture}
+        \\
+        \\$$
+        \\\begin{array}{r}
+        \\1.25 \\
+        \\\end{array}
+        \\$$
+        \\
+        \\```
+        \\\begin{verbatim}
+        \\\end{verbatim}
+        \\```
+        \\
+        \\\begin{align}
+        \\a &= b
+        \\\end{align}
+        \\
+    ;
+    const d = try parse(std.testing.allocator, src, .github);
+    defer d.deinit();
+    const b = d.blocks.items;
+    try std.testing.expectEqual(@as(usize, 6), b.len);
+    try std.testing.expectEqual(Kind.paragraph, b[0].kind); // "Before"; \newpage dropped
+    try std.testing.expectEqual(Kind.raw, b[1].kind);
+    try std.testing.expectEqual(RawKind.other, b[1].raw);
+    // The nested TikZ picture (and the $...$ inside it) collapsed to a note.
+    const box = d.slice(b[1].text);
+    try std.testing.expect(std.mem.indexOf(u16, box, &.{ '[', 'T', 'i', 'k', 'Z' }) != null);
+    try std.testing.expect(std.mem.indexOf(u16, box, &.{ '1', '.', '2', '0' }) == null);
+    try std.testing.expectEqual(Kind.raw, b[2].kind);
+    try std.testing.expectEqual(RawKind.tikz, b[2].raw);
+    try std.testing.expectEqual(Kind.math, b[3].kind); // \begin{array} inside $$ untouched
+    try std.testing.expectEqual(Kind.code, b[4].kind); // code fences untouched
+    try std.testing.expectEqual(Kind.math, b[5].kind); // math environment -> display math
+}
+
+
+test "multi-line $$ blocks are never read as Markdown (array rows starting with + or -)" {
+    const src =
+        \\**Example:**
+        \\$$
+        \\\begin{array}{r}
+        \\  1.25 \\
+        \\+ 2.50 \\
+        \\\hline
+        \\  3.75 \\
+        \\\end{array}
+        \\$$
+        \\
+        \\1. Divide:
+        \\   $$
+        \\   48 \times 18 = 864
+        \\   $$
+        \\2. Next
+        \\
+    ;
+    const d = try parse(std.testing.allocator, src, .github);
+    defer d.deinit();
+    const b = d.blocks.items;
+    try std.testing.expectEqual(@as(usize, 5), b.len);
+    try expectText(d, 0, "Example:");
+    try std.testing.expectEqual(Kind.math, b[1].kind);
+    // The whole array is one formula, "+ 2.50" included.
+    const f = d.slice(b[1].text);
+    try std.testing.expect(std.mem.indexOf(u16, f, &.{ '+', ' ', '2', '.', '5', '0' }) != null);
+    try std.testing.expect(std.mem.indexOf(u16, f, &.{ 'e', 'n', 'd', '{', 'a' }) != null);
+    try std.testing.expect(b[2].marker == .number);
+    try std.testing.expectEqual(Kind.math, b[3].kind);
+    try std.testing.expectEqual(@as(u8, 1), b[3].depth); // stays inside the list item
+    try std.testing.expect(b[4].marker == .number);
 }
