@@ -5,7 +5,7 @@ const std = @import("std");
 const md = @import("md4c.zig");
 const Allocator = std.mem.Allocator;
 
-pub const Style = packed struct(u8) {
+pub const Style = packed struct(u16) {
     bold: bool = false,
     italic: bool = false,
     code: bool = false,
@@ -14,9 +14,11 @@ pub const Style = packed struct(u8) {
     link: bool = false,
     math: bool = false,
     image: bool = false,
+    icon: bool = false, // decoration (e.g. the "leaves mdview" arrow), not document text
+    _pad: u7 = 0,
 
     fn eql(a: Style, b: Style) bool {
-        return @as(u8, @bitCast(a)) == @as(u8, @bitCast(b));
+        return @as(u16, @bitCast(a)) == @as(u16, @bitCast(b));
     }
 };
 
@@ -51,7 +53,57 @@ pub const Block = struct {
 
 pub const Align = enum(u8) { default, left, center, right };
 pub const Cell = struct { text: Span, runs: Span, row: u32, col: u32, header: bool, alignment: Align };
-pub const Link = struct { target: []const u8, wiki: bool = false };
+pub const LinkKind = enum {
+    anchor, // #heading in this document
+    markdown, // local Markdown file: opens in mdview
+    file, // other local file: opens in its default app
+    external, // has a URL scheme: browser, mail app, ...
+
+    /// True when following the link takes you out of mdview.
+    pub fn leaves(k: LinkKind) bool {
+        return k == .file or k == .external;
+    }
+};
+
+pub const Link = struct {
+    target: []const u8,
+    wiki: bool = false,
+    autolink: bool = false, // bare URL: the text already shows the target
+    kind: LinkKind = .anchor,
+    broken: bool = false, // set by the app after checking the target exists
+};
+
+/// Classifies a link target from its text alone (no filesystem access).
+pub fn classifyLink(target: []const u8, wiki: bool) LinkKind {
+    if (target.len == 0 or target[0] == '#') return .anchor;
+    if (schemeOf(target) != null) return .external;
+    const path = target[0 .. std.mem.indexOfAny(u8, target, "#?") orelse target.len];
+    const ext = extOf(path);
+    if (ext.len == 0) return if (wiki) .markdown else .file;
+    return if (isMarkdownExt(ext)) .markdown else .file;
+}
+
+/// "https" from "https://...", null for relative paths and drive letters ("C:\...").
+pub fn schemeOf(s: []const u8) ?[]const u8 {
+    const colon = std.mem.indexOfScalar(u8, s, ':') orelse return null;
+    if (colon < 2 or !std.ascii.isAlphabetic(s[0])) return null;
+    for (s[0..colon]) |c| if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '-' and c != '.') return null;
+    return s[0..colon];
+}
+
+fn extOf(path: []const u8) []const u8 {
+    const dot = std.mem.lastIndexOfScalar(u8, path, '.') orelse return "";
+    const slash = std.mem.lastIndexOfAny(u8, path, "/\\");
+    if (slash) |sl| if (dot < sl) return "";
+    return path[dot..];
+}
+
+pub const markdown_exts = [_][]const u8{ ".md", ".markdown", ".mdown", ".mkd", ".mkdn", ".mdwn", ".mdx", ".txt" };
+
+pub fn isMarkdownExt(ext: []const u8) bool {
+    for (markdown_exts) |e| if (std.ascii.eqlIgnoreCase(ext, e)) return true;
+    return false;
+}
 
 pub const Dialect = enum {
     commonmark,
@@ -274,6 +326,7 @@ const Builder = struct {
     underline: u16 = 0,
     math: u16 = 0,
     image: u16 = 0,
+    icon: u16 = 0,
     link: u32 = no_link,
     link_stack: [16]u32 = undefined,
     nlink: u8 = 0,
@@ -295,6 +348,7 @@ const Builder = struct {
             .link = b.link != no_link,
             .math = b.math > 0,
             .image = b.image > 0,
+            .icon = b.icon > 0,
         };
     }
 
@@ -523,11 +577,16 @@ const Builder = struct {
         return 0;
     }
 
-    fn pushLink(b: *Builder, target: []const u8, wiki: bool) !void {
+    fn pushLink(b: *Builder, target: []const u8, wiki: bool, autolink: bool) !void {
         if (b.nlink < b.link_stack.len) b.link_stack[b.nlink] = b.link;
         b.nlink +|= 1;
         b.link = @intCast(b.doc.links.items.len);
-        try b.doc.links.append(b.gpa, .{ .target = try b.gpa.dupe(u8, target), .wiki = wiki });
+        try b.doc.links.append(b.gpa, .{
+            .target = try b.gpa.dupe(u8, target),
+            .wiki = wiki,
+            .autolink = autolink,
+            .kind = classifyLink(target, wiki),
+        });
     }
     fn popLink(b: *Builder) void {
         b.nlink -|= 1;
@@ -544,15 +603,15 @@ const Builder = struct {
             .latexmath, .latexmath_display => b.math += 1,
             .a => {
                 const d: *const md.ADetail = @ptrCast(@alignCast(detail.?));
-                try b.pushLink(d.href.slice(), false);
+                try b.pushLink(d.href.slice(), false, d.is_autolink != 0);
             },
             .wikilink => {
                 const d: *const md.WikilinkDetail = @ptrCast(@alignCast(detail.?));
-                try b.pushLink(d.target.slice(), true);
+                try b.pushLink(d.target.slice(), true, false);
             },
             .img => {
                 const d: *const md.ImgDetail = @ptrCast(@alignCast(detail.?));
-                try b.pushLink(d.src.slice(), false);
+                try b.pushLink(d.src.slice(), false, false);
                 b.image += 1;
                 try b.appendStyled("[");
             },
@@ -568,7 +627,19 @@ const Builder = struct {
             .del => b.strike -|= 1,
             .u => b.underline -|= 1,
             .latexmath, .latexmath_display => b.math -|= 1,
-            .a, .wikilink => b.popLink(),
+            .a, .wikilink => {
+                // Mark links that leave mdview with a trailing arrow (part of the link,
+                // so it is clickable). Bare URLs already show where they go.
+                if (b.link != no_link) {
+                    const l = b.doc.links.items[b.link];
+                    if (l.kind.leaves() and !l.autolink) {
+                        b.icon += 1;
+                        try b.appendUnits(&.{ 0x202F, 0x2197 }); // narrow no-break space, NE arrow
+                        b.icon -= 1;
+                    }
+                }
+                b.popLink();
+            },
             .img => {
                 try b.appendStyled("]");
                 b.image -|= 1;
@@ -878,4 +949,34 @@ test "utf-8 check finds the first bad byte" {
     try std.testing.expectEqual(@as(usize, 23), bad.offset);
     // Truncated sequence at end of file.
     try std.testing.expectEqual(@as(usize, 1), checkUtf8("ab\xC2").?.line);
+}
+
+test "link classification" {
+    try std.testing.expectEqual(LinkKind.anchor, classifyLink("#tables", false));
+    try std.testing.expectEqual(LinkKind.markdown, classifyLink("other.md#sec", false));
+    try std.testing.expectEqual(LinkKind.markdown, classifyLink("../Notes/Plan.MARKDOWN", false));
+    try std.testing.expectEqual(LinkKind.markdown, classifyLink("Some Page", true));
+    try std.testing.expectEqual(LinkKind.file, classifyLink("photo.jpg", false));
+    try std.testing.expectEqual(LinkKind.file, classifyLink("LICENSE", false));
+    try std.testing.expectEqual(LinkKind.file, classifyLink("v1.2/readme", false));
+    try std.testing.expectEqual(LinkKind.external, classifyLink("https://example.com/a.md", false));
+    try std.testing.expectEqual(LinkKind.external, classifyLink("mailto:me@example.com", false));
+    try std.testing.expectEqual(LinkKind.file, classifyLink("C:\\docs\\x.pdf", false));
+}
+
+test "links that leave mdview get a trailing arrow, bare URLs don't" {
+    const d = try parse(std.testing.allocator, "[web](https://x.org) [doc](a.md) [pdf](b.pdf) https://y.org\n", .github);
+    defer d.deinit();
+    const t = d.slice(d.blocks.items[0].text);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u16, t, &.{0x2197}));
+    // The arrow is part of the link and flagged as decoration.
+    var icons: usize = 0;
+    for (d.runsOf(d.blocks.items[0].runs)) |r| {
+        if (r.style.icon) {
+            icons += 1;
+            try std.testing.expect(r.link != no_link);
+            try std.testing.expect(d.links.items[r.link].kind.leaves());
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), icons);
 }

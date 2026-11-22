@@ -330,7 +330,16 @@ fn makeText(res: *Res, doc: *const dm.Doc, text: dm.Span, runs: dm.Span, fmt: ?*
             lay.setFamily(theme.math_font, range);
             lay.setBrush(res.brush(.math), range);
         }
-        if (r.style.link) lay.setBrush(res.brush(.link), range);
+        if (r.style.link and r.link != dm.no_link) {
+            const l = doc.links.items[r.link];
+            if (l.broken) {
+                lay.setBrush(res.brush(.link_broken), range);
+                if (!r.style.icon) lay.setUnderline(range);
+            } else {
+                lay.setBrush(res.brush(if (l.kind.leaves()) .link_out else .link), range);
+            }
+        }
+        if (r.style.icon) lay.setSize(base_size * 0.85, range);
     }
     return lay;
 }

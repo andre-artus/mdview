@@ -35,6 +35,11 @@ mdview.exe --gpu file.md   # hardware render target (slower to start, see below)
 Links: `#anchors` scroll to headings (GitHub slugs). Relative `.md` links open in place. Other local files
 open with their default app, and you're asked first for programs and scripts. http(s) and mailto links open in the browser.
 
+- Links that stay in mdview (anchors, local Markdown) are blue.
+- Links that leave mdview (web, mail, other local files) are teal with a trailing ↗. Bare URLs skip the arrow.
+- Broken links (missing local file or heading, checked on every load/reload) are red and underlined, and do nothing when clicked.
+- Hovering any link shows its target in a pill at the bottom-left.
+
 ## Layout
 
 | File | What |

@@ -34,6 +34,10 @@ const App = struct {
     scroll: f32 = 0,
     hover_link: ?u32 = null,
     tb: toolbar.Toolbar = .{},
+    mouse_x: f32 = 0, // last cursor position (client DIPs)
+    mouse_y: f32 = 0,
+    pill: ?*d2d.TextLayout = null, // hover status: where the link goes
+    pill_fmt: ?*d2d.TextFormat = null,
     tracking_mouse: bool = false,
 
     path: [w.MAX_PATH_W]u16 = undefined, // NUL-terminated
@@ -113,6 +117,8 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
     app.res = .{ .dw = dw.?, .mono = pickMono(dw.?) };
     app.res.buildFormats();
     app.tb.init(dw.?);
+    app.pill_fmt = dw.?.createTextFormat(theme.body_font, d2d.FONT_WEIGHT_NORMAL, d2d.FONT_STYLE_NORMAL, 12.5);
+    if (app.pill_fmt) |pf| pf.setWrapping(d2d.WORD_WRAPPING_NO_WRAP);
     app.dark = systemDark();
     mark("fonts");
 
@@ -221,10 +227,12 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 app.tracking_mouse = w.TrackMouseEvent(&tme) != 0;
             }
             const p = toDip(lp);
+            app.mouse_x = p.x;
+            app.mouse_y = p.y;
             setToolbarHover(toolbar.Toolbar.hit(p.x, p.y, toolbarEnabled()));
             const link = linkAtCursor(lp);
             if (link != app.hover_link) {
-                app.hover_link = link;
+                setHoverLink(link);
                 _ = w.SetCursor(w.LoadCursorW(null, if (link != null) w.IDC_HAND else w.IDC_ARROW));
             }
             return 0;
@@ -235,6 +243,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
         },
         w.WM_MOUSELEAVE => {
             app.tracking_mouse = false;
+            setHoverLink(null);
             app.tb.pressed = null;
             setToolbarHover(null);
             return 0;
@@ -386,6 +395,7 @@ fn paint() void {
         paintMessage(rt, app.error_msg orelse "Drop a Markdown file here.\n\nRun  mdview.exe --register  to add mdview to Explorer's \"Open with\" menu.");
     }
     app.tb.paint(rt, &app.res, app.client_w, toolbarEnabled());
+    paintPill(rt);
     const hr_end = rt.endDraw();
     paint_ms = msSince(t_paint);
     if (trace and !app.first_paint) updateTitle();
@@ -485,7 +495,7 @@ fn scrollTo(y: f32) void {
     if (ny == app.scroll) return;
     app.scroll = ny;
     updateScrollbar();
-    app.hover_link = null;
+    setHoverLink(null);
     _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
 }
 
@@ -556,9 +566,10 @@ fn loadFile(path: []const u16, keep_scroll: bool) bool {
     @memcpy(app.path[0 .. path.len + 1], pathz[0 .. path.len + 1]);
     app.path_len = path.len;
     app.file_time = lastWriteTime(app.path[0..path.len :0]);
+    checkLinks(d);
     if (!keep_scroll) app.scroll = 0;
     app.laid_w = -1;
-    app.hover_link = null;
+    setHoverLink(null);
     watchDirectory();
     if (app.hwnd) |h| {
         updateTitle();
@@ -657,28 +668,47 @@ fn linkAtCursor(lp: w.LPARAM) ?u32 {
 fn followLink(index: u32) void {
     const d = app.doc orelse return;
     const link = d.links.items[index];
-    const target = link.target;
-    if (target.len == 0) return;
-
-    if (target[0] == '#') {
-        if (d.findHeading(target[1..])) |i| {
+    if (link.broken) return; // the hover pill says why
+    switch (link.kind) {
+        .anchor => {
+            const frag = link.target[@min(1, link.target.len)..];
+            const y = if (frag.len == 0) 0 else if (d.findHeading(frag)) |i| app.v.items[i].y - theme.margin / 2 - chromeH() else return;
             pushHistory();
-            scrollTo(app.v.items[i].y - theme.margin / 2 - chromeH());
-        }
-        return;
+            scrollTo(y);
+        },
+        .external => {
+            const scheme = dm.schemeOf(link.target) orelse return;
+            if (std.ascii.eqlIgnoreCase(scheme, "http") or std.ascii.eqlIgnoreCase(scheme, "https") or std.ascii.eqlIgnoreCase(scheme, "mailto")) {
+                var buf: [4096]u16 = undefined;
+                if (utf8ToUtf16z(link.target, &buf)) |u| shellOpen(u);
+            }
+        },
+        .markdown, .file => {
+            var full: [w.MAX_PATH_W]u16 = undefined;
+            const path = resolveLocal(link, &full) orelse return;
+            if (link.kind == .markdown) {
+                pushHistory();
+                if (loadFile(path, false)) setAnchor(fragmentOf(link.target));
+            } else if (isRisky(path)) {
+                if (w.MessageBoxW(app.hwnd, L("This link points to a program or script. Run it?"), L("mdview"), w.MB_YESNO | w.MB_ICONWARNING) == w.IDYES)
+                    shellOpen(path);
+            } else {
+                shellOpen(path);
+            }
+        },
     }
-    if (schemeOf(target)) |scheme| {
-        if (std.ascii.eqlIgnoreCase(scheme, "http") or std.ascii.eqlIgnoreCase(scheme, "https") or std.ascii.eqlIgnoreCase(scheme, "mailto")) {
-            var buf: [4096]u16 = undefined;
-            if (utf8ToUtf16z(target, &buf)) |u| shellOpen(u);
-        }
-        return;
-    }
+}
 
-    // Local file, relative to the current document.
-    const hash = std.mem.indexOfScalar(u8, target, '#');
-    const rel_enc = target[0 .. hash orelse target.len];
-    const fragment = if (hash) |h| target[h + 1 ..] else "";
+fn fragmentOf(target: []const u8) []const u8 {
+    const hash = std.mem.indexOfScalar(u8, target, '#') orelse return "";
+    return target[hash + 1 ..];
+}
+
+/// Absolute path of a local link target, relative to the current document.
+fn resolveLocal(link: dm.Link, full: *[w.MAX_PATH_W]u16) ?[:0]const u16 {
+    const target = link.target;
+    const rel_enc = target[0 .. std.mem.indexOfAny(u8, target, "#?") orelse target.len];
+    if (rel_enc.len == 0) return null;
     var rel_buf: [2048]u8 = undefined;
     const rel = percentDecode(rel_enc, &rel_buf);
 
@@ -686,13 +716,13 @@ fn followLink(index: u32) void {
     var n: usize = 0;
     const absolute = rel.len >= 2 and rel[1] == ':';
     if (!absolute) {
-        const slash = std.mem.lastIndexOfScalar(u16, app.path[0..app.path_len], '\\') orelse return;
+        const slash = std.mem.lastIndexOfScalar(u16, app.path[0..app.path_len], '\\') orelse return null;
         @memcpy(joined[0 .. slash + 1], app.path[0 .. slash + 1]);
         n = slash + 1;
     }
     var rel16: [2048]u16 = undefined;
-    const r16 = utf8ToUtf16z(std.mem.trimStart(u8, rel, "/"), &rel16) orelse return;
-    if (n + r16.len + 4 >= joined.len) return;
+    const r16 = utf8ToUtf16z(std.mem.trimStart(u8, rel, "/"), &rel16) orelse return null;
+    if (n + r16.len + 4 >= joined.len) return null;
     for (r16) |c| {
         joined[n] = if (c == '/') '\\' else c;
         n += 1;
@@ -704,21 +734,75 @@ fn followLink(index: u32) void {
         }
     }
     joined[n] = 0;
-    var full: [w.MAX_PATH_W]u16 = undefined;
-    const fl = w.GetFullPathNameW(joined[0..n :0], full.len, &full, null);
-    if (fl == 0 or fl >= full.len) return;
-    const path = full[0..fl];
+    const fl = w.GetFullPathNameW(joined[0..n :0], full.len, full, null);
+    if (fl == 0 or fl >= full.len) return null;
     full[fl] = 0;
+    return full[0..fl :0];
+}
 
-    if (isMarkdown(path)) {
-        pushHistory();
-        if (loadFile(path, false)) setAnchor(fragment);
-    } else if (isRisky(path)) {
-        if (w.MessageBoxW(app.hwnd, L("This link points to a program or script. Run it?"), L("mdview"), w.MB_YESNO | w.MB_ICONWARNING) == w.IDYES)
-            shellOpen(full[0..fl :0]);
-    } else {
-        shellOpen(full[0..fl :0]);
+/// Marks links whose local file or heading doesn't exist (one attribute lookup per local link).
+fn checkLinks(d: *dm.Doc) void {
+    for (d.links.items) |*l| {
+        l.broken = switch (l.kind) {
+            .external => false,
+            .anchor => l.target.len > 1 and d.findHeading(l.target[1..]) == null,
+            .markdown, .file => blk: {
+                var full: [w.MAX_PATH_W]u16 = undefined;
+                const path = resolveLocal(l.*, &full) orelse break :blk true;
+                break :blk w.GetFileAttributesW(path) == w.INVALID_FILE_ATTRIBUTES;
+            },
+        };
     }
+}
+
+// ---------------------------------------------------------------- hover pill
+
+fn setHoverLink(link: ?u32) void {
+    if (link == app.hover_link) return;
+    app.hover_link = link;
+    if (app.pill) |p| d2d.release(p);
+    app.pill = null;
+    if (link) |i| if (app.doc) |d| {
+        app.pill = makePill(d.links.items[i]);
+    };
+    if (app.hwnd) |h| _ = w.InvalidateRect(h, null, w.FALSE);
+}
+
+fn makePill(link: dm.Link) ?*d2d.TextLayout {
+    const f = app.pill_fmt orelse return null;
+    const note: []const u8 = if (link.broken) switch (link.kind) {
+        .anchor => "   \u{2014}  heading not found",
+        else => "   \u{2014}  file not found",
+    } else switch (link.kind) {
+        .file => "   \u{2014}  opens in its default app",
+        else => "",
+    };
+    var msg: [1024]u8 = undefined;
+    const t = link.target[0..@min(link.target.len, 900)];
+    const s = std.fmt.bufPrint(&msg, "{s}{s}", .{ t, note }) catch return null;
+    var buf: [1024]u16 = undefined;
+    const n = w.MultiByteToWideChar(w.CP_UTF8, 0, s.ptr, @intCast(s.len), &buf, buf.len);
+    if (n <= 0) return null;
+    return app.res.dw.createTextLayout(buf[0..@intCast(n)], f, 10000);
+}
+
+/// Bottom-left status label, like a browser's; hops right if the cursor is under it.
+fn paintPill(rt: *d2d.HwndRenderTarget) void {
+    const lay = app.pill orelse return;
+    const m = lay.metrics();
+    const pad_x: f32 = 10;
+    const pad_y: f32 = 4;
+    const pw = @min(m.width + 2 * pad_x, @max(80, app.client_w - 24));
+    const ph = m.height + 2 * pad_y;
+    var x: f32 = 8;
+    const y = app.client_h - ph - 8;
+    if (app.mouse_y > y - 16 and app.mouse_x < x + pw + 16) x = @max(8, app.client_w - pw - 8 - 18);
+    const r: d2d.RectF = .{ .left = x, .top = y, .right = x + pw, .bottom = y + ph };
+    rt.fillRoundedRect(r, 4, app.res.brush(.code_bg));
+    rt.drawRoundedRect(r, 4, app.res.brush(.rule), 1);
+    rt.pushClip(.{ .left = x + pad_x, .top = y, .right = x + pw - pad_x, .bottom = y + ph });
+    rt.drawText(x + pad_x, y + pad_y, lay, app.res.brush(.muted));
+    rt.popClip();
 }
 
 fn setAnchor(fragment: []const u8) void {
@@ -759,14 +843,6 @@ fn navigate(dir: enum { back, forward }) w.LRESULT {
     return 0;
 }
 
-fn schemeOf(s: []const u8) ?[]const u8 {
-    const colon = std.mem.indexOfScalar(u8, s, ':') orelse return null;
-    if (colon < 2) return null; // "C:\..." is a drive, not a scheme
-    if (!std.ascii.isAlphabetic(s[0])) return null;
-    for (s[0..colon]) |c| if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '-' and c != '.') return null;
-    return s[0..colon];
-}
-
 fn extOf(path: []const u16) []const u16 {
     const dot = std.mem.lastIndexOfScalar(u16, path, '.') orelse return &.{};
     const slash = std.mem.lastIndexOfScalar(u16, path, '\\') orelse 0;
@@ -787,10 +863,6 @@ fn extIn(path: []const u16, comptime list: []const []const u8) bool {
         }
     }
     return false;
-}
-
-fn isMarkdown(path: []const u16) bool {
-    return extIn(path, &.{ ".md", ".markdown", ".mdown", ".mkd", ".mkdn", ".mdwn", ".mdx", ".txt" });
 }
 
 fn isRisky(path: []const u16) bool {

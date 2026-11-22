@@ -185,6 +185,8 @@ pub extern "kernel32" fn CreateFileW(WSTR, access: u32, share: u32, sa: ?*anyopa
 pub extern "kernel32" fn ReadFile(HANDLE, [*]u8, u32, ?*u32, ?*anyopaque) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetFileSizeEx(HANDLE, *i64) callconv(.winapi) BOOL;
 pub extern "kernel32" fn CloseHandle(HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetFileAttributesW(WSTR) callconv(.winapi) u32;
+pub const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF;
 pub extern "kernel32" fn GetFileAttributesExW(WSTR, i32, *WIN32_FILE_ATTRIBUTE_DATA) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetFullPathNameW(WSTR, u32, [*]u16, ?*?[*:0]u16) callconv(.winapi) u32;
 pub extern "kernel32" fn GetCurrentProcess() callconv(.winapi) HANDLE;

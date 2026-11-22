@@ -9,7 +9,9 @@ pub const Ink = enum {
     text,
     muted,
     heading,
-    link,
+    link, // stays in mdview: anchors, local Markdown
+    link_out, // leaves mdview: web, mail, other local files
+    link_broken, // local target or anchor not found
     code,
     code_bg,
     inline_bg,
@@ -38,6 +40,8 @@ pub const light = Palette.init(.{
     .muted = rgb(0x59636e),
     .heading = rgb(0x1f2328),
     .link = rgb(0x0969da),
+    .link_out = rgb(0x1b7c83),
+    .link_broken = rgb(0xcf222e),
     .code = rgb(0x1f2328),
     .code_bg = rgb(0xf6f8fa),
     .inline_bg = rgb(0xeceff2),
@@ -57,6 +61,8 @@ pub const dark = Palette.init(.{
     .muted = rgb(0x9198a1),
     .heading = rgb(0xf0f6fc),
     .link = rgb(0x4493f8),
+    .link_out = rgb(0x56d4dd),
+    .link_broken = rgb(0xff7b72),
     .code = rgb(0xe6edf3),
     .code_bg = rgb(0x161b22),
     .inline_bg = rgb(0x262c36),
