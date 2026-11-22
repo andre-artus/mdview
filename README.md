@@ -41,6 +41,12 @@ open with their default app, and you're asked first for programs and scripts. ht
 - Broken links (missing local file or heading, checked on every load/reload) are red and underlined, and do nothing when clicked.
 - Hovering any link shows its target in a pill at the bottom-left.
 
+Images: a paragraph containing only images (local files, any format Windows can decode: PNG, JPEG, GIF, BMP, TIFF, ...)
+shows them at natural size, scaled down to fit and laid out side by side. Phone photos are rotated per their EXIF tag.
+Sizes are read when the document loads; pixels are decoded on a background thread (downscaled to at most 2048 px),
+and kept across live reloads. Missing and remote images show their alt text in a box. Images in the middle of a sentence
+still show as `[alt]` text.
+
 ## Layout
 
 | File | What |
@@ -48,6 +54,7 @@ open with their default app, and you're asked first for programs and scripts. ht
 | `src/main.zig` | Window, message loop, scrolling, file loading, links, history, live reload |
 | `src/doc.zig` | md4c events → flat blocks with styled UTF-16 runs (no Windows deps, has tests) |
 | `src/view.zig` | Block layout with DirectWrite, painting with Direct2D, hit-testing |
+| `src/images.zig`, `src/wic.zig` | Image cache, background decoding (WIC), EXIF orientation |
 | `src/toc.zig` | Table of contents sidebar: headings, current-section highlight |
 | `src/toolbar.zig` | Back/forward toolbar drawn with Direct2D (Segoe MDL2 icons) |
 | `src/theme.zig` | Colours (light/dark follows Windows) and typography |
@@ -65,7 +72,7 @@ open with their default app, and you're asked first for programs and scripts. ht
 ## Next
 
 - [ ] Math with MicroTeX (needs a Direct2D graphics backend for it; Cambria Math ships with Windows)
-- [ ] Images (WIC; SVG via `ID2D1SvgDocument`)
+- [ ] SVG images (via `ID2D1SvgDocument`); images inline in text (DirectWrite inline objects)
 - [ ] Text selection + copy, Ctrl+F
 - [ ] Footnotes, GitHub alerts (`> [!NOTE]`), Obsidian callouts (md4c lacks these)
 - [ ] Lazy layout for very large files; horizontal scroll for wide tables / long code lines

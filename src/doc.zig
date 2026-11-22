@@ -35,7 +35,7 @@ pub const Marker = union(enum) {
     task: bool, // checked?
 };
 
-pub const Kind = enum(u8) { paragraph, heading, code, math, hr, table };
+pub const Kind = enum(u8) { paragraph, heading, code, math, hr, table, images };
 
 pub const Block = struct {
     kind: Kind,
@@ -48,6 +48,7 @@ pub const Block = struct {
     text: Span = .{},
     runs: Span = .{},
     cells: Span = .{}, // tables
+    images: Span = .{}, // image-only paragraphs
     cols: u16 = 0,
 };
 
@@ -63,6 +64,15 @@ pub const LinkKind = enum {
     pub fn leaves(k: LinkKind) bool {
         return k == .file or k == .external;
     }
+};
+
+/// An image reference. Images in a paragraph on their own become an `.images` block;
+/// elsewhere they stay as their "[alt]" text.
+pub const Image = struct {
+    src: []const u8,
+    link: u32 = no_link, // enclosing link (clickable image), if any
+    src_link: u32 = no_link, // the image's own link to its file
+    alt: Span = .{}, // alt text (without the brackets)
 };
 
 pub const Link = struct {
@@ -140,6 +150,7 @@ pub const Doc = struct {
     blocks: std.ArrayList(Block) = .empty,
     cells: std.ArrayList(Cell) = .empty,
     links: std.ArrayList(Link) = .empty,
+    images: std.ArrayList(Image) = .empty,
 
     pub fn deinit(self: *Doc) void {
         var arena = self.arena; // Doc itself lives in the arena
@@ -153,6 +164,9 @@ pub const Doc = struct {
     }
     pub fn cellsOf(self: *const Doc, s: Span) []const Cell {
         return self.cells.items[s.start..][0..s.len];
+    }
+    pub fn imagesOf(self: *const Doc, s: Span) []const Image {
+        return self.images.items[s.start..][0..s.len];
     }
 
     /// Link index at an absolute text position within the given run span.
@@ -313,6 +327,8 @@ const Open = struct {
     run_start: u32,
     implicit: bool = false, // paragraph opened for bare text in a tight list item
     html: bool = false,
+    img_start: u32 = 0,
+    img_only: bool = true, // nothing but images (and whitespace) so far
 };
 
 const Builder = struct {
@@ -351,6 +367,7 @@ const Builder = struct {
     link: u32 = no_link,
     link_stack: [16]u32 = undefined,
     nlink: u8 = 0,
+    cur_img: u32 = no_link,
 
     // HTML tag stripping state
     in_tag: bool = false,
@@ -524,6 +541,7 @@ const Builder = struct {
             .level = level,
             .text_start = b.textLen(),
             .run_start = @intCast(b.doc.runs.items.len),
+            .img_start = @intCast(b.doc.images.items.len),
         };
         b.run_floor = b.open.?.run_start;
     }
@@ -571,7 +589,10 @@ const Builder = struct {
         for (b.doc.runs.items[o.run_start..]) |*r| {
             if (r.start >= end) r.len = 0 else if (r.start + r.len > end) r.len = end - r.start;
         }
-        var blk = b.newBlock(o.kind);
+        const nimg: u32 = @as(u32, @intCast(b.doc.images.items.len)) - o.img_start;
+        const images_only = o.kind == .paragraph and !o.html and nimg > 0 and o.img_only;
+        var blk = b.newBlock(if (images_only) .images else o.kind);
+        if (images_only) blk.images = .{ .start = o.img_start, .len = nimg };
         blk.level = o.level;
         blk.text = .{ .start = o.text_start, .len = end - o.text_start };
         blk.runs = .{ .start = o.run_start, .len = @as(u32, @intCast(b.doc.runs.items.len)) - o.run_start };
@@ -632,9 +653,17 @@ const Builder = struct {
             },
             .img => {
                 const d: *const md.ImgDetail = @ptrCast(@alignCast(detail.?));
+                const outer = b.link;
                 try b.pushLink(d.src.slice(), false, false);
                 b.image += 1;
                 try b.appendStyled("[");
+                b.cur_img = @intCast(b.doc.images.items.len);
+                try b.doc.images.append(b.gpa, .{
+                    .src = b.doc.links.items[b.link].target,
+                    .link = outer,
+                    .src_link = b.link,
+                    .alt = .{ .start = b.textLen() },
+                });
             },
             else => {},
         }
@@ -662,6 +691,11 @@ const Builder = struct {
                 b.popLink();
             },
             .img => {
+                if (b.cur_img != no_link) {
+                    const img = &b.doc.images.items[b.cur_img];
+                    img.alt.len = b.textLen() - img.alt.start;
+                    b.cur_img = no_link;
+                }
                 try b.appendStyled("]");
                 b.image -|= 1;
                 b.popLink();
@@ -718,6 +752,15 @@ const Builder = struct {
 
     fn addRun(b: *Builder, start: u32, len: u32) !void {
         if (len == 0) return;
+        // Any visible text outside images (decorations aside) means this isn't an image-only paragraph.
+        if (b.image == 0 and b.icon == 0) if (b.open) |*o| if (o.img_only) {
+            for (b.doc.text.items[start..][0..len]) |c| {
+                if (c != ' ' and c != 0x09 and c != 0x2028) {
+                    o.img_only = false;
+                    break;
+                }
+            }
+        };
         const st = b.style();
         const runs = &b.doc.runs;
         if (runs.items.len > b.run_floor) {
@@ -1024,4 +1067,35 @@ test "handbook sample: 140 headings, every anchor resolves except the deliberate
         try std.testing.expectEqual(!std.mem.eql(u8, l.target, "#no-such-recipe"), found);
     }
     try std.testing.expectEqual(@as(usize, 9), anchors);
+}
+
+test "image-only paragraphs become image blocks" {
+    const src =
+        \\![cake](pictures/cake.jpg)
+        \\
+        \\![one](a.png) ![two](b.png)
+        \\
+        \\[![thumb](t.png)](https://example.org/full)
+        \\
+        \\Text with ![inline](i.png) image.
+        \\
+    ;
+    const d = try parse(std.testing.allocator, src, .github);
+    defer d.deinit();
+    const blocks = d.blocks.items;
+    try std.testing.expectEqual(@as(usize, 4), blocks.len);
+    try std.testing.expectEqual(Kind.images, blocks[0].kind);
+    try std.testing.expectEqual(@as(u32, 1), blocks[0].images.len);
+    const cake = d.imagesOf(blocks[0].images)[0];
+    try std.testing.expectEqualStrings("pictures/cake.jpg", cake.src);
+    try std.testing.expectEqual(no_link, cake.link);
+    try std.testing.expectEqual(@as(usize, 4), d.slice(cake.alt).len); // "cake"
+    try std.testing.expectEqual(Kind.images, blocks[1].kind);
+    try std.testing.expectEqual(@as(u32, 2), blocks[1].images.len);
+    // Clickable image: still an image block (the link's arrow doesn't count as text).
+    try std.testing.expectEqual(Kind.images, blocks[2].kind);
+    const thumb = d.imagesOf(blocks[2].images)[0];
+    try std.testing.expectEqualStrings("https://example.org/full", d.links.items[thumb.link].target);
+    // Inline image among text stays a paragraph.
+    try std.testing.expectEqual(Kind.paragraph, blocks[3].kind);
 }

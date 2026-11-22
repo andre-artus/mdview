@@ -51,6 +51,14 @@ pub const HwndRenderTargetProperties = extern struct {
     size: SizeU,
     present_options: u32 = 0,
 };
+pub const BitmapProperties = extern struct {
+    format: u32 = 87, // DXGI_FORMAT_B8G8R8A8_UNORM
+    alpha_mode: u32 = 1, // D2D1_ALPHA_MODE_PREMULTIPLIED
+    dpi_x: f32 = 96,
+    dpi_y: f32 = 96,
+};
+pub const Bitmap = extern struct { vtbl: *const IUnknownVtbl };
+pub const BITMAP_INTERPOLATION_LINEAR = 1;
 pub const DRAW_TEXT_OPTIONS_CLIP = 0x2;
 pub const DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT = 0x4;
 pub const ANTIALIAS_MODE_ALIASED = 1;
@@ -80,7 +88,9 @@ pub const SolidColorBrush = extern struct {
 pub const HwndRenderTarget = extern struct {
     vtbl: *const extern struct {
         unk: IUnknownVtbl,
-        _p3: [5]Pad, // 3..7
+        _p3: Pad, // 3 GetFactory
+        CreateBitmap: *const fn (Self, SizeU, ?*const anyopaque, u32, *const BitmapProperties, *?*Bitmap) callconv(.winapi) HRESULT, // 4
+        _p5: [3]Pad, // 5..7
         CreateSolidColorBrush: *const fn (Self, *const ColorF, ?*const anyopaque, *?*SolidColorBrush) callconv(.winapi) HRESULT, // 8
         _p9: [6]Pad, // 9..14
         DrawLine: *const fn (Self, Point2F, Point2F, *SolidColorBrush, f32, ?*anyopaque) callconv(.winapi) void, // 15
@@ -88,7 +98,9 @@ pub const HwndRenderTarget = extern struct {
         FillRectangle: *const fn (Self, *const RectF, *SolidColorBrush) callconv(.winapi) void, // 17
         DrawRoundedRectangle: *const fn (Self, *const RoundedRect, *SolidColorBrush, f32, ?*anyopaque) callconv(.winapi) void, // 18
         FillRoundedRectangle: *const fn (Self, *const RoundedRect, *SolidColorBrush) callconv(.winapi) void, // 19
-        _p20: [8]Pad, // 20..27
+        _p20: [6]Pad, // 20..25
+        DrawBitmap: *const fn (Self, *Bitmap, ?*const RectF, f32, u32, ?*const RectF) callconv(.winapi) void, // 26
+        _p27: Pad, // 27 DrawText
         DrawTextLayout: *const fn (Self, Point2F, *TextLayout, *SolidColorBrush, u32) callconv(.winapi) void, // 28
         _p29: Pad, // 29
         SetTransform: *const fn (Self, *const Matrix3x2F) callconv(.winapi) void, // 30
@@ -104,6 +116,15 @@ pub const HwndRenderTarget = extern struct {
         Resize: *const fn (Self, *const SizeU) callconv(.winapi) HRESULT, // 58
     },
 
+    /// Bitmap from premultiplied BGRA pixels (rows of `width * 4` bytes).
+    pub fn createBitmap(self: *HwndRenderTarget, width: u32, height: u32, pixels: []const u8) ?*Bitmap {
+        var out: ?*Bitmap = null;
+        _ = self.vtbl.CreateBitmap(self, .{ .width = width, .height = height }, pixels.ptr, width * 4, &.{}, &out);
+        return out;
+    }
+    pub fn drawBitmap(self: *HwndRenderTarget, b: *Bitmap, dest: RectF) void {
+        self.vtbl.DrawBitmap(self, b, &dest, 1, BITMAP_INTERPOLATION_LINEAR, null);
+    }
     pub fn createBrush(self: *HwndRenderTarget, c: ColorF) ?*SolidColorBrush {
         var out: ?*SolidColorBrush = null;
         _ = self.vtbl.CreateSolidColorBrush(self, &c, null, &out);

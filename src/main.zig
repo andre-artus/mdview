@@ -8,6 +8,7 @@ const dm = @import("doc.zig");
 const view = @import("view.zig");
 const toolbar = @import("toolbar.zig");
 const tocm = @import("toc.zig");
+const images = @import("images.zig");
 const shell = @import("shell.zig");
 const L = w.L;
 
@@ -36,6 +37,7 @@ const App = struct {
     hover_link: ?u32 = null,
     tb: toolbar.Toolbar = .{},
     toc: tocm.Toc = .{},
+    imgs: images.Store = .{},
     toc_open: bool = false,
     mouse_x: f32 = 0, // last cursor position (client DIPs)
     mouse_y: f32 = 0,
@@ -146,6 +148,7 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
     });
     const hwnd = w.CreateWindowExW(0, class, L("mdview"), w.WS_OVERLAPPEDWINDOW | w.WS_VSCROLL, w.CW_USEDEFAULT, w.CW_USEDEFAULT, w.CW_USEDEFAULT, w.CW_USEDEFAULT, null, null, inst, null) orelse return 1;
     app.hwnd = hwnd;
+    app.imgs.setWindow(hwnd);
     app.dpi = @floatFromInt(w.GetDpiForWindow(hwnd));
     applyDarkTitle();
     w.DragAcceptFiles(hwnd, w.TRUE);
@@ -333,6 +336,10 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 }
             }
         },
+        images.WM_IMAGE => {
+            if (app.imgs.onDecoded(lp)) _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            return 0;
+        },
         w.WM_DESTROY => {
             w.PostQuitMessage(0);
             return 0;
@@ -404,6 +411,7 @@ fn ensureTarget() bool {
 fn discardTarget() void {
     app.v.release();
     releaseBanner();
+    app.imgs.releaseBitmaps();
     app.res.releaseBrushes();
     if (app.rt) |rt| d2d.release(rt);
     app.rt = null;
@@ -420,7 +428,8 @@ fn paint() void {
     rt.setTransform(.{});
     rt.clear(palette().get(.bg));
     if (app.doc) |d| {
-        app.v.paint(rt, &app.res, d, tocW(), app.scroll, app.client_h);
+        app.imgs.realize(rt);
+        app.v.paint(rt, &app.res, d, &app.imgs, tocW(), app.scroll, app.client_h);
         paintBanner(rt);
         if (app.toc_open) {
             app.toc.clampScroll(panelH());
@@ -498,7 +507,7 @@ fn relayout() void {
     const old_h = app.v.height;
     const t0 = qpc();
     buildBanner();
-    app.v.build(&app.res, d, contentW(), chromeH());
+    app.v.build(&app.res, d, &app.imgs, contentW(), chromeH());
     app.layout_ms = msSince(t0);
     app.laid_w = contentW();
     // Keep roughly the same place when the width (and so the height) changes.
@@ -606,6 +615,7 @@ fn loadFile(path: []const u16, keep_scroll: bool) bool {
     app.path_len = path.len;
     app.file_time = lastWriteTime(app.path[0..path.len :0]);
     checkLinks(d);
+    app.imgs.sync(d, resolveImage);
     app.toc.build(gpa, app.res.dw, d);
     if (!keep_scroll) app.toc.scroll = 0;
     if (!keep_scroll) app.scroll = 0;
@@ -753,7 +763,7 @@ fn linkAtCursor(lp: w.LPARAM) ?u32 {
     const x = @as(f32, @floatFromInt(w.xParam(lp))) * scale - tocW();
     const cy = @as(f32, @floatFromInt(w.yParam(lp))) * scale;
     if (cy < chromeH() or x < 0) return null; // over the toolbar / warning bar / TOC
-    return app.v.linkAt(d, x, cy + app.scroll);
+    return app.v.linkAt(d, &app.imgs, x, cy + app.scroll);
 }
 
 fn followLink(index: u32) void {
@@ -789,6 +799,10 @@ fn followLink(index: u32) void {
             }
         },
     }
+}
+
+fn resolveImage(src: []const u8, buf: *[w.MAX_PATH_W]u16) ?[:0]const u16 {
+    return resolveLocal(.{ .target = src }, buf);
 }
 
 fn fragmentOf(target: []const u8) []const u8 {

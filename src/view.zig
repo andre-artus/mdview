@@ -5,6 +5,7 @@ const std = @import("std");
 const d2d = @import("d2d.zig");
 const theme = @import("theme.zig");
 const dm = @import("doc.zig");
+const images = @import("images.zig");
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
 const TextLayout = d2d.TextLayout;
@@ -87,6 +88,16 @@ const Table = struct {
     cells: []?*TextLayout, // parallel to the doc's cells
 };
 
+/// One image in an image block, positioned relative to its block.
+const ImgBox = struct {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    img: u32, // index into doc.images
+    alt: ?*TextLayout = null, // fallback text when the image can't be shown
+};
+
 const Item = struct {
     x: f32 = 0,
     y: f32 = 0,
@@ -97,6 +108,7 @@ const Item = struct {
     text: ?*TextLayout = null,
     marker: ?*TextLayout = null,
     table: ?*Table = null,
+    boxes: []ImgBox = &.{},
 };
 
 pub const View = struct {
@@ -111,6 +123,7 @@ pub const View = struct {
             if (it.text) |t| d2d.release(t);
             if (it.marker) |m| d2d.release(m);
             if (it.table) |t| for (t.cells) |c| if (c) |l| d2d.release(l);
+            for (it.boxes) |bx| if (bx.alt) |l| d2d.release(l);
         }
         v.items = &.{};
         v.height = 0;
@@ -118,7 +131,7 @@ pub const View = struct {
     }
 
     /// `top`: space reserved above the document (e.g. for the warning bar).
-    pub fn build(v: *View, res: *Res, doc: *const dm.Doc, width: f32, top: f32) void {
+    pub fn build(v: *View, res: *Res, doc: *const dm.Doc, imgs: *const images.Store, width: f32, top: f32) void {
         v.release();
         const a = v.arena.allocator();
         const blocks = doc.blocks.items;
@@ -158,6 +171,7 @@ pub const View = struct {
                 },
                 .hr => it.h = 2,
                 .table => layoutTable(res, doc, b, it, a),
+                .images => layoutImages(res, doc, imgs, b, it, a),
             }
             if (it.text) |t| {
                 it.h = t.metrics().height;
@@ -191,10 +205,21 @@ pub const View = struct {
     }
 
     /// Link index under a document-space point.
-    pub fn linkAt(v: *const View, doc: *const dm.Doc, x: f32, y: f32) ?u32 {
+    pub fn linkAt(v: *const View, doc: *const dm.Doc, imgs: *const images.Store, x: f32, y: f32) ?u32 {
         const i = v.itemAt(y) orelse return null;
         const it = v.items[i];
         const b = doc.blocks.items[i];
+        if (b.kind == .images) {
+            for (it.boxes) |bx| {
+                if (x < it.x + bx.x or x >= it.x + bx.x + bx.w or y < it.y + bx.y or y >= it.y + bx.y + bx.h) continue;
+                const img = doc.images.items[bx.img];
+                if (img.link != dm.no_link) return img.link; // clickable image
+                // A remote or missing image's box links to its source (the pill says why).
+                const st = imgs.look(bx.img).state;
+                return if ((st == .remote or st == .missing) and img.src_link != dm.no_link) img.src_link else null;
+            }
+            return null;
+        }
         if (it.table) |t| {
             const lx = x - it.x;
             const ly = y - it.y;
@@ -214,7 +239,7 @@ pub const View = struct {
     }
 
     /// `x_off`: where the content area starts (right of the TOC panel, if open).
-    pub fn paint(v: *const View, rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, x_off: f32, scroll: f32, view_h: f32) void {
+    pub fn paint(v: *const View, rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, imgs: *const images.Store, x_off: f32, scroll: f32, view_h: f32) void {
         rt.setTransform(.translation(x_off, -scroll));
         const top = scroll - 8;
         const bottom = scroll + view_h + 8;
@@ -230,15 +255,18 @@ pub const View = struct {
         // Back up so quote bars spanning gaps still paint.
         lo -|= 1;
 
-        for (v.items[lo..], doc.blocks.items[lo..]) |it, b| {
+        for (v.items[lo..], doc.blocks.items[lo..], lo..) |it, b, i| {
             if (it.y > bottom) break;
 
-            // Blockquote bars: span the gap above so consecutive quoted blocks join up.
+            // Blockquote bars: span the gap above when the previous block is quoted at this
+            // level too, so consecutive quoted blocks join up (but the quote's first block doesn't
+            // reach into the gap before it).
+            const prev_quote = if (i > 0) doc.blocks.items[i - 1].quote else 0;
             var q: u8 = 0;
             while (q < b.quote) : (q += 1) {
                 const bx = v.left + @as(f32, @floatFromInt(q)) * theme.quote_indent * res.zoom + 2;
-                const gap = gapBefore(b, s);
-                rt.fillRect(.{ .left = bx, .top = it.y - gap, .right = bx + 3, .bottom = it.y + it.h }, res.brush(.quote_bar));
+                const bar_top = if (q < prev_quote) it.y - gapBefore(b, s) else it.y;
+                rt.fillRect(.{ .left = bx, .top = bar_top, .right = bx + 3, .bottom = it.y + it.h }, res.brush(.quote_bar));
             }
 
             if (it.marker) |m| rt.drawText(it.x - theme.indent * res.zoom, it.y + markerShift(b, it, res), m, res.brush(.muted));
@@ -262,6 +290,7 @@ pub const View = struct {
                     rt.drawText(it.tx, it.ty, t, res.brush(fg));
                 },
                 .table => if (it.table) |t| paintTable(rt, res, doc, b, it, t),
+                .images => paintImages(rt, res, imgs, it),
             }
         }
         rt.setTransform(.{});
@@ -434,4 +463,99 @@ fn layoutTable(res: *Res, doc: *const dm.Doc, b: dm.Block, it: *Item, a: std.mem
 
     it.table = t;
     it.h = t.row_y[nrows];
+}
+
+const img_gap: f32 = 8;
+const alt_pad: f32 = 10;
+
+/// Flows the images of an image block left to right, wrapping into rows. Images are shown
+/// at their natural size (1 px = 1 DIP, times zoom), scaled down to fit the width.
+fn layoutImages(res: *Res, doc: *const dm.Doc, imgs: *const images.Store, b: dm.Block, it: *Item, a: std.mem.Allocator) void {
+    const boxes = a.alloc(ImgBox, b.images.len) catch return;
+    var x: f32 = 0;
+    var y: f32 = 0;
+    var row_h: f32 = 0;
+    for (boxes, 0..) |*bx, k| {
+        const idx: u32 = b.images.start + @as(u32, @intCast(k));
+        const look = imgs.look(idx);
+        var bw: f32 = 0;
+        var bh: f32 = 0;
+        bx.* = .{ .x = 0, .y = 0, .w = 0, .h = 0, .img = idx };
+        if ((look.state == .pending or look.state == .ready) and look.w > 0 and look.h > 0) {
+            bw = look.w * res.zoom;
+            bh = look.h * res.zoom;
+            if (bw > it.w) {
+                bh *= it.w / bw;
+                bw = it.w;
+            }
+        } else {
+            bx.alt = makeAltText(res, doc, doc.images.items[idx], look.state, @min(it.w, 420) - 2 * alt_pad);
+            if (bx.alt) |l| {
+                const m = l.metrics();
+                bw = m.width + 2 * alt_pad;
+                bh = m.height + 2 * alt_pad;
+            }
+        }
+        if (x > 0 and x + bw > it.w) {
+            x = 0;
+            y += row_h + img_gap;
+            row_h = 0;
+        }
+        bx.x = x;
+        bx.y = y;
+        bx.w = @round(bw);
+        bx.h = @round(bh);
+        x += bx.w + img_gap;
+        row_h = @max(row_h, bx.h);
+    }
+    it.boxes = boxes;
+    it.h = y + row_h;
+}
+
+/// "alt text  —  why it isn't shown" (the file name stands in for an empty alt text).
+fn makeAltText(res: *Res, doc: *const dm.Doc, img: dm.Image, state: images.State, max_w: f32) ?*TextLayout {
+    const f = res.body orelse return null;
+    var buf: [600]u16 = undefined;
+    var n: usize = 0;
+    const alt = doc.slice(img.alt);
+    if (alt.len > 0) {
+        const take = @min(alt.len, 400);
+        @memcpy(buf[0..take], alt[0..take]);
+        n = take;
+    } else {
+        const base = img.src[if (std.mem.lastIndexOfAny(u8, img.src, "/\\")) |i| i + 1 else 0..];
+        for (base[0..@min(base.len, 200)]) |c| {
+            buf[n] = c; // non-ASCII file names show as Latin-1 here; good enough for a fallback
+            n += 1;
+        }
+    }
+    const note: []const u8 = switch (state) {
+        .missing => "image not found",
+        .remote => "remote image (not loaded)",
+        else => "can't display this image",
+    };
+    const sep = [_]u16{ ' ', ' ', 0x2014, ' ', ' ' };
+    @memcpy(buf[n..][0..sep.len], &sep);
+    n += sep.len;
+    for (note) |c| {
+        buf[n] = c;
+        n += 1;
+    }
+    return res.dw.createTextLayout(buf[0..n], f, @max(40, max_w));
+}
+
+fn paintImages(rt: *d2d.HwndRenderTarget, res: *const Res, imgs: *const images.Store, it: Item) void {
+    for (it.boxes) |bx| {
+        const r: d2d.RectF = .{ .left = it.x + bx.x, .top = it.y + bx.y, .right = it.x + bx.x + bx.w, .bottom = it.y + bx.y + bx.h };
+        const look = imgs.look(bx.img);
+        if (look.bitmap) |bm| {
+            rt.drawBitmap(bm, r);
+        } else if (bx.alt) |l| {
+            rt.fillRoundedRect(r, theme.radius, res.brush(.code_bg));
+            rt.drawRoundedRect(r, theme.radius, res.brush(.rule), 1);
+            rt.drawText(r.left + alt_pad, r.top + alt_pad, l, res.brush(if (look.state == .missing) .link_broken else .muted));
+        } else {
+            rt.fillRoundedRect(r, theme.radius, res.brush(.code_bg)); // still decoding
+        }
+    }
 }
