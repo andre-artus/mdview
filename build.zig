@@ -18,7 +18,7 @@ pub fn build(b: *std.Build) void {
         .files = &.{ "md4c.c", "entity.c" },
         .flags = &.{ "-std=c99", "-DMD4C_USE_UTF8" },
     });
-    for ([_][]const u8{ "user32", "kernel32", "gdi32", "d2d1", "dwrite", "shell32", "advapi32", "dwmapi", "ole32" }) |lib| {
+    for ([_][]const u8{ "user32", "kernel32", "gdi32", "d2d1", "dwrite", "shell32", "advapi32", "dwmapi", "ole32", "shlwapi" }) |lib| {
         mod.linkSystemLibrary(lib, .{});
     }
 
@@ -96,6 +96,14 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     }) });
     test_step.dependOn(&b.addRunArtifact(img_tests).step);
+    // Path helpers in files.zig.
+    const files_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/files.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(files_tests).step);
 }
 
 const microtex_sources = &[_][]const u8{

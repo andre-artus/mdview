@@ -8,6 +8,7 @@ const dm = @import("doc.zig");
 const view = @import("view.zig");
 const toolbar = @import("toolbar.zig");
 const tocm = @import("toc.zig");
+const filesm = @import("files.zig");
 const images = @import("images.zig");
 const math = @import("math.zig");
 const shell = @import("shell.zig");
@@ -64,6 +65,10 @@ const App = struct {
     match_current: ?usize = null,
     tb: toolbar.Toolbar = .{},
     toc: tocm.Toc = .{},
+    files: filesm.Files = .{},
+    side: Side = .contents, // the sidebar's tab
+    side_hover: ?Side = null, // tab under the mouse
+    tab_labels: [2]?*d2d.TextLayout = @splat(null),
     imgs: images.Store = .{},
     toc_open: bool = false,
     mouse_x: f32 = 0, // last cursor position (client DIPs)
@@ -113,6 +118,8 @@ fn mark(name: []const u8) void {
     nmarks += 1;
 }
 
+const Side = enum(u32) { contents, files };
+
 // ---------------------------------------------------------------- entry
 
 pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: c_int) c_int {
@@ -160,7 +167,9 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
     math.setup(app.d2f, dw.?, app.res.mono); // MicroTeX itself starts on the first formula
     app.tb.init(dw.?);
     app.toc.init(dw.?);
+    app.files.init(gpa, dw.?);
     app.toc_open = loadTocSetting();
+    app.side = loadSideSetting();
     app.pill_fmt = dw.?.createTextFormat(theme.body_font, d2d.FONT_WEIGHT_NORMAL, d2d.FONT_STYLE_NORMAL, 12.5);
     if (app.pill_fmt) |pf| pf.setWrapping(d2d.WORD_WRAPPING_NO_WRAP);
     app.dark = systemDark();
@@ -170,8 +179,13 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
     if (file_arg) |p| {
         var full: [w.MAX_PATH_W]u16 = undefined;
         const n = w.GetFullPathNameW(p, full.len, &full, null);
-        if (n > 0 and n < full.len) _ = loadFile(full[0..n], false);
+        if (n > 0 and n < full.len) {
+            if (isFolder(full[0..n :0])) openFolder(full[0..n]) else _ = loadFile(full[0..n], false);
+        }
         mark("file");
+    } else {
+        var last: [w.MAX_PATH_W]u16 = undefined;
+        if (loadLastFolder(&last)) |folder| openFolder(folder);
     }
 
     const class = L("mdview");
@@ -198,15 +212,29 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
     // Message loop that also wakes for file-change notifications (live reload).
     var msg: w.MSG = undefined;
     while (true) {
-        const handles = [1]w.HANDLE{app.watch orelse w.INVALID_HANDLE_VALUE};
-        const n: u32 = if (app.watch != null) 1 else 0;
+        // Live reload (the document's folder) and the Files list (the folder shown).
+        var handles: [2]w.HANDLE = undefined;
+        var n: u32 = 0;
+        var files_slot: ?u32 = null;
+        if (app.watch) |h| {
+            handles[n] = h;
+            n += 1;
+        }
+        if (app.files.watch) |h| {
+            files_slot = n;
+            handles[n] = h;
+            n += 1;
+        }
         const busy = idleWork();
         const r = w.MsgWaitForMultipleObjects(n, &handles, w.FALSE, if (busy) 0 else w.INFINITE, w.QS_ALLINPUT);
         if (busy and r == w.WAIT_TIMEOUT) {
             idleSlice();
             continue;
         }
-        if (n == 1 and r == w.WAIT_OBJECT_0) {
+        if (files_slot != null and r == w.WAIT_OBJECT_0 + files_slot.?) {
+            app.files.onChange();
+            _ = w.InvalidateRect(hwnd, null, w.FALSE);
+        } else if (app.watch != null and r == w.WAIT_OBJECT_0) {
             _ = w.FindNextChangeNotification(app.watch.?);
             _ = w.SetTimer(hwnd, TIMER_RELOAD, 120, null); // debounce editor save bursts
         }
@@ -273,9 +301,14 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             _ = w.ScreenToClient(hwnd, &pt);
             const px = @as(f32, @floatFromInt(pt.x)) * 96 / app.dpi;
             const py = @as(f32, @floatFromInt(pt.y)) * 96 / app.dpi;
-            if (px < tocW() and py >= chromeH()) {
-                app.toc.scroll -= delta / 120 * 3 * 20;
-                app.toc.clampScroll(panelH());
+            if (px < tocW() and py >= sideTop()) {
+                if (app.side == .files) {
+                    app.files.scroll -= delta / 120 * 3 * 26;
+                    app.files.clampScroll(sideH());
+                } else {
+                    app.toc.scroll -= delta / 120 * 3 * 20;
+                    app.toc.clampScroll(sideH());
+                }
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
             } else if (w.loword(wp) & w.MK_CONTROL != 0) {
                 zoom(if (delta > 0) 1.1 else 1.0 / 1.1);
@@ -294,6 +327,10 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
         w.WM_SYSKEYDOWN => {
             if (wp == w.VK_LEFT) return navigate(.back);
             if (wp == w.VK_RIGHT) return navigate(.forward);
+            if (wp == w.VK_UP and app.files.hasRoot()) {
+                filesClick(.up);
+                return 0;
+            }
         },
         w.WM_XBUTTONUP => {
             _ = navigate(if (w.hiword(wp) == 1) .back else .forward);
@@ -326,15 +363,20 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             }
             app.hover_text = inContent(p.x, p.y);
             setToolbarHover(toolbar.Toolbar.hit(p.x, p.y, toolbarEnabled()));
-            const th: ?usize = if (p.x < tocW() and p.y >= chromeH()) app.toc.hit(p.x, p.y - chromeH()) else null;
+            const in_side = p.x < tocW() and p.y >= sideTop();
+            const th: ?usize = if (in_side and app.side == .contents) app.toc.hit(p.x, p.y - sideTop()) else null;
+            const fh: ?filesm.Hit = if (in_side and app.side == .files) app.files.hit(p.x, p.y - sideTop()) else null;
+            const sh: ?Side = if (p.x < tocW() and p.y >= chromeH() and p.y < sideTop()) tabAt(p.x) else null;
             const link = linkAtCursor(lp);
-            const was_hand = app.hover_link != null or app.toc.hover != null;
-            if (th != app.toc.hover) {
+            const was_hand = handCursor();
+            if (th != app.toc.hover or !filesm.Hit.eql(fh, app.files.hover) or sh != app.side_hover) {
                 app.toc.hover = th;
+                app.files.hover = fh;
+                app.side_hover = sh;
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
             }
             if (link != app.hover_link) setHoverLink(link);
-            const hand = link != null or th != null;
+            const hand = handCursor();
             if (hand != was_hand) _ = w.SetCursor(w.LoadCursorW(null, cursorId()));
             return 0;
         },
@@ -346,8 +388,10 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             app.tracking_mouse = false;
             if (app.hdrag == null) app.v.bar_hover = null;
             setHoverLink(null);
-            if (app.toc.hover != null) {
+            if (app.toc.hover != null or app.files.hover != null or app.side_hover != null) {
                 app.toc.hover = null;
+                app.files.hover = null;
+                app.side_hover = null;
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
             }
             app.tb.pressed = null;
@@ -444,7 +488,11 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 return 0;
             }
             if (p.x < tocW() and p.y >= chromeH()) {
-                if (app.toc.hit(p.x, p.y - chromeH())) |i| jumpToBlock(app.toc.entries.items[i].block);
+                if (p.y < sideTop()) {
+                    if (tabAt(p.x)) |t| setSide(t);
+                } else if (app.side == .files) {
+                    if (app.files.hit(p.x, p.y - sideTop())) |h| filesClick(h);
+                } else if (app.toc.hit(p.x, p.y - sideTop())) |i| jumpToBlock(app.toc.entries.items[i].block);
                 return 0;
             }
             if (app.selecting) {
@@ -459,21 +507,26 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             const drop: w.HDROP = @ptrFromInt(wp);
             var buf: [w.MAX_PATH_W]u16 = undefined;
             var found: usize = 0;
+            var folder = false;
             const count = w.DragQueryFileW(drop, 0xFFFFFFFF, null, 0);
             var k: u32 = 0;
             while (k < count) : (k += 1) {
                 const n = w.DragQueryFileW(drop, k, &buf, buf.len);
-                if (n > 0 and n < buf.len and extIn(buf[0..n], &dm.markdown_exts)) {
+                if (n == 0 or n >= buf.len) continue;
+                folder = isFolder(buf[0..n :0]);
+                if (folder or extIn(buf[0..n], &dm.markdown_exts)) {
                     found = n;
                     break;
                 }
             }
             w.DragFinish(drop);
-            if (found > 0) {
+            if (folder) {
+                openFolder(buf[0..found]);
+            } else if (found > 0) {
                 pushHistory();
                 _ = loadFile(buf[0..found], false);
             } else {
-                showNotice("Not a Markdown file: mdview opens .md, .markdown, .mdown, .mkd, .mkdn, .mdwn, .mdx and .txt");
+                showNotice("Not a Markdown file: mdview opens folders and .md, .markdown, .mdown, .mkd, .mkdn, .mdwn, .mdx and .txt files");
             }
             return 0;
         },
@@ -630,17 +683,14 @@ fn paint() void {
             .current = if (app.find_open) app.match_current else null,
         }, tocW(), app.scroll, app.client_h);
         paintBanner(rt);
-        if (app.toc_open) {
-            app.toc.clampScroll(panelH());
-            _ = app.toc.track(&app.v, tocDocTop(), app.scroll, panelH());
-            app.toc.realize(app.res.dw, d, panelH());
-            app.toc.paint(rt, &app.res, chromeH(), panelH());
-        }
+    } else if (app.files.hasRoot() and app.error_msg == null) {
+        paintMessage(rt, "Pick a Markdown file from the list.");
     } else {
-        paintMessage(rt, app.error_msg orelse "Drop a Markdown file here.\n\nRun  mdview.exe --register  to add mdview to Explorer's \"Open with\" menu.");
+        paintMessage(rt, app.error_msg orelse "Drop a Markdown file or a folder here.\n\nRun  mdview.exe --register  to add mdview to Explorer's \"Open with\" menus.");
     }
+    if (tocW() > 0) paintSidebar(rt);
     paintFind(rt);
-    app.tb.paint(rt, &app.res, app.client_w, toolbarEnabled(), .init(.{ .toc = app.toc_open, .back = false, .forward = false }));
+    app.tb.paint(rt, &app.res, app.client_w, toolbarEnabled(), .init(.{ .toc = app.toc_open and tocW() > 0, .back = false, .forward = false }));
     paintPill(rt);
     const hr_end = rt.endDraw();
     paint_ms = msSince(t_paint);
@@ -663,7 +713,110 @@ fn paintMessage(rt: *d2d.HwndRenderTarget, msg: []const u8) void {
     const f = app.res.body orelse return;
     const lay = app.res.dw.createTextLayout(buf[0..@intCast(n)], f, @max(100, app.client_w - 2 * theme.margin)) orelse return;
     defer d2d.release(lay);
-    rt.drawText(theme.margin, toolbar.height + theme.margin, lay, app.res.brush(.muted));
+    rt.drawText(tocW() + theme.margin, toolbar.height + theme.margin, lay, app.res.brush(.muted));
+}
+
+// ---------------------------------------------------------------- sidebar
+
+const tab_h: f32 = 32;
+
+/// Top of the sidebar's panel (below the toolbar, the warning bar and the tabs).
+fn sideTop() f32 {
+    return chromeH() + tab_h;
+}
+
+fn sideH() f32 {
+    return @max(0, app.client_h - sideTop());
+}
+
+fn tabAt(x: f32) ?Side {
+    if (x < 0 or x >= tocm.width) return null;
+    return if (x < tocm.width / 2) .contents else .files;
+}
+
+fn handCursor() bool {
+    return app.hover_link != null or app.toc.hover != null or app.files.hover != null or app.side_hover != null;
+}
+
+fn setSide(t: Side) void {
+    if (app.side == t) return;
+    app.side = t;
+    saveSideSetting();
+    _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+}
+
+/// Tabs ("Contents | Files") and the current tab's panel.
+fn paintSidebar(rt: *d2d.HwndRenderTarget) void {
+    const res = &app.res;
+    const top = chromeH();
+    const wd = tocm.width;
+    rt.fillRect(.{ .left = 0, .top = top, .right = wd, .bottom = top + tab_h }, res.brush(.table_head));
+    rt.fillRect(.{ .left = wd - 1, .top = top, .right = wd, .bottom = top + tab_h }, res.brush(.rule));
+    rt.fillRect(.{ .left = 0, .top = top + tab_h - 1, .right = wd - 1, .bottom = top + tab_h }, res.brush(.rule));
+    for ([_]Side{ .contents, .files }, [_]*?*d2d.TextLayout{ &app.tab_labels[0], &app.tab_labels[1] }) |t, lab| {
+        const x0: f32 = if (t == .contents) 0 else wd / 2;
+        const active = app.side == t;
+        if (app.side_hover == t and !active) rt.fillRoundedRect(.{ .left = x0 + 4, .top = top + 4, .right = x0 + wd / 2 - 4, .bottom = top + tab_h - 5 }, 4, res.brush(.inline_bg));
+        if (active) rt.fillRect(.{ .left = x0 + 12, .top = top + tab_h - 3, .right = x0 + wd / 2 - 12, .bottom = top + tab_h - 1 }, res.brush(.link));
+        if (lab.* == null) if (app.toc.fmt) |f| {
+            lab.* = res.dw.createTextLayout(if (t == .contents) L("Contents") else L("Files"), f, wd / 2);
+            if (lab.*) |l| l.setAlignment(d2d.TEXT_ALIGNMENT_CENTER);
+        };
+        if (lab.*) |l| rt.drawText(x0, top + (tab_h - l.metrics().height) / 2 - 1, l, res.brush(if (active) .text else .muted));
+    }
+    switch (app.side) {
+        .contents => if (app.doc) |d| {
+            app.toc.clampScroll(sideH());
+            _ = app.toc.track(&app.v, tocDocTop(), app.scroll, sideH());
+            app.toc.realize(res.dw, d, sideH());
+            app.toc.paint(rt, res, sideTop(), sideH());
+        } else {
+            rt.fillRect(.{ .left = 0, .top = sideTop(), .right = wd, .bottom = app.client_h }, res.brush(.table_head));
+            rt.fillRect(.{ .left = wd - 1, .top = sideTop(), .right = wd, .bottom = app.client_h }, res.brush(.rule));
+        },
+        .files => app.files.paint(rt, res, sideTop(), wd, sideH(), app.path[0..app.path_len]),
+    }
+}
+
+/// A click in the Files tab: up a folder, into one, or open a file.
+fn filesClick(h: filesm.Hit) void {
+    switch (h) {
+        .up => app.files.up(),
+        .entry => |i| if (app.files.isDir(i)) app.files.enter(i) else {
+            var buf: [w.MAX_PATH_W]u16 = undefined;
+            const path = app.files.pathOf(i, &buf) orelse return;
+            if (!std.mem.eql(u16, path, app.path[0..app.path_len])) {
+                pushHistory();
+                _ = loadFile(path, false);
+            }
+        },
+    }
+    app.files.hover = null;
+    _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+}
+
+/// Opens a folder in the Files tab, and its README.md (or index.md) if it has one.
+fn openFolder(path: []const u16) void {
+    app.files.open(path);
+    app.files.ensureListed();
+    app.side = .files;
+    app.toc_open = true;
+    saveLastFolder(app.files.rootPath());
+    if (app.files.readme()) |i| {
+        var buf: [w.MAX_PATH_W]u16 = undefined;
+        if (app.files.pathOf(i, &buf)) |p| {
+            pushHistory();
+            _ = loadFile(p, false);
+        }
+    }
+    app.laid_w = -1;
+    updateTitle();
+    if (app.hwnd) |h| _ = w.InvalidateRect(h, null, w.FALSE);
+}
+
+fn isFolder(path: [:0]const u16) bool {
+    const a = w.GetFileAttributesW(path);
+    return a != w.INVALID_FILE_ATTRIBUTES and a & w.FILE_ATTRIBUTE_DIRECTORY != 0;
 }
 
 const banner_pad: f32 = 10;
@@ -835,6 +988,7 @@ fn loadFile(path: []const u16, keep_scroll: bool) bool {
     @memcpy(app.path[0 .. path.len + 1], pathz[0 .. path.len + 1]);
     app.path_len = path.len;
     app.file_time = lastWriteTime(app.path[0..path.len :0]);
+    app.files.showFileFolder(app.path[0..app.path_len]);
     checkLinks(d);
     app.imgs.sync(d, resolveImage);
     app.toc.build(gpa, d);
@@ -917,7 +1071,7 @@ fn toolbarEnabled() toolbar.Enabled {
 // ---------------------------------------------------------------- table of contents
 
 fn tocW() f32 {
-    return if (app.toc_open and app.doc != null) tocm.width else 0;
+    return if (app.toc_open and (app.doc != null or app.files.hasRoot())) tocm.width else 0;
 }
 
 /// Width of the document area (client width minus the TOC panel).
@@ -957,6 +1111,35 @@ fn loadTocSetting() bool {
     var v: u32 = 0;
     var size: u32 = 4;
     return w.RegGetValueW(w.HKEY_CURRENT_USER, settings_key, L("Toc"), w.RRF_RT_REG_DWORD, null, &v, &size) == 0 and v != 0;
+}
+
+fn loadSideSetting() Side {
+    var v: u32 = 0;
+    var size: u32 = 4;
+    if (w.RegGetValueW(w.HKEY_CURRENT_USER, settings_key, L("Sidebar"), w.RRF_RT_REG_DWORD, null, &v, &size) != 0) return .contents;
+    return if (v == 1) .files else .contents;
+}
+
+fn saveSideSetting() void {
+    const v: u32 = @intFromEnum(app.side);
+    _ = w.RegSetKeyValueW(w.HKEY_CURRENT_USER, settings_key, L("Sidebar"), w.REG_DWORD, &v, 4);
+}
+
+/// The folder opened last (if it still exists), for starting without a file.
+fn loadLastFolder(buf: *[w.MAX_PATH_W]u16) ?[]const u16 {
+    var size: u32 = buf.len * 2;
+    if (w.RegGetValueW(w.HKEY_CURRENT_USER, settings_key, L("LastFolder"), w.RRF_RT_REG_SZ, null, buf, &size) != 0) return null;
+    const n = std.mem.indexOfScalar(u16, buf, 0) orelse return null;
+    if (n == 0 or !isFolder(buf[0..n :0])) return null;
+    return buf[0..n];
+}
+
+fn saveLastFolder(path: []const u16) void {
+    var buf: [w.MAX_PATH_W]u16 = undefined;
+    if (path.len >= buf.len) return;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    _ = w.RegSetKeyValueW(w.HKEY_CURRENT_USER, settings_key, L("LastFolder"), w.REG_SZ, &buf, @intCast((path.len + 1) * 2));
 }
 
 fn saveTocSetting() void {
@@ -1083,6 +1266,21 @@ fn resolveLocal(link: dm.Link, full: *[w.MAX_PATH_W]u16) ?[:0]const u16 {
     const fl = w.GetFullPathNameW(joined[0..n :0], full.len, full, null);
     if (fl == 0 or fl >= full.len) return null;
     full[fl] = 0;
+    // A wiki link that isn't next to the document: a file of that name anywhere under the
+    // opened folder (like Obsidian's vault).
+    if (link.wiki and w.GetFileAttributesW(full[0..fl :0]) == w.INVALID_FILE_ATTRIBUTES) {
+        const name_start = (std.mem.lastIndexOfScalar(u16, full[0..fl], '\\') orelse 0) + 1;
+        var name: [512]u16 = undefined;
+        const nl = @min(fl - name_start, name.len);
+        @memcpy(name[0..nl], full[name_start..][0..nl]);
+        if (app.files.findByName(name[0..nl])) |found| {
+            if (found.len < full.len) {
+                @memcpy(full[0..found.len], found);
+                full[found.len] = 0;
+                return full[0..found.len :0];
+            }
+        }
+    }
     return full[0..fl :0];
 }
 
@@ -1304,8 +1502,9 @@ fn updateTitle() void {
     const hwnd = app.hwnd orelse return;
     var buf: [600]u16 = undefined;
     var n: usize = 0;
-    const name_start = if (std.mem.lastIndexOfScalar(u16, app.path[0..app.path_len], '\\')) |i| i + 1 else 0;
-    const name = app.path[name_start..app.path_len];
+    const shown = if (app.path_len > 0) app.path[0..app.path_len] else app.files.rootPath();
+    const name_start = if (std.mem.lastIndexOfScalar(u16, shown, '\\')) |i| i + 1 else 0;
+    const name = shown[name_start..];
     const take = @min(name.len, 300);
     @memcpy(buf[0..take], name[0..take]);
     n = take;
@@ -1387,7 +1586,7 @@ fn inContent(x: f32, y: f32) bool {
 }
 
 fn cursorId() usize {
-    if (app.hover_link != null or app.toc.hover != null) return w.IDC_HAND;
+    if (handCursor()) return w.IDC_HAND;
     return if (app.hover_text) w.IDC_IBEAM else w.IDC_ARROW;
 }
 

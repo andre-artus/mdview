@@ -23,7 +23,8 @@ Requires Zig 0.17.1. md4c is fetched by the build (see `build.zig.zon`); MicroTe
 
 ```powershell
 mdview.exe file.md
-mdview.exe --register      # add to Explorer's "Open with" (per user, no admin)
+mdview.exe folder          # browse a folder (no argument: the last folder opened)
+mdview.exe --register      # add to Explorer's "Open with", and "Open in mdview" for folders (per user, no admin)
 mdview.exe --unregister
 mdview.exe --trace file.md # per-phase startup timings + paint time in the title bar
 mdview.exe --software file.md # D2D's software rasterizer instead of the GPU
@@ -36,7 +37,8 @@ mdview.exe --light file.md # or --dark: ignore the Windows light/dark setting
 | Ctrl + wheel, Ctrl +/−/0 | Zoom |
 | Alt+← / Alt+→, Backspace, mouse back/forward | History |
 | F5 | Reload (also automatic when the file changes on disk) |
-| Ctrl+B, toolbar button | Table of contents (remembered between runs) |
+| Ctrl+B, toolbar button | Sidebar: Contents or Files tab (remembered between runs) |
+| Alt+↑ | Files: up a folder |
 | Drag, double-click (word), triple-click (paragraph), Shift+click | Select text |
 | Ctrl+A, Ctrl+C | Select all, copy (plain text; tables tab-separated, formulas as LaTeX) |
 | Ctrl+F, Enter / Shift+Enter, F3 / Shift+F3 | Find (all matches highlighted), next / previous |
@@ -79,6 +81,13 @@ wrapping). Code, tables and display formulas wider than the column scroll sidewa
 swipe, Shift + mouse wheel, or the thin bar along the block's bottom edge (drag it, or click either side of the
 thumb to page). Find scrolls a match into view sideways too.
 
+Folders: `mdview <folder>`, a dropped folder, or "Open in mdview" on a folder in Explorer opens it in the sidebar's
+Files tab, along with its `README.md` (or `index.md`) if it has one. The tab shows one folder at a time: an Up button
+and the path from the opened folder, then subfolders, then Markdown files, in Explorer's order (hidden and dot
+entries skipped), updating as files come and go. Going up past the opened folder opens its parent. A single file
+shows its own folder. Wiki links that aren't next to the document are found by name anywhere under the opened
+folder (like an Obsidian vault). Started without arguments, mdview reopens the last folder.
+
 Footnotes (md4c has none, so they're handled before parsing): references (`text[^1]`, `[^note]`, Pandoc's inline
 `^[text]`) become small superscript numbers, numbered in order of first use. Definitions (`[^note]: text`, with
 indented continuation paragraphs, lists and code) are collected at the end, after a rule, as a numbered list.
@@ -94,7 +103,8 @@ Hovering a number previews the note; clicking jumps to it, and its ↩ jumps bac
 | `src/images.zig`, `src/wic.zig`, `cpp/svg_shim.cpp` | Image cache, background decoding (WIC; lunasvg for SVG), EXIF orientation |
 | `src/math.zig`, `cpp/math_shim.cpp` | LaTeX math: MicroTeX glue, drawing-command compiler, inline objects |
 | `src/callout.zig` | Callout boxes: colours (incl. xcolor expressions), drawing |
-| `src/toc.zig` | Table of contents sidebar: headings, current-section highlight |
+| `src/toc.zig` | Contents tab: headings, current-section highlight |
+| `src/files.zig` | Files tab: folder listing, navigation, live updates; wiki-link index |
 | `src/toolbar.zig` | Back/forward toolbar drawn with Direct2D (Segoe MDL2 icons) |
 | `src/theme.zig` | Colours (light/dark follows Windows) and typography |
 | `src/d2d.zig`, `src/win32.zig`, `src/md4c.zig` | Hand-written bindings: only what's used |
@@ -120,8 +130,5 @@ Hovering a number previews the note; clicking jumps to it, and its ↩ jumps bac
 
 ## Next
 
-- [ ] Folder view: `mdview <folder>`, a dropped folder, or "Open in mdview" on a folder in Explorer. The sidebar gets a
-  Files | Contents switch; Files shows one folder at a time (breadcrumb / up), folders first then Markdown files
-  (natural sort, hidden folders skipped), updating live. Opens `README.md` / `index.md` if present. The opened folder
-  is the root for wiki links (found anywhere under it) and future cross-file search.
-  Extras: type-to-filter, full-text search across the folder, remember the last folder, a most-recently-used list.
+- [ ] Folder view extras: type-to-filter in the Files tab, full-text search across the folder, a most-recently-used
+  list of folders and files.

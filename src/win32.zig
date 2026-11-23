@@ -222,6 +222,31 @@ pub const OPEN_EXISTING = 3;
 pub const FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000;
 pub const INVALID_HANDLE_VALUE: HANDLE = @ptrFromInt(~@as(usize, 0));
 pub const FILE_NOTIFY_CHANGE_FILE_NAME = 0x1;
+pub const FILE_NOTIFY_CHANGE_DIR_NAME = 0x2;
+pub const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+pub const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+pub const WIN32_FIND_DATAW = extern struct {
+    dwFileAttributes: u32,
+    ftCreationTime: FILETIME,
+    ftLastAccessTime: FILETIME,
+    ftLastWriteTime: FILETIME,
+    nFileSizeHigh: u32,
+    nFileSizeLow: u32,
+    dwReserved0: u32,
+    dwReserved1: u32,
+    cFileName: [260]u16,
+    cAlternateFileName: [14]u16,
+};
+pub const FindExInfoBasic = 1;
+pub const FindExSearchNameMatch = 0;
+pub const FIND_FIRST_EX_LARGE_FETCH = 0x2;
+pub extern "kernel32" fn FindFirstFileExW(WSTR, i32, *WIN32_FIND_DATAW, i32, ?*anyopaque, u32) callconv(.winapi) HANDLE;
+pub extern "kernel32" fn FindNextFileW(HANDLE, *WIN32_FIND_DATAW) callconv(.winapi) BOOL;
+pub extern "kernel32" fn FindClose(HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
+/// Explorer's file name order ("file2" before "file10", case-insensitive).
+pub extern "shlwapi" fn StrCmpLogicalW([*:0]const u16, [*:0]const u16) callconv(.winapi) c_int;
 pub const FILE_NOTIFY_CHANGE_SIZE = 0x8;
 pub const FILE_NOTIFY_CHANGE_LAST_WRITE = 0x10;
 pub const CP_UTF8 = 65001;
@@ -240,6 +265,7 @@ pub const REG_NONE = 0;
 pub const REG_SZ = 1;
 pub const REG_DWORD = 4;
 pub const RRF_RT_REG_DWORD = 0x10;
+pub const RRF_RT_REG_SZ = 0x2;
 pub extern "advapi32" fn RegGetValueW(HKEY, ?WSTR, ?WSTR, u32, ?*u32, ?*anyopaque, ?*u32) callconv(.winapi) i32;
 pub extern "advapi32" fn RegSetKeyValueW(HKEY, ?WSTR, ?WSTR, u32, ?*const anyopaque, u32) callconv(.winapi) i32;
 pub extern "advapi32" fn RegDeleteTreeW(HKEY, ?WSTR) callconv(.winapi) i32;
