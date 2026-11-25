@@ -8,7 +8,7 @@ This document is the starting brief: what the library is for, how it's built, wh
 and how we decide that it renders correctly. It shares a repository and foundation modules with the math
 typesetter ([graphics-repository.md](graphics-repository.md)), and can be used on its own.
 
-The project name is still open; `svg` below is a placeholder.
+The library is the `svg` module of the **qwire** repository.
 
 ## 1. Why
 
@@ -410,15 +410,15 @@ mdview keeps lunasvg until the new library is ready. Integration:
 
 ## 15. Open questions
 
-1. **Name** of the library.
-2. **`color-scheme: normal`**: follow the spec (light) only, or offer a host option to treat it as "follow the
+1. **`color-scheme: normal`**: follow the spec (light) only, or offer a host option to treat it as "follow the
    host" for SVGs we can't edit? Given the source-first principle, probably spec only: the fix is one
    `color-scheme` declaration in the SVG.
-3. **Command list vs cached bitmap** in mdview: which by default, and where the complexity threshold sits.
+2. **Command list vs cached bitmap** in mdview: which by default, and where the complexity threshold sits.
    Needs measuring on real files.
-4. **Minimum Windows 10 version**: some interfaces need a given update (for example newer DirectWrite and
+3. **Minimum Windows 10 version**: some interfaces need a given update (for example newer DirectWrite and
    Direct2D interface versions). Fix a minimum build (1809? 21H2?) and check each interface against it.
-5. **Licence** for the new project (MIT matches mdview's dependencies).
-6. **Zig version**: 0.17.x like mdview, moving together.
-Decided: the SVG and math libraries share one repository, each usable on its own; see
+4. **Licence** for the new project (MIT matches mdview's dependencies).
+5. **Zig version**: 0.17.x like mdview, moving together.
+
+Decided: the SVG and math libraries share one repository, qwire, each usable on its own; see
 [graphics-repository.md](graphics-repository.md) for the modules, layout and shared tooling.

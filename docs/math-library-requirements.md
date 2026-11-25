@@ -6,7 +6,7 @@ using the OpenType MATH fonts installed in Windows. It lives in the same reposit
 foundation modules ([graphics-repository.md](graphics-repository.md)), but can be used on its own. When it's
 ready it replaces MicroTeX in mdview.
 
-The project name is still open; `math` below is a placeholder.
+The typesetter is the `math` module of the **qwire** repository.
 
 ## 1. Why
 
@@ -230,7 +230,6 @@ The same workflow as the SVG library (§12 there), sharing the tooling:
    list of our own?
 3. **Theme-aware colours**: should `\color{red}` in dark mode be a brighter red (via the stylesheet), or always
    xcolor's red?
-4. **Name(s).**
 
-Decided: the math and SVG libraries share one repository, each usable on its own; see
+Decided: the math and SVG libraries share one repository, qwire, each usable on its own; see
 [graphics-repository.md](graphics-repository.md).

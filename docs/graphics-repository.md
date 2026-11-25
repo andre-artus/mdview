@@ -1,7 +1,7 @@
-# One repository for the SVG and math libraries
+# qwire: one repository for the SVG and math libraries
 
 The SVG renderer ([svg-library-requirements.md](svg-library-requirements.md)) and the math typesetter
-([math-library-requirements.md](math-library-requirements.md)) live in one repository, because most of their
+([math-library-requirements.md](math-library-requirements.md)) live in one repository, **qwire** (a misspelt *quire*: a gathering of manuscript pages), because most of their
 foundations are the same. Each is still usable on its own: an app can depend on just the SVG module, just the
 math module, or both, and gets only what that module needs.
 
@@ -47,9 +47,9 @@ mdview will for document styling). An app adds the repository as a `build.zig.zo
 uses:
 
 ```zig
-const gfx = b.dependency("<name>", .{ .target = target, .optimize = optimize });
-exe.root_module.addImport("svg", gfx.module("svg"));
-exe.root_module.addImport("math", gfx.module("math"));
+const qwire = b.dependency("qwire", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("svg", qwire.module("svg"));
+exe.root_module.addImport("math", qwire.module("math"));
 ```
 
 Zig compiles only what's referenced, so an app using only `math` doesn't carry the SVG code.
@@ -59,7 +59,7 @@ Zig compiles only what's referenced, so an app using only `math` doesn't carry t
 | Tool | What |
 |---|---|
 | `zig build test` | Unit tests of every module, plus the approved-baseline regression for both libraries. |
-| CLI | `<name> svg in.svg out.png --width 800 --dark` and `<name> math "\frac{a}{b}" out.png --font "Cambria Math"`, for debugging and the test runner. |
+| CLI | `qwire svg in.svg out.png --width 800 --dark` and `qwire math "\frac{a}{b}" out.png --font "Cambria Math"`, for debugging and the test runner. |
 | Reference capture | A separate explicit step: Chrome (headless) for SVG and for KaTeX/MathJax maths, resvg, XeLaTeX/LuaLaTeX if installed. |
 | Review page | One HTML page per run for both libraries: our render, the references, the difference, the diagnostics; the owner marks correct / wrong / reference wrong; approved images become baselines. |
 | Fuzzing | Targets for the CSS parser, SVG attribute parsers, path data, the math lexer and parser. |
@@ -89,17 +89,15 @@ docs/         the requirements documents, principles, fonts
 
 1. **Shared skeleton**: repository, `win` bindings for a first set of interfaces, `diag`, `draw` with WARP
    output, CLI, test runner and review page. The workflow comes first, so everything after is measured.
-2. **Math RichEdit spike** (math requirements §3), in parallel with the next steps; it decides how `math` is
-   built.
-3. **`css`**: needed by `svg` early, and by mdview's styling.
-4. Then the two tracks, in whichever order the owner prefers:
-   - SVG: paths and paint → text → servers and groups → tier 1 → into mdview.
-   - Math: MATH table and glyph assembly → parser and layout → tier 1 → into mdview.
-5. mdview adopts each library when it passes its switch-over criteria, then uses `css` for project stylesheets.
+2. **`css`**: needed by `svg` early, and by mdview's styling.
+3. **SVG first** (decided): paths and paint → text → servers and groups → tier 1 → into mdview, replacing
+   lunasvg.
+4. **Math**: the RichEdit spike (math requirements §3) decides how `math` is built; then MATH table and glyph
+   assembly → parser and layout → tier 1 → into mdview, replacing MicroTeX. The spike can run any time before.
+5. mdview uses `css` for project stylesheets once it's in place.
 
 ## Open questions
 
-1. **Name** of the repository (and whether the modules keep plain names `svg`, `math`).
-2. **Which track first**: SVG (dark-mode diagrams are the trigger) or math (removes the embedded font and most
-   of the C++)?
-3. **Licence**: MIT, like mdview's dependencies.
+1. **Licence**: MIT, like mdview's dependencies.
+
+Decided: the repository is **qwire**, its modules keep plain names (`svg`, `math`, `css`, ...); SVG first.
