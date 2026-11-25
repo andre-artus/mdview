@@ -191,6 +191,13 @@ pub extern "kernel32" fn CreateFileW(WSTR, access: u32, share: u32, sa: ?*anyopa
 pub extern "kernel32" fn ReadFile(HANDLE, [*]u8, u32, ?*u32, ?*anyopaque) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetFileSizeEx(HANDLE, *i64) callconv(.winapi) BOOL;
 pub extern "kernel32" fn CloseHandle(HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetStdHandle(u32) callconv(.winapi) ?HANDLE;
+pub extern "kernel32" fn WriteFile(HANDLE, [*]const u8, u32, ?*u32, ?*anyopaque) callconv(.winapi) BOOL;
+pub extern "kernel32" fn AttachConsole(u32) callconv(.winapi) BOOL;
+pub extern "kernel32" fn WriteConsoleW(HANDLE, [*]const u16, u32, ?*u32, ?*anyopaque) callconv(.winapi) BOOL;
+pub const STD_OUTPUT_HANDLE: u32 = @bitCast(@as(i32, -11));
+pub const ATTACH_PARENT_PROCESS: u32 = @bitCast(@as(i32, -1));
+pub const GENERIC_WRITE = 0x40000000;
 pub extern "kernel32" fn GetFileAttributesW(WSTR) callconv(.winapi) u32;
 pub const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF;
 pub extern "kernel32" fn GetFileAttributesExW(WSTR, i32, *WIN32_FILE_ATTRIBUTE_DATA) callconv(.winapi) BOOL;

@@ -29,6 +29,7 @@ mdview.exe --unregister
 mdview.exe --trace file.md # per-phase startup timings + paint time in the title bar
 mdview.exe --software file.md # D2D's software rasterizer instead of the GPU
 mdview.exe --light file.md # or --dark: ignore the Windows light/dark setting
+mdview.exe --help          # or -h, /?: this list (in the console it was started from, else a message box)
 ```
 
 | Key | Action |

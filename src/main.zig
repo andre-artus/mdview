@@ -122,6 +122,51 @@ const Side = enum(u32) { contents, files };
 
 // ---------------------------------------------------------------- entry
 
+const usage_text = blk: {
+    const lines = [_][]const u8{
+        "mdview: a Markdown viewer",
+        "",
+        "Usage: mdview [options] [file.md | folder]",
+        "",
+        "  A folder opens in the sidebar's Files tab, with its README.md if it has one.",
+        "  With no file or folder, mdview reopens the last folder.",
+        "",
+        "Options:",
+        "  --register      Add mdview to Explorer's \"Open with\" for Markdown files,",
+        "                  and \"Open in mdview\" for folders (per user, no admin)",
+        "  --unregister    Remove those entries",
+        "  --light         Light colours, whatever the Windows setting",
+        "  --dark          Dark colours, whatever the Windows setting",
+        "  --software      Draw with Direct2D's software rasterizer instead of the GPU",
+        "  --trace         Startup timings and paint time in the title bar",
+        "  -h, --help      Show this help",
+    };
+    var s: []const u8 = "";
+    for (lines) |l| s = s ++ l ++ "\r\n";
+    break :blk s;
+};
+
+/// Prints the usage text: to redirected output (`mdview --help | more`), else to the console
+/// mdview was started from (a GUI app has none of its own), else in a message box.
+fn showUsage() u8 {
+    @setEvalBranchQuota(40000);
+    if (w.GetStdHandle(w.STD_OUTPUT_HANDLE)) |out| if (out != w.INVALID_HANDLE_VALUE) {
+        if (w.WriteFile(out, usage_text.ptr, usage_text.len, null, null) != 0) return 0;
+    };
+    if (w.AttachConsole(w.ATTACH_PARENT_PROCESS) != 0) {
+        const con = w.CreateFileW(L("CONOUT$"), w.GENERIC_WRITE, w.FILE_SHARE_WRITE, null, w.OPEN_EXISTING, 0, null);
+        if (con != w.INVALID_HANDLE_VALUE) {
+            // The shell has already printed its prompt (it doesn't wait for GUI apps): start below it.
+            const text = L("\r\n" ++ usage_text);
+            _ = w.WriteConsoleW(con, text.ptr, text.len, null, null);
+            _ = w.CloseHandle(con);
+            return 0;
+        }
+    }
+    _ = w.MessageBoxW(null, L(usage_text), L("mdview"), w.MB_OK | w.MB_ICONINFORMATION);
+    return 0;
+}
+
 pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: c_int) c_int {
     _ = prev;
     _ = cmdline;
@@ -131,6 +176,7 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
     var file_arg: ?[*:0]const u16 = null;
     for (argv[1..@intCast(argc)]) |arg| {
         const a = std.mem.span(arg);
+        for ([_][]const u16{ L("-h"), L("--help"), L("-?"), L("/?") }) |h| if (std.mem.eql(u16, a, h)) return showUsage();
         if (std.mem.eql(u16, a, L("--register"))) return shell.register();
         if (std.mem.eql(u16, a, L("--unregister"))) return shell.unregister();
         if (std.mem.eql(u16, a, L("--light")) or std.mem.eql(u16, a, L("--dark"))) {
