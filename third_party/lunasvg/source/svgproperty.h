@@ -54,6 +54,7 @@ enum class PropertyID : uint8_t {
     Opacity,
     Orient,
     Overflow,
+    Paint_Order,
     PatternContentUnits,
     PatternTransform,
     PatternUnits,
@@ -95,6 +96,18 @@ enum class PropertyID : uint8_t {
     Y1,
     Y2
 };
+
+// mdview addition: paint-order. Three 2-bit layers, the first painted in the low bits.
+enum class PaintLayer : uint8_t {
+    Fill,
+    Stroke,
+    Markers
+};
+
+using PaintOrder = uint8_t;
+constexpr PaintOrder kNormalPaintOrder = 0 | (1 << 2) | (2 << 4); // fill, stroke, markers
+
+inline PaintLayer paintLayer(PaintOrder order, int i) { return static_cast<PaintLayer>((order >> (2 * i)) & 3); }
 
 PropertyID propertyid(const std::string_view& name);
 PropertyID csspropertyid(const std::string_view& name);

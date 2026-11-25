@@ -52,6 +52,7 @@ private:
     Path m_path;
     Rect m_fillBoundingBox;
     StrokeData m_strokeData;
+    PaintOrder m_paint_order = kNormalPaintOrder;
 
     SVGPaintServer m_fill;
     SVGPaintServer m_stroke;

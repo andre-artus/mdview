@@ -394,6 +394,51 @@ static LineCap parseLineCap(const std::string_view& input)
     return parseEnumValue(input, entries, LineCap::Butt);
 }
 
+// "normal", or some of fill / stroke / markers in painting order; unlisted ones follow in normal order.
+static PaintOrder parsePaintOrder(std::string_view input)
+{
+    static const SVGEnumerationEntry<PaintLayer> entries[] = {
+        {PaintLayer::Fill, "fill"},
+        {PaintLayer::Stroke, "stroke"},
+        {PaintLayer::Markers, "markers"}
+    };
+
+    if(input == "normal")
+        return kNormalPaintOrder;
+    PaintOrder order = 0;
+    int count = 0;
+    unsigned seen = 0;
+    while(!input.empty()) {
+        auto end = input.find_first_of(" \t\r\n");
+        auto word = input.substr(0, end);
+        input.remove_prefix(end == std::string_view::npos ? input.size() : end);
+        stripLeadingSpaces(input);
+        bool found = false;
+        for(const auto& entry : entries) {
+            if(word == entry.second) {
+                auto bit = 1u << static_cast<unsigned>(entry.first);
+                if(seen & bit)
+                    return kNormalPaintOrder;
+                seen |= bit;
+                order |= static_cast<PaintOrder>(static_cast<unsigned>(entry.first) << (2 * count++));
+                found = true;
+            }
+        }
+
+        if(!found || count > 3) {
+            return kNormalPaintOrder;
+        }
+    }
+
+    for(unsigned layer = 0; layer < 3; ++layer) {
+        if(!(seen & (1u << layer))) {
+            order |= static_cast<PaintOrder>(layer << (2 * count++));
+        }
+    }
+
+    return order;
+}
+
 static LineJoin parseLineJoin(const std::string_view& input)
 {
     static const SVGEnumerationEntry<LineJoin> entries[] = {
@@ -422,6 +467,7 @@ SVGLayoutState::SVGLayoutState(const SVGLayoutState& parent, const SVGElement* e
     , m_stroke_dasharray(parent.stroke_dasharray())
     , m_stroke_linecap(parent.stroke_linecap())
     , m_stroke_linejoin(parent.stroke_linejoin())
+    , m_paint_order(parent.paint_order())
     , m_fill_rule(parent.fill_rule())
     , m_clip_rule(parent.clip_rule())
     , m_font_weight(parent.font_weight())
@@ -499,6 +545,9 @@ SVGLayoutState::SVGLayoutState(const SVGLayoutState& parent, const SVGElement* e
             break;
         case PropertyID::Stroke_Linejoin:
             m_stroke_linejoin = parseLineJoin(input);
+            break;
+        case PropertyID::Paint_Order:
+            m_paint_order = parsePaintOrder(input);
             break;
         case PropertyID::Fill_Rule:
             m_fill_rule = parseFillRule(input);

@@ -36,6 +36,7 @@ public:
 
     LineCap stroke_linecap() const { return m_stroke_linecap; }
     LineJoin stroke_linejoin() const { return m_stroke_linejoin; }
+    PaintOrder paint_order() const { return m_paint_order; }
 
     FillRule fill_rule() const { return m_fill_rule; }
     FillRule clip_rule() const { return m_clip_rule; }
@@ -94,6 +95,7 @@ private:
 
     LineCap m_stroke_linecap = LineCap::Butt;
     LineJoin m_stroke_linejoin = LineJoin::Miter;
+    PaintOrder m_paint_order = kNormalPaintOrder;
 
     FillRule m_fill_rule = FillRule::NonZero;
     FillRule m_clip_rule = FillRule::NonZero;

@@ -48,6 +48,7 @@ void SVGGeometryElement::layoutElement(const SVGLayoutState& state)
     m_fill = getPaintServer(state.fill(), state.fill_opacity());
     m_stroke = getPaintServer(state.stroke(), state.stroke_opacity());
     m_strokeData = getStrokeData(state);
+    m_paint_order = state.paint_order();
     SVGGraphicsElement::layoutElement(state);
 
     m_path.reset();
@@ -149,14 +150,21 @@ void SVGGeometryElement::render(SVGRenderState& state) const
         newState->setColor(Color::White);
         newState->fillPath(m_path, m_clip_rule, newState.currentTransform());
     } else {
-        if(m_fill.applyPaint(newState))
-            newState->fillPath(m_path, m_fill_rule, newState.currentTransform());
-        if(m_stroke.applyPaint(newState)) {
-            newState->strokePath(m_path, m_strokeData, newState.currentTransform());
-        }
-
-        for(const auto& markerPosition : m_markerPositions) {
-            markerPosition.renderMarker(newState, m_strokeData.lineWidth());
+        for(int i = 0; i < 3; ++i) {
+            switch(paintLayer(m_paint_order, i)) {
+            case PaintLayer::Fill:
+                if(m_fill.applyPaint(newState))
+                    newState->fillPath(m_path, m_fill_rule, newState.currentTransform());
+                break;
+            case PaintLayer::Stroke:
+                if(m_stroke.applyPaint(newState))
+                    newState->strokePath(m_path, m_strokeData, newState.currentTransform());
+                break;
+            case PaintLayer::Markers:
+                for(const auto& markerPosition : m_markerPositions)
+                    markerPosition.renderMarker(newState, m_strokeData.lineWidth());
+                break;
+            }
         }
     }
 

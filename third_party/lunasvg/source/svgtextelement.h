@@ -90,6 +90,7 @@ public:
     bool isUprightTextOrientation() const { return m_text_orientation == TextOrientation::Upright; }
 
     float stroke_width() const { return m_stroke_width; }
+    PaintOrder paint_order() const { return m_paint_order; }
     float letter_spacing() const { return m_letter_spacing; }
     float word_spacing() const { return m_word_spacing; }
     float baseline_offset() const { return m_baseline_offset; }
@@ -117,6 +118,7 @@ private:
     SVGPaintServer m_stroke;
 
     float m_stroke_width = 1.f;
+    PaintOrder m_paint_order = kNormalPaintOrder;
     float m_letter_spacing = 0.f;
     float m_word_spacing = 0.f;
     float m_baseline_offset = 0.f;

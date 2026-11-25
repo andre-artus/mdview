@@ -481,11 +481,62 @@ float Font::xHeight() const
     return extents.h;
 }
 
+// mdview addition: per-character font fallback. Characters the chosen face has no glyph for
+// (subscript digits in Arial, say) are drawn with the first system font below that has one,
+// as browsers do, instead of as .notdef boxes.
+static plutovg_font_face_t* faceFor(plutovg_font_face_t* primary, char32_t cp)
+{
+    if(cp < 0x80 || plutovg_font_face_has_glyph(primary, cp))
+        return primary;
+    static const std::vector<FontFace> fallbacks = [] {
+        static const char* const families[] = {
+            "Segoe UI", "Segoe UI Symbol", "Cambria Math", "Arial Unicode MS", "Segoe UI Historic",
+            "Nirmala UI", "Microsoft YaHei", "Yu Gothic", "Malgun Gothic", "Ebrima", "Segoe UI Emoji"
+        };
+        std::vector<FontFace> faces;
+        for(auto family : families) {
+            auto face = fontFaceCache()->getFontFace(family, false, false);
+            if(!face.isNull())
+                faces.push_back(std::move(face));
+        }
+        return faces;
+    }();
+    for(const auto& face : fallbacks) {
+        if(plutovg_font_face_has_glyph(face.get(), cp))
+            return face.get();
+    }
+    return primary;
+}
+
+// Calls f(run, face) for each stretch of text drawn with one face.
+template<typename F>
+static void forEachRun(plutovg_font_face_t* primary, const std::u32string_view& text, F f)
+{
+    size_t start = 0;
+    plutovg_font_face_t* current = primary;
+    for(size_t i = 0; i < text.length(); ++i) {
+        auto face = faceFor(primary, text[i]);
+        if(face != current) {
+            if(i > start)
+                f(text.substr(start, i - start), current);
+            start = i;
+            current = face;
+        }
+    }
+    if(text.length() > start) {
+        f(text.substr(start), current);
+    }
+}
+
 float Font::measureText(const std::u32string_view& text) const
 {
-    if(m_size > 0.f && !m_face.isNull())
-        return plutovg_font_face_text_extents(m_face.get(), m_size, text.data(), text.length(), PLUTOVG_TEXT_ENCODING_UTF32, nullptr);
-    return 0;
+    float width = 0;
+    if(m_size > 0.f && !m_face.isNull()) {
+        forEachRun(m_face.get(), text, [&](const std::u32string_view& run, plutovg_font_face_t* face) {
+            width += plutovg_font_face_text_extents(face, m_size, run.data(), run.length(), PLUTOVG_TEXT_ENCODING_UTF32, nullptr);
+        });
+    }
+    return width;
 }
 
 std::shared_ptr<Canvas> Canvas::create(const Bitmap& bitmap)
@@ -564,8 +615,11 @@ void Canvas::fillText(const std::u32string_view& text, const Font& font, const P
     plutovg_canvas_transform(m_canvas, &transform.matrix());
     plutovg_canvas_set_fill_rule(m_canvas, PLUTOVG_FILL_RULE_NON_ZERO);
     plutovg_canvas_set_operator(m_canvas, PLUTOVG_OPERATOR_SRC_OVER);
-    plutovg_canvas_set_font(m_canvas, font.face().get(), font.size());
-    plutovg_canvas_fill_text(m_canvas, text.data(), text.length(), PLUTOVG_TEXT_ENCODING_UTF32, origin.x, origin.y);
+    float x = origin.x;
+    forEachRun(font.face().get(), text, [&](const std::u32string_view& run, plutovg_font_face_t* face) {
+        plutovg_canvas_set_font(m_canvas, face, font.size());
+        x += plutovg_canvas_fill_text(m_canvas, run.data(), run.length(), PLUTOVG_TEXT_ENCODING_UTF32, x, origin.y);
+    });
 }
 
 void Canvas::strokeText(const std::u32string_view& text, float strokeWidth, const Font& font, const Point& origin, const Transform& transform)
@@ -579,8 +633,11 @@ void Canvas::strokeText(const std::u32string_view& text, float strokeWidth, cons
     plutovg_canvas_set_dash_offset(m_canvas, 0.f);
     plutovg_canvas_set_dash_array(m_canvas, nullptr, 0);
     plutovg_canvas_set_operator(m_canvas, PLUTOVG_OPERATOR_SRC_OVER);
-    plutovg_canvas_set_font(m_canvas, font.face().get(), font.size());
-    plutovg_canvas_stroke_text(m_canvas, text.data(), text.length(), PLUTOVG_TEXT_ENCODING_UTF32, origin.x, origin.y);
+    float x = origin.x;
+    forEachRun(font.face().get(), text, [&](const std::u32string_view& run, plutovg_font_face_t* face) {
+        plutovg_canvas_set_font(m_canvas, face, font.size());
+        x += plutovg_canvas_stroke_text(m_canvas, run.data(), run.length(), PLUTOVG_TEXT_ENCODING_UTF32, x, origin.y);
+    });
 }
 
 void Canvas::clipPath(const Path& path, FillRule clipRule, const Transform& transform)

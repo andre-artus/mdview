@@ -854,6 +854,11 @@ PLUTOVG_API void plutovg_font_face_get_metrics(const plutovg_font_face_t* face, 
 PLUTOVG_API void plutovg_font_face_get_glyph_metrics(plutovg_font_face_t* face, float size, plutovg_codepoint_t codepoint, float* advance_width, float* left_side_bearing, plutovg_rect_t* extents);
 
 /**
+ * @brief Whether the face has a glyph for a code point (mdview addition, for font fallback).
+ */
+PLUTOVG_API int plutovg_font_face_has_glyph(plutovg_font_face_t* face, plutovg_codepoint_t codepoint);
+
+/**
  * @brief Retrieves the path of a glyph and its advance width.
  *
  * @param face A pointer to a `plutovg_font_face_t` object.

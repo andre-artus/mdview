@@ -59,7 +59,8 @@ plus SVG)
 shows them at natural size, scaled down to fit and laid out side by side. Phone photos are rotated per their EXIF tag.
 Sizes are read when the document loads; pixels are decoded on a background thread (downscaled to at most 2048 px),
 and kept across live reloads. SVG is rendered by lunasvg on the same thread at the on-screen size (re-rendered
-on zoom or DPI changes): text with system fonts, CSS stylesheets, masks, patterns, markers; no filters. Missing and remote images show their alt text in a box. Images inside text (icons, badges, in table cells
+on zoom or DPI changes): text with system fonts (characters a font lacks, such as subscript digits in Arial, fall
+back to Segoe UI, Cambria Math and others), CSS stylesheets, masks, patterns, markers, `paint-order` (text halos); no filters. Missing and remote images show their alt text in a box. Images inside text (icons, badges, in table cells
 and headings) sit on the baseline at their natural size; a picture inside a link follows that link.
 
 Math: `$...$` inline (sits in the text; lines with tall formulas grow), `$$...$$` on its own line and ```` ```math ````
