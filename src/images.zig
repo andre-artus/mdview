@@ -157,10 +157,8 @@ pub const Store = struct {
         };
         s.next_id +%= 1;
         if (exists and isSvg(path)) {
-            // SVG: size from the root element now; qwire renders it on the worker thread.
-            if (readFile(path)) |bytes| {
-                defer gpa.free(bytes);
-                const sz = svgSize(bytes);
+            // SVG: probe root element size from the file header now; qwire renders on the worker thread.
+            if (probeSvgSize(path)) |sz| {
                 e.info = .{ .w = sz[0], .h = sz[1], .orient = 1 };
                 e.svg = true;
                 e.state = .pending;
@@ -423,6 +421,36 @@ fn isSvg(path: []const u16) bool {
     const want = [_]u16{ '.', 's', 'v', 'g' };
     for (ext, want) |c, x| if ((if (c >= 'A' and c <= 'Z') c + 32 else c) != x) return false;
     return true;
+}
+
+/// Reads just the first 4 KB of an SVG to probe its root `<svg>` dimensions without
+/// reading multi-megabyte embedded images or paths on the UI thread; falls back to the
+/// full file if `<svg ...>` extends past 4 KB (e.g. long XML comments or DOCTYPE).
+fn probeSvgSize(path: [:0]const u16) ?[2]u32 {
+    const h = w.CreateFileW(path, w.GENERIC_READ, w.FILE_SHARE_READ | w.FILE_SHARE_WRITE | w.FILE_SHARE_DELETE, null, w.OPEN_EXISTING, 0, null);
+    if (h == w.INVALID_HANDLE_VALUE) return null;
+    var head: [4096]u8 = undefined;
+    var got: u32 = 0;
+    const ok = w.ReadFile(h, &head, head.len, &got, null) != 0 and got > 0;
+    _ = w.CloseHandle(h);
+    if (!ok) return null;
+    const slice = head[0..got];
+    if (got < head.len or hasClosedSvgStartTag(slice)) return svgSize(slice);
+    const full = readFile(path) orelse return null;
+    defer gpa.free(full);
+    return svgSize(full);
+}
+
+fn hasClosedSvgStartTag(bytes: []const u8) bool {
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, bytes, i, "<svg")) |at| {
+        const after = if (at + 4 < bytes.len) bytes[at + 4] else 0;
+        if (after == ' ' or after == '\t' or after == '\r' or after == '\n' or after == '>') {
+            return std.mem.indexOfScalarPos(u8, bytes, at, '>') != null;
+        }
+        i = at + 4;
+    }
+    return false;
 }
 
 fn readFile(path: [:0]const u16) ?[]u8 {

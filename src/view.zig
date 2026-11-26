@@ -729,8 +729,8 @@ pub const View = struct {
     /// `x_off`: where the content area starts (right of the TOC panel, if open).
     pub fn paint(v: *const View, rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, imgs: *const images.Store, hl: Highlights, x_off: f32, scroll: f32, view_h: f32) void {
         rt.setTransform(.translation(x_off, -scroll));
-        math.paint_ctx = .{ .rt = rt, .brush = res.scratch.?, .fg = res.palette.get(.text) };
-        defer math.paint_ctx = null;
+        math.beginPaint(rt, res.scratch.?, res.palette.get(.text));
+        defer math.endPaint();
         img_paint = .{ .rt = rt, .res = res, .imgs = imgs };
         defer img_paint = null;
         const top = scroll - 8;

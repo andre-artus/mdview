@@ -201,8 +201,9 @@ fn deviceContext(rt: *d2d.HwndRenderTarget) ?*qwin.d2d.DeviceContext {
 /// Draws `f` with its top-left corner at the origin of `base` (a full render-target
 /// transform). `fg` is the colour for default-coloured parts.
 pub fn draw(f: *Formula, rt: *d2d.HwndRenderTarget, base: d2d.Matrix3x2F, _: *d2d.SolidColorBrush, fg: d2d.ColorF) void {
-    const dc = deviceContext(rt) orelse return;
-    defer qwin.release(dc);
+    const cached_dc: ?*qwin.d2d.DeviceContext = if (paint_ctx) |c| (if (c.rt == rt) c.dc else null) else null;
+    const dc = cached_dc orelse (deviceContext(rt) orelse return);
+    defer if (cached_dc == null) qwin.release(dc);
 
     const qfg: qdraw.Color = .{ .r = fg.r, .g = fg.g, .b = fg.b, .a = fg.a };
     if (!std.meta.eql(f.last_fg, qfg)) {
@@ -220,8 +221,22 @@ pub fn draw(f: *Formula, rt: *d2d.HwndRenderTarget, base: d2d.Matrix3x2F, _: *d2
 }
 
 /// What inline formulas draw with; set before painting text that may contain them.
-pub const PaintContext = struct { rt: *d2d.HwndRenderTarget, brush: *d2d.SolidColorBrush, fg: d2d.ColorF };
+pub const PaintContext = struct {
+    rt: *d2d.HwndRenderTarget,
+    dc: ?*qwin.d2d.DeviceContext = null,
+    brush: *d2d.SolidColorBrush,
+    fg: d2d.ColorF,
+};
 pub var paint_ctx: ?PaintContext = null;
+
+pub fn beginPaint(rt: *d2d.HwndRenderTarget, brush: *d2d.SolidColorBrush, fg: d2d.ColorF) void {
+    paint_ctx = .{ .rt = rt, .dc = deviceContext(rt), .brush = brush, .fg = fg };
+}
+
+pub fn endPaint() void {
+    if (paint_ctx) |c| if (c.dc) |dc| qwin.release(dc);
+    paint_ctx = null;
+}
 
 // ---------------------------------------------------------------- IDWriteInlineObject
 
