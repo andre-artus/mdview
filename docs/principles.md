@@ -33,10 +33,10 @@ An audit of current behaviour against the policy:
 | File isn't UTF-8 | Warning bar; bad bytes shown as U+FFFD | ✓ the model |
 | Broken link (missing file or heading) | Red and underlined, does nothing | ✓ visible; also list in the warnings |
 | Missing or remote image | Alt text in a box | ✓ visible; also list in the warnings with the path |
-| Formula qwire can't typeset | Source shown in red | ✓ visible; surface qwire's diagnostics in the warning bar |
+| Formula qwire can't typeset | Source shown in red + warning bar with cause & click-to-jump | ✓ |
 | Unsupported raw LaTeX environment, `tikzpicture` | Source shown / "not shown" note | ✓ visible; add a warning |
-| SVG text with a character the font lacks | **Silent in mdview**: qwire emits a `font_substitution` diagnostic | ✗ wire qwire's diagnostics into the warning bar |
-| Unsupported SVG feature | **Silent in mdview**: qwire emits a diagnostic | ✗ wire qwire's diagnostics into the warning bar |
+| SVG text with a character the font lacks | Warning bar with file, line/col, font, glyph, substitute & click-to-jump | ✓ |
+| Unsupported SVG feature | Warning bar with file, line/col, diagnostic & click-to-jump | ✓ |
 | Body text character Segoe UI lacks | **Silent**: DirectWrite's system fallback | Decide: warn only when a font the document *asked for* (stylesheet, front matter) lacks it or isn't installed; system fallback for the default font is normal Windows behaviour. |
 | Monospace font | First installed of JetBrains Mono, Fira Code, Cascadia Mono, Consolas | ✓ a preference list, not a fallback; becomes configurable in the stylesheet. A font the stylesheet names that isn't installed is warned. |
 | Front matter (`---` YAML) | Stripped, ignored | Becomes meaningful (§4); unknown keys are ignored (they're for other tools), malformed front matter is warned. |

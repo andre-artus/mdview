@@ -11,6 +11,7 @@ const tocm = @import("toc.zig");
 const filesm = @import("files.zig");
 const images = @import("images.zig");
 const math = @import("math.zig");
+const warnings = @import("warnings.zig");
 const shell = @import("shell.zig");
 const L = w.L;
 
@@ -97,10 +98,18 @@ const App = struct {
     layout_ms: f64 = 0,
     error_msg: ?[]const u8 = null,
 
-    // "Not UTF-8" warning bar (the file is shown anyway; bad bytes render as U+FFFD).
+    // Warning bar (UTF-8 + qwire math and SVG diagnostics).
     bad_utf8: ?dm.Utf8Error = null,
+    warns: warnings.List = .init(gpa),
+    warns_sig: u64 = 0,
     banner: ?*d2d.TextLayout = null,
+    banner_toggle: ?*d2d.TextLayout = null,
+    banner_rows: std.ArrayList(?*d2d.TextLayout) = .empty,
     banner_h: f32 = 0,
+    banner_open: bool = false,
+    banner_hover: ?i32 = null, // -1: header bar, >= 0: row index in expanded drawer
+    banner_scroll: f32 = 0,
+    banner_content_h: f32 = 0,
 };
 var app: App = .{};
 
@@ -348,7 +357,10 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             _ = w.ScreenToClient(hwnd, &pt);
             const px = @as(f32, @floatFromInt(pt.x)) * 96 / app.dpi;
             const py = @as(f32, @floatFromInt(pt.y)) * 96 / app.dpi;
-            if (px < tocW() and py >= sideTop()) {
+            if (app.banner_open and py >= chromeH() and py < chromeH() + bannerDrawerH()) {
+                app.banner_scroll = std.math.clamp(app.banner_scroll - delta / 120 * 3 * banner_row_h, 0, @max(0, app.banner_content_h + 10 - bannerDrawerH()));
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            } else if (px < tocW() and py >= sideTop()) {
                 if (app.side == .files) {
                     app.files.scroll -= delta / 120 * 3 * 26;
                     app.files.clampScroll(sideH());
@@ -408,9 +420,14 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 if (outside) _ = w.SetTimer(hwnd, TIMER_AUTOSCROLL, 30, null) else _ = w.KillTimer(hwnd, TIMER_AUTOSCROLL);
                 return 0;
             }
+            const bn = bannerHit(p.x, p.y);
+            if (bn != app.banner_hover) {
+                app.banner_hover = bn;
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            }
             app.hover_text = inContent(p.x, p.y);
             setToolbarHover(toolbar.Toolbar.hit(p.x, p.y, toolbarEnabled()));
-            const in_side = p.x < tocW() and p.y >= sideTop();
+            const in_side = bn == null and p.x < tocW() and p.y >= sideTop();
             const th: ?usize = if (in_side and app.side == .contents) app.toc.hit(p.x, p.y - sideTop()) else null;
             const fh: ?filesm.Hit = if (in_side and app.side == .files) app.files.hit(p.x, p.y - sideTop()) else null;
             const sh: ?Side = if (p.x < tocW() and p.y >= chromeH() and p.y < sideTop()) tabAt(p.x) else null;
@@ -443,6 +460,10 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             }
             app.tb.pressed = null;
             setToolbarHover(null);
+            if (app.banner_hover != null) {
+                app.banner_hover = null;
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            }
             return 0;
         },
         w.WM_LBUTTONDOWN => {
@@ -451,6 +472,15 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 app.tb.pressed = b;
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
                 return 0;
+            }
+            if (bannerHit(p.x, p.y)) |hit| {
+                onBannerClick(hit);
+                return 0;
+            }
+            if (app.banner_open) {
+                app.banner_open = false;
+                app.banner_hover = null;
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
             }
             if (barAtClient(p.x, p.y)) |i| {
                 const it = app.v.items[i];
@@ -624,7 +654,10 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             return @bitCast(@intFromPtr(app.find_brush));
         },
         images.WM_IMAGE => {
-            if (app.imgs.onDecoded(lp)) _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            if (app.imgs.onDecoded(lp)) {
+                refreshWarnings(false);
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            }
             return 0;
         },
         w.WM_DESTROY => {
@@ -669,8 +702,12 @@ fn onKey(vk: u32) bool {
             _ = loadFile(app.path[0..app.path_len], true);
         },
         w.VK_F3 => if (app.find_open and app.find_len > 0) findStep(if (w.GetKeyState(w.VK_SHIFT) < 0) -1 else 1) else openFind(),
-        // Esc: close the find box, else clear the selection, else close the window.
-        w.VK_ESCAPE => if (app.find_open) closeFind() else if (app.sel_a != app.sel_b) setSelection(0, 0) else {
+        // Esc: close find box, else close warnings drawer, else clear selection, else close window.
+        w.VK_ESCAPE => if (app.find_open) closeFind() else if (app.banner_open) {
+            app.banner_open = false;
+            app.banner_hover = null;
+            _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+        } else if (app.sel_a != app.sel_b) setSelection(0, 0) else {
             _ = w.DestroyWindow(app.hwnd.?);
         },
         else => return false,
@@ -730,13 +767,13 @@ fn paint() void {
             .matches = if (app.find_open) app.matches.items else &.{},
             .current = if (app.find_open) app.match_current else null,
         }, tocW(), app.scroll, app.client_h);
-        paintBanner(rt);
     } else if (app.files.hasRoot() and app.error_msg == null) {
         paintMessage(rt, "Pick a Markdown file from the list.");
     } else {
         paintMessage(rt, app.error_msg orelse "Drop a Markdown file or a folder here.\n\nRun  mdview.exe --register  to add mdview to Explorer's \"Open with\" menus.");
     }
     if (tocW() > 0) paintSidebar(rt);
+    if (app.doc != null) paintBanner(rt);
     paintFind(rt);
     app.tb.paint(rt, &app.res, app.client_w, toolbarEnabled(), .init(.{ .toc = app.toc_open and tocW() > 0, .back = false, .forward = false }));
     paintPill(rt);
@@ -783,7 +820,12 @@ fn tabAt(x: f32) ?Side {
 }
 
 fn handCursor() bool {
-    return app.hover_link != null or app.toc.hover != null or app.files.hover != null or app.side_hover != null;
+    const banner_hand = if (app.banner_hover) |h|
+        (h == -1 and (app.warns.items.items.len > 1 or (app.warns.items.items.len == 1 and app.warns.items.items[0].block != null))) or
+            (h >= 0 and @as(usize, @intCast(h)) < app.warns.items.items.len and app.warns.items.items[@intCast(h)].block != null)
+    else
+        false;
+    return banner_hand or app.hover_link != null or app.toc.hover != null or app.files.hover != null or app.side_hover != null;
 }
 
 fn setSide(t: Side) void {
@@ -867,31 +909,136 @@ fn isFolder(path: [:0]const u16) bool {
     return a != w.INVALID_FILE_ATTRIBUTES and a & w.FILE_ATTRIBUTE_DIRECTORY != 0;
 }
 
-const banner_pad: f32 = 10;
+const banner_pad: f32 = 8;
+const banner_row_h: f32 = 24;
+const banner_drawer_max: f32 = 240;
 
 fn releaseBanner() void {
     if (app.banner) |b| d2d.release(b);
+    if (app.banner_toggle) |t| d2d.release(t);
+    for (app.banner_rows.items) |r| if (r) |lay| d2d.release(lay);
+    app.banner_rows.clearRetainingCapacity();
     app.banner = null;
+    app.banner_toggle = null;
     app.banner_h = 0;
+    app.banner_content_h = 0;
 }
 
-/// Builds the warning bar's text for the current file, if it isn't valid UTF-8.
+fn bannerDrawerH() f32 {
+    if (!app.banner_open or app.banner_h == 0 or app.warns.items.items.len <= 1) return 0;
+    return @min(banner_drawer_max, app.banner_content_h + 10);
+}
+
+fn bannerHit(x: f32, y: f32) ?i32 {
+    _ = x;
+    if (app.banner_h == 0 or app.doc == null) return null;
+    if (y >= toolbar.height and y < chromeH()) return -1;
+    const dh = bannerDrawerH();
+    if (dh > 0 and y >= chromeH() and y < chromeH() + dh) {
+        const rel = y - chromeH() - 5 + app.banner_scroll;
+        if (rel >= 0) {
+            const idx: usize = @intFromFloat(@floor(rel / banner_row_h));
+            if (idx < app.warns.items.items.len) return @intCast(idx);
+        }
+        return -2; // drawer padding: absorb click
+    }
+    return null;
+}
+
+fn onBannerClick(hit: i32) void {
+    if (hit == -1) {
+        if (app.warns.items.items.len > 1) {
+            app.banner_open = !app.banner_open;
+            app.banner_scroll = 0;
+            app.banner_hover = null;
+            _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+        } else if (app.warns.items.items.len == 1) {
+            if (app.warns.items.items[0].block) |b| jumpToBlock(b);
+        }
+    } else if (hit >= 0) {
+        const idx: usize = @intCast(hit);
+        if (idx < app.warns.items.items.len) {
+            if (app.warns.items.items[idx].block) |b| {
+                app.banner_open = false;
+                app.banner_hover = null;
+                jumpToBlock(b);
+                _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+            }
+        }
+    }
+}
+
+/// Re-collects all document warnings (UTF-8 + qwire math & SVG diagnostics) and rebuilds
+/// the warning bar when anything changed (or on layout/theme refresh).
+fn refreshWarnings(force: bool) void {
+    app.warns.clear();
+    if (app.bad_utf8) |bad| {
+        var msg: [256]u8 = undefined;
+        const s = std.fmt.bufPrint(&msg, "This file isn't valid UTF-8. The first bad byte is on line {d}, so some characters show as \u{FFFD}. Re-save it as UTF-8 to fix this.", .{bad.line}) catch "This file isn't valid UTF-8.";
+        app.warns.add(.{ .source = .utf8, .kind = .syntax, .origin = "UTF-8", .message = s });
+    }
+    math.collectWarnings(&app.warns);
+    if (app.doc) |d| app.imgs.collectWarnings(d, &app.warns);
+
+    const sig = app.warns.signature();
+    if (!force and sig == app.warns_sig) return;
+    app.warns_sig = sig;
+    if (app.warns.items.items.len <= 1) app.banner_open = false;
+
+    const old_h = app.banner_h;
+    buildBanner();
+    if (app.banner_h != old_h and !force and app.doc != null) {
+        app.laid_w = -1; // chromeH changed; reposition blocks on next paint
+    }
+}
+
+/// Builds the warning bar's summary and expanded row layouts for `app.warns`.
 fn buildBanner() void {
     releaseBanner();
-    const bad = app.bad_utf8 orelse return;
-    var msg: [256]u8 = undefined;
-    const s = std.fmt.bufPrint(&msg, "\u{26A0}  This file isn't valid UTF-8. The first bad byte is on line {d}, so some characters show as \u{FFFD}. Re-save it as UTF-8 to fix this.", .{bad.line}) catch return;
-    var buf: [256]u16 = undefined;
-    const n = w.MultiByteToWideChar(w.CP_UTF8, 0, s.ptr, @intCast(s.len), &buf, buf.len);
+    if (app.warns.isEmpty()) return;
+    const f = app.pill_fmt orelse app.res.body orelse return;
+    const toggle_w: f32 = 96;
+    const text_w = @max(100, app.client_w - 2 * theme.margin - toggle_w);
+
+    var sum_buf: [512]u8 = undefined;
+    const sum = app.warns.formatSummary(&sum_buf);
+    var wbuf: [512]u16 = undefined;
+    const n = w.MultiByteToWideChar(w.CP_UTF8, 0, sum.ptr, @intCast(sum.len), &wbuf, wbuf.len);
     if (n <= 0) return;
-    const f = app.res.body orelse return;
-    const lay = app.res.dw.createTextLayout(buf[0..@intCast(n)], f, @max(100, app.client_w - 2 * theme.margin)) orelse return;
-    lay.setBrush(app.res.brush(.warn_fg), .{ .start = 0, .length = 1 });
+    const lay = app.res.dw.createTextLayout(wbuf[0..@intCast(n)], f, text_w) orelse return;
+    if (app.rt != null) lay.setBrush(app.res.brush(.warn_fg), .{ .start = 0, .length = 1 });
     app.banner = lay;
     app.banner_h = @ceil(lay.metrics().height + 2 * banner_pad);
+
+    const hint: []const u8 = if (app.warns.items.items.len > 1)
+        "Details \u{25BE}"
+    else if (app.warns.items.items[0].block != null)
+        "Go to \u{2197}"
+    else
+        "";
+    if (hint.len > 0) {
+        var hbuf: [32]u16 = undefined;
+        const hn = w.MultiByteToWideChar(w.CP_UTF8, 0, hint.ptr, @intCast(hint.len), &hbuf, hbuf.len);
+        if (hn > 0) app.banner_toggle = app.res.dw.createTextLayout(hbuf[0..@intCast(hn)], f, toggle_w);
+    }
+
+    if (app.warns.items.items.len > 1) {
+        const row_w = @max(100, app.client_w - 2 * theme.margin - 16);
+        for (app.warns.items.items) |entry| {
+            var ebuf: [512]u8 = undefined;
+            const es = warnings.List.formatEntry(entry, &ebuf);
+            var ewbuf: [512]u16 = undefined;
+            const en = w.MultiByteToWideChar(w.CP_UTF8, 0, es.ptr, @intCast(es.len), &ewbuf, ewbuf.len);
+            const rlay = if (en > 0) app.res.dw.createTextLayout(ewbuf[0..@intCast(en)], f, row_w) else null;
+            app.banner_rows.append(gpa, rlay) catch {
+                if (rlay) |l| d2d.release(l);
+            };
+        }
+        app.banner_content_h = @as(f32, @floatFromInt(app.warns.items.items.len)) * banner_row_h;
+    }
 }
 
-/// Fixed bar at the top of the window; the document scrolls underneath it.
+/// Fixed warning bar at the top of the window, plus an optional dropdown drawer when expanded.
 fn paintBanner(rt: *d2d.HwndRenderTarget) void {
     const lay = app.banner orelse return;
     const top = toolbar.height;
@@ -899,6 +1046,41 @@ fn paintBanner(rt: *d2d.HwndRenderTarget) void {
     rt.fillRect(.{ .left = 0, .top = top, .right = app.client_w, .bottom = bottom }, app.res.brush(.warn_bg));
     rt.fillRect(.{ .left = 0, .top = bottom - 1, .right = app.client_w, .bottom = bottom }, app.res.brush(.warn_fg));
     rt.drawText(theme.margin, top + banner_pad, lay, app.res.brush(.text));
+    if (app.warns.items.items.len > 1) {
+        const label = if (app.banner_open) L("Hide \u{25B4}") else L("Details \u{25BE}");
+        if (app.pill_fmt) |pf| if (app.res.dw.createTextLayout(label, pf, 90)) |tl| {
+            defer d2d.release(tl);
+            const m = tl.metrics();
+            rt.drawText(app.client_w - theme.margin - m.width, top + banner_pad, tl, app.res.brush(.warn_fg));
+        };
+    } else if (app.banner_toggle) |tl| {
+        const m = tl.metrics();
+        rt.drawText(app.client_w - theme.margin - m.width, top + banner_pad, tl, app.res.brush(.warn_fg));
+    }
+
+    const dh = bannerDrawerH();
+    if (dh <= 0) return;
+    const dtop = bottom;
+    const dbot = dtop + dh;
+    rt.fillRect(.{ .left = 0, .top = dtop, .right = app.client_w, .bottom = dbot }, app.res.brush(.code_bg));
+    rt.fillRect(.{ .left = 0, .top = dbot - 1, .right = app.client_w, .bottom = dbot }, app.res.brush(.warn_fg));
+
+    rt.pushClip(.{ .left = 0, .top = dtop, .right = app.client_w, .bottom = dbot - 1 });
+    defer rt.popClip();
+    for (app.banner_rows.items, 0..) |maybe_rlay, idx| {
+        const ry = dtop + 5 + @as(f32, @floatFromInt(idx)) * banner_row_h - app.banner_scroll;
+        if (ry + banner_row_h < dtop or ry > dbot) continue;
+        const hovered = app.banner_hover != null and app.banner_hover.? == @as(i32, @intCast(idx));
+        if (hovered) {
+            rt.fillRect(.{ .left = 0, .top = ry, .right = app.client_w, .bottom = ry + banner_row_h }, app.res.brush(.warn_bg));
+        }
+        const entry = app.warns.items.items[idx];
+        const ink: theme.Ink = if (entry.block != null and hovered) .link else .text;
+        if (maybe_rlay) |rlay| {
+            const m = rlay.metrics();
+            rt.drawText(theme.margin + 8, ry + (banner_row_h - m.height) / 2, rlay, app.res.brush(ink));
+        }
+    }
 }
 
 fn relayout() void {
@@ -910,7 +1092,8 @@ fn relayout() void {
     const place = app.keep_place orelse app.v.placeAt(app.scroll + chromeH());
     app.keep_place = null;
     const t0 = qpc();
-    buildBanner();
+    refreshWarnings(true);
+    const h_before = app.banner_h;
     app.imgs.setScale(app.dpi / 96 * app.res.zoom); // SVGs render at the on-screen size
     app.v.build(&app.res, d, &app.imgs, contentW(), chromeH());
     app.laid_w = contentW();
@@ -925,6 +1108,13 @@ fn relayout() void {
     }
     clampScroll();
     syncView();
+    // If layout/realize discovered math warnings that changed banner height, reposition once.
+    if (app.banner_h != h_before) {
+        app.v.build(&app.res, d, &app.imgs, contentW(), chromeH());
+        app.laid_w = contentW();
+        clampScroll();
+        syncView();
+    }
     app.layout_ms = msSince(t0);
     app.last_commit = qpc();
     if (anchored) |i| app.toc.pinBlock(@intCast(i), app.scroll);
@@ -954,6 +1144,7 @@ fn syncView() void {
     const d = app.doc orelse return;
     if (app.laid_w != contentW()) return;
     if (app.v.realize(&app.res, d, &app.imgs, &app.scroll, chromeH(), app.client_h)) updateScrollbar();
+    refreshWarnings(false);
 }
 
 fn scrollTo(y: f32) void {
@@ -1033,6 +1224,12 @@ fn loadFile(path: []const u16, keep_scroll: bool) bool {
     app.sel_a = 0;
     app.sel_b = 0;
     app.bad_utf8 = dm.checkUtf8(src);
+    if (!keep_scroll) {
+        app.banner_open = false;
+        app.banner_scroll = 0;
+        app.banner_hover = null;
+    }
+    app.warns_sig = 0;
     @memcpy(app.path[0 .. path.len + 1], pathz[0 .. path.len + 1]);
     app.path_len = path.len;
     app.file_time = lastWriteTime(app.path[0..path.len :0]);
@@ -1625,6 +1822,7 @@ fn scrollWide(x: f32, y: f32, dx: f32) void {
 
 fn inContent(x: f32, y: f32) bool {
     if (app.doc == null or y < chromeH() or x < tocW()) return false;
+    if (bannerHit(x, y) != null) return false;
     if (barAtClient(x, y) != null) return false;
     if (app.find_open) {
         const r = findRect();

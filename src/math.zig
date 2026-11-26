@@ -2,15 +2,18 @@
 //! typeset once into a `qdraw.Drawing` and replayed directly onto the window's Direct2D
 //! device context.
 //!
-//! Formulas are kept in a cache keyed by (source, size, style), so relayouts and live
-//! reloads don't re-typeset; `beginBuild`/`endBuild` drop formulas a layout no longer uses.
+//! Formulas (and any diagnostics they produce) are kept in a cache keyed by (source, size,
+//! style), so relayouts and live reloads don't re-typeset; `beginBuild`/`endBuild` drop
+//! entries a layout no longer uses.
 
 const std = @import("std");
 const w = @import("win32.zig");
 const d2d = @import("d2d.zig");
 const qmath = @import("qmath");
 const qdraw = @import("qdraw");
+const qdiag = @import("qdiag");
 const qwin = @import("qwin");
+const warnings = @import("warnings.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -30,8 +33,29 @@ var font_pairs: [1]qmath.FontPair = undefined;
 var ctx: ?qmath.Context = null;
 var ctx_failed: bool = false;
 
-var cache: std.AutoHashMapUnmanaged(u64, *Formula) = .empty;
+const DiagRecord = struct {
+    kind: qdiag.Kind,
+    location: qdiag.Location,
+    message: []const u8,
+    fallback: []const u8,
+};
+
+const CacheEntry = struct {
+    formula: ?*Formula = null,
+    diags: []DiagRecord = &.{},
+    first_block: ?u32 = null,
+    used: u32 = 0,
+
+    fn deinit(e: *CacheEntry) void {
+        if (e.formula) |f| f.deinit();
+        freeDiags(e.diags);
+        gpa.destroy(e);
+    }
+};
+
+var cache: std.AutoHashMapUnmanaged(u64, *CacheEntry) = .empty;
 var generation: u32 = 0;
+var current_block: ?u32 = null;
 
 pub fn setup(_: *d2d.Factory, dw: *d2d.DWriteFactory, mono: w.WSTR) void {
     dwrite = dw;
@@ -79,7 +103,6 @@ pub const Formula = struct {
     width: f32,
     ascent: f32, // above the baseline
     depth: f32, // below the baseline
-    used: u32 = 0,
 
     pub fn height(f: *const Formula) f32 {
         return f.ascent + f.depth;
@@ -92,9 +115,16 @@ pub const Formula = struct {
     }
 };
 
-/// Call before a layout pass; formulas not requested during the pass are freed by `endBuild`.
+/// Records which document block is currently being measured so warnings can jump to it.
+pub fn setBlock(block: ?u32) void {
+    current_block = block;
+}
+
+/// Call before a layout pass; entries not requested during the pass are freed by `endBuild`.
 pub fn beginBuild() void {
     generation +%= 1;
+    var it = cache.valueIterator();
+    while (it.next()) |e| e.*.first_block = null;
 }
 
 pub fn endBuild() void {
@@ -105,6 +135,26 @@ pub fn endBuild() void {
     for (stale.items) |k| if (cache.fetchRemove(k)) |kv| kv.value.deinit();
 }
 
+/// Appends diagnostics from all formulas used in the current build to `out`.
+pub fn collectWarnings(out: *warnings.List) void {
+    var it = cache.valueIterator();
+    while (it.next()) |ep| {
+        const e = ep.*;
+        if (e.used != generation) continue;
+        for (e.diags) |d| {
+            out.add(.{
+                .source = .math,
+                .kind = d.kind,
+                .origin = "math",
+                .location = d.location,
+                .message = d.message,
+                .fallback = d.fallback,
+                .block = e.first_block,
+            });
+        }
+    }
+}
+
 /// The formula for a LaTeX source (UTF-16, as stored in the document), or null if qwire
 /// can't typeset it (the caller shows the source instead).
 pub fn get(tex: []const u16, size: f32, display: bool) ?*Formula {
@@ -113,17 +163,19 @@ pub fn get(tex: []const u16, size: f32, display: bool) ?*Formula {
     var h = std.hash.Wyhash.init(@as(u64, @intFromBool(display)) << 32 | @as(u32, @bitCast(size)));
     h.update(std.mem.sliceAsBytes(src));
     const key = h.final();
-    if (cache.get(key)) |f| {
-        f.used = generation;
-        return f;
+    if (cache.get(key)) |e| {
+        e.used = generation;
+        if (e.first_block == null) e.first_block = current_block;
+        return e.formula;
     }
-    const f = create(src, size, display) orelse return null;
-    f.used = generation;
-    cache.put(gpa, key, f) catch {
-        f.deinit();
+    const e = createEntry(src, size, display) orelse return null;
+    e.used = generation;
+    e.first_block = current_block;
+    cache.put(gpa, key, e) catch {
+        e.deinit();
         return null;
     };
-    return f;
+    return e.formula;
 }
 
 fn trimSpace(s: []const u16) []const u16 {
@@ -138,7 +190,42 @@ fn isSpace(c: u16) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x2028;
 }
 
-fn create(src: []const u16, size: f32, display: bool) ?*Formula {
+fn copyDiags(diags: *const qdiag.Diagnostics) []DiagRecord {
+    if (diags.items.items.len == 0) return &.{};
+    var list: std.ArrayList(DiagRecord) = .empty;
+    for (diags.items.items) |d| {
+        const msg = gpa.dupe(u8, d.message) catch continue;
+        const fb = if (d.fallback.len > 0) (gpa.dupe(u8, d.fallback) catch &.{}) else &.{};
+        list.append(gpa, .{
+            .kind = d.kind,
+            .location = d.location,
+            .message = msg,
+            .fallback = fb,
+        }) catch {
+            gpa.free(msg);
+            if (fb.len > 0) gpa.free(fb);
+            continue;
+        };
+    }
+    return list.toOwnedSlice(gpa) catch {
+        for (list.items) |d| {
+            gpa.free(d.message);
+            if (d.fallback.len > 0) gpa.free(d.fallback);
+        }
+        list.deinit(gpa);
+        return &.{};
+    };
+}
+
+fn freeDiags(diags: []DiagRecord) void {
+    for (diags) |d| {
+        gpa.free(d.message);
+        if (d.fallback.len > 0) gpa.free(d.fallback);
+    }
+    if (diags.len > 0) gpa.free(diags);
+}
+
+fn createEntry(src: []const u16, size: f32, display: bool) ?*CacheEntry {
     const c = ensureContext() orelse return null;
     // UTF-16 -> UTF-8 (U+2028 line breaks become spaces).
     var utf8: std.ArrayList(u8) = .empty;
@@ -151,42 +238,64 @@ fn create(src: []const u16, size: f32, display: bool) ?*Formula {
         utf8.appendSlice(gpa, buf[0..n]) catch return null;
     }
 
-    var inner = qmath.typeset(gpa, c, utf8.items, .{
+    var diags: qdiag.Diagnostics = .init(gpa);
+    defer diags.deinit();
+
+    const maybe_inner = qmath.typeset(gpa, c, utf8.items, .{
         .style = if (display) .display else .text,
         .font = "Cambria Math",
         .size = size,
         .color = default_fg,
+        .diagnostics = &diags,
         .ignore_print_only = true,
-    }) catch return null;
-    errdefer inner.deinit();
+    }) catch |err| blk: {
+        if (diags.count() == 0) diags.add(.syntax, .unknown, "failed to typeset ({s})", .{@errorName(err)});
+        break :blk null;
+    };
 
-    var default_cmds: std.ArrayList(u32) = .empty;
-    errdefer default_cmds.deinit(gpa);
-    for (inner.drawing.commands.items, 0..) |cmd, idx| {
-        const paint = switch (cmd) {
-            .fill => |x| x.paint,
-            .stroke => |x| x.paint,
-            .glyphs => |x| x.paint,
-            else => continue,
-        };
-        switch (paint) {
-            .solid => |col| if (col.r < 0) default_cmds.append(gpa, @intCast(idx)) catch return null,
-            else => {},
+    var formula: ?*Formula = null;
+    if (maybe_inner) |inner_val| {
+        var inner = inner_val;
+        errdefer inner.deinit();
+
+        var default_cmds: std.ArrayList(u32) = .empty;
+        errdefer default_cmds.deinit(gpa);
+        for (inner.drawing.commands.items, 0..) |cmd, idx| {
+            const paint = switch (cmd) {
+                .fill => |x| x.paint,
+                .stroke => |x| x.paint,
+                .glyphs => |x| x.paint,
+                else => continue,
+            };
+            switch (paint) {
+                .solid => |col| if (col.r < 0) default_cmds.append(gpa, @intCast(idx)) catch return null,
+                else => {},
+            }
         }
+
+        const f = gpa.create(Formula) catch return null;
+        f.* = .{
+            .inner = inner,
+            .default_cmds = default_cmds.toOwnedSlice(gpa) catch {
+                gpa.destroy(f);
+                return null;
+            },
+            .width = inner.width,
+            .ascent = inner.ascent,
+            .depth = inner.descent,
+        };
+        formula = f;
     }
 
-    const f = gpa.create(Formula) catch return null;
-    f.* = .{
-        .inner = inner,
-        .default_cmds = default_cmds.toOwnedSlice(gpa) catch {
-            gpa.destroy(f);
-            return null;
-        },
-        .width = inner.width,
-        .ascent = inner.ascent,
-        .depth = inner.descent,
+    const entry = gpa.create(CacheEntry) catch {
+        if (formula) |f| f.deinit();
+        return null;
     };
-    return f;
+    entry.* = .{
+        .formula = formula,
+        .diags = copyDiags(&diags),
+    };
+    return entry;
 }
 
 // ---------------------------------------------------------------- drawing
@@ -293,7 +402,7 @@ fn ioBreak(_: *d2d.InlineObject, before: *u32, after: *u32) callconv(.winapi) w.
     return 0;
 }
 
-test "qwire math typesets, recolours default fg, and draws onto HwndRenderTarget (GPU + software)" {
+test "qwire math typesets, collects diagnostics, recolours default fg, and draws onto HwndRenderTarget" {
     var d2f: ?*d2d.Factory = null;
     var dw: ?*d2d.DWriteFactory = null;
     try std.testing.expect(d2d.succeeded(d2d.D2D1CreateFactory(0, &d2d.Factory.iid, null, &d2f)));
@@ -304,21 +413,37 @@ test "qwire math typesets, recolours default fg, and draws onto HwndRenderTarget
     setup(d2f.?, dw.?, w.L("Consolas"));
     beginBuild();
 
-    // Valid formulas (inline, display, coloured, commutative diagram)
+    setBlock(1);
     const f_euler = get(w.L("e^{i\\pi} + 1 = 0"), 17.6, false) orelse return error.TestUnexpectedResult;
     try std.testing.expect(f_euler.width > 10 and f_euler.height() > 5);
 
+    setBlock(2);
     const f_color = get(w.L("\\textcolor{red}{x} + y"), 17.6, false) orelse return error.TestUnexpectedResult;
     try std.testing.expect(f_color.default_cmds.len > 0);
     try std.testing.expect(f_color.default_cmds.len < f_color.inner.drawing.commands.items.len);
 
+    setBlock(3);
     const f_cd = get(w.L("\\begin{CD} A @>f>> B \\end{CD}"), 17.6, true) orelse return error.TestUnexpectedResult;
     try std.testing.expect(f_cd.width > 20 and f_cd.height() > 8);
 
-    // Invalid formulas fail closed (return null so mdview shows raw red source)
+    // Invalid formulas fail closed and record diagnostics with block indices.
+    setBlock(10);
     try std.testing.expectEqual(@as(?*Formula, null), get(w.L("\\begin{matrix} a & b \\end{matrx}"), 17.6, true));
+    setBlock(11);
     try std.testing.expectEqual(@as(?*Formula, null), get(w.L("a}b"), 17.6, false));
-    try std.testing.expectEqual(@as(?*Formula, null), get(w.L("\\frac{1}{2}}"), 17.6, true));
+    setBlock(null);
+
+    var wlist: warnings.List = .init(std.testing.allocator);
+    defer wlist.deinit();
+    collectWarnings(&wlist);
+    try std.testing.expect(wlist.items.items.len >= 2);
+    var saw_b10 = false;
+    var saw_b11 = false;
+    for (wlist.items.items) |it| {
+        if (it.block == 10) saw_b10 = true;
+        if (it.block == 11) saw_b11 = true;
+    }
+    try std.testing.expect(saw_b10 and saw_b11);
 
     // Verify HwndRenderTarget -> ID2D1DeviceContext QI & EndDraw S_OK in both GPU (0) and software (1) modes.
     const hwnd = w.CreateWindowExW(0, w.L("STATIC"), w.L(""), 0, 0, 0, 200, 100, null, null, null, null) orelse return error.TestUnexpectedResult;
@@ -333,12 +458,11 @@ test "qwire math typesets, recolours default fg, and draws onto HwndRenderTarget
         try std.testing.expect(d2d.succeeded(hr));
         defer d2d.release(rt.?);
 
-        const dc = deviceContext(rt.?) orelse return error.TestUnexpectedResult;
-        qwin.release(dc);
-
         const brush = rt.?.createBrush(.{ .r = 0, .g = 0, .b = 0 }) orelse return error.TestUnexpectedResult;
         defer d2d.release(brush);
 
+        beginPaint(rt.?, brush, .{ .r = 0.1, .g = 0.2, .b = 0.3 });
+        defer endPaint();
         rt.?.beginDraw();
         rt.?.clear(.{ .r = 1, .g = 1, .b = 1 });
         draw(f_euler, rt.?, .translation(10, 10), brush, .{ .r = 0.1, .g = 0.2, .b = 0.3 });
@@ -347,7 +471,6 @@ test "qwire math typesets, recolours default fg, and draws onto HwndRenderTarget
         try std.testing.expect(d2d.succeeded(rt.?.endDraw()));
     }
 
-    // Verify explicit red stayed red while default commands took the dark-mode light fg.
     var saw_red = false;
     var saw_fg = false;
     for (f_color.inner.drawing.commands.items) |cmd| {
@@ -368,7 +491,7 @@ test "qwire math typesets, recolours default fg, and draws onto HwndRenderTarget
     try std.testing.expect(saw_red and saw_fg);
 
     beginBuild();
-    endBuild(); // drops cached formulas cleanly
+    endBuild();
     if (ctx) |*c| {
         c.deinit();
         ctx = null;

@@ -11,6 +11,8 @@ const wic = @import("wic.zig");
 const dm = @import("doc.zig");
 const qsvg = @import("qsvg");
 const qdraw = @import("qdraw");
+const qdiag = @import("qdiag");
+const warnings = @import("warnings.zig");
 
 /// Posted to the window when a decode finishes; lParam is a *Result for Store.onDecoded.
 pub const WM_IMAGE = w.WM_APP + 1;
@@ -28,6 +30,43 @@ pub const Look = struct {
     bitmap: ?*d2d.Bitmap = null,
 };
 
+pub const Diag = struct {
+    kind: qdiag.Kind,
+    location: qdiag.Location,
+    message: []const u8,
+    fallback: []const u8,
+};
+
+fn freeDiags(diags: []Diag) void {
+    for (diags) |d| {
+        gpa.free(d.message);
+        if (d.fallback.len > 0) gpa.free(d.fallback);
+    }
+    if (diags.len > 0) gpa.free(diags);
+}
+
+fn copyDiags(diags: *const qdiag.Diagnostics) []Diag {
+    if (diags.items.items.len == 0) return &.{};
+    var list: std.ArrayList(Diag) = .empty;
+    for (diags.items.items) |d| {
+        const msg = gpa.dupe(u8, d.message) catch continue;
+        const fb = if (d.fallback.len > 0) (gpa.dupe(u8, d.fallback) catch &.{}) else &.{};
+        list.append(gpa, .{ .kind = d.kind, .location = d.location, .message = msg, .fallback = fb }) catch {
+            gpa.free(msg);
+            if (fb.len > 0) gpa.free(fb);
+            continue;
+        };
+    }
+    return list.toOwnedSlice(gpa) catch {
+        for (list.items) |d| {
+            gpa.free(d.message);
+            if (d.fallback.len > 0) gpa.free(d.fallback);
+        }
+        list.deinit(gpa);
+        return &.{};
+    };
+}
+
 const Entry = struct {
     id: u32,
     path: [:0]u16, // owned
@@ -40,11 +79,13 @@ const Entry = struct {
     svg_scale: f32 = 0, // scale of the last SVG render requested
     svg_dark: bool = false, // theme of the last SVG render requested
     svg_fg: d2d.ColorF = .{ .r = 0, .g = 0, .b = 0 },
+    diags: []Diag = &.{}, // qwire diagnostics from the last SVG render
     taken: bool = false, // scratch flag while re-syncing
 
     fn deinit(e: *Entry) void {
         if (e.bitmap) |b| d2d.release(b);
         if (e.pixels) |p| gpa.free(p.data);
+        freeDiags(e.diags);
         gpa.free(e.path);
     }
 };
@@ -186,14 +227,16 @@ pub const Store = struct {
         return s.factory;
     }
 
-    /// Handles WM_IMAGE. Returns true if something new can be painted.
+    /// Handles WM_IMAGE. Returns true if something new can be painted (or diagnostics changed).
     pub fn onDecoded(s: *Store, lp: w.LPARAM) bool {
         const r: *worker.Result = @ptrFromInt(@as(usize, @bitCast(lp)));
         defer gpa.destroy(r);
         for (s.entries.items) |*e| {
             if (e.id != r.id) continue;
             if (e.svg) {
-                // A (re-)render: replace whatever is shown.
+                // A (re-)render: replace whatever is shown and update qwire diagnostics.
+                freeDiags(e.diags);
+                e.diags = r.diags;
                 if (r.pixels) |p| {
                     if (e.pixels) |old| gpa.free(old.data);
                     e.pixels = p;
@@ -201,6 +244,7 @@ pub const Store = struct {
                 } else if (e.bitmap == null) e.state = .failed;
                 return true;
             }
+            freeDiags(r.diags);
             if (e.state != .pending or e.pixels != null or e.bitmap != null) break; // duplicate result
             if (r.pixels) |p| {
                 e.pixels = p;
@@ -208,8 +252,30 @@ pub const Store = struct {
             } else e.state = .failed;
             return true;
         }
+        freeDiags(r.diags);
         if (r.pixels) |p| gpa.free(p.data); // stale: the document changed meanwhile
         return false;
+    }
+
+    /// Appends qwire SVG diagnostics from all rendered SVG entries to `out`.
+    pub fn collectWarnings(s: *const Store, doc: *const dm.Doc, out: *warnings.List) void {
+        for (s.entries.items, 0..) |e, entry_idx| {
+            if (!e.svg or e.diags.len == 0) continue;
+            var name_buf: [260]u8 = undefined;
+            const origin = basenameUtf8(e.path, &name_buf);
+            const block = firstBlockForEntry(s, doc, @intCast(entry_idx));
+            for (e.diags) |d| {
+                out.add(.{
+                    .source = .svg,
+                    .kind = d.kind,
+                    .origin = origin,
+                    .location = d.location,
+                    .message = d.message,
+                    .fallback = d.fallback,
+                    .block = block,
+                });
+            }
+        }
     }
 
     /// Turns decoded pixels into bitmaps for this render target (call before painting).
@@ -319,12 +385,24 @@ const DirResolver = struct {
     }
 };
 
+const SvgRender = struct {
+    pixels: ?wic.Pixels = null,
+    diags: []Diag = &.{},
+};
+
 /// Renders an SVG file with qwire to premultiplied BGRA at `px` (worker thread).
-fn renderSvg(sv: *SvgWorker, path: [:0]const u16, px: [2]u32, dark: bool, fg: d2d.ColorF) ?wic.Pixels {
-    if (!sv.ensure()) return null;
-    const bytes = readFile(path) orelse return null;
+fn renderSvg(sv: *SvgWorker, path: [:0]const u16, px: [2]u32, dark: bool, fg: d2d.ColorF) SvgRender {
+    if (!sv.ensure()) return .{};
+    const bytes = readFile(path) orelse return .{};
     defer gpa.free(bytes);
-    var doc = qsvg.Document.parse(gpa, bytes, .{}) catch return null;
+
+    var diags: qdiag.Diagnostics = .init(gpa);
+    defer diags.deinit();
+
+    var doc = qsvg.Document.parse(gpa, bytes, .{ .diagnostics = &diags }) catch |err| {
+        if (diags.count() == 0) diags.add(.syntax, .unknown, "failed to parse SVG ({s})", .{@errorName(err)});
+        return .{ .pixels = null, .diags = copyDiags(&diags) };
+    };
     defer doc.deinit();
 
     const dir_end = std.mem.lastIndexOfAny(u16, path, &.{ '\\', '/' }) orelse 0;
@@ -336,15 +414,22 @@ fn renderSvg(sv: *SvgWorker, path: [:0]const u16, px: [2]u32, dark: bool, fg: d2
             .color_scheme = if (dark) .dark else .light,
             .current_color = .{ .r = fg.r, .g = fg.g, .b = fg.b, .a = fg.a },
         },
+        .diagnostics = &diags,
         .resolver = .{ .context = @ptrCast(&resolver_ctx), .read = DirResolver.read },
-    }) catch return null;
-    return .{ .data = pix.data, .w = pix.width, .h = pix.height };
+    }) catch |err| {
+        if (diags.count() == 0) diags.add(.host, .unknown, "failed to render SVG ({s})", .{@errorName(err)});
+        return .{ .pixels = null, .diags = copyDiags(&diags) };
+    };
+    return .{
+        .pixels = .{ .data = pix.data, .w = pix.width, .h = pix.height },
+        .diags = copyDiags(&diags),
+    };
 }
 
 /// One background thread decoding images (and rendering SVGs) in document order.
 const worker = struct {
     const Job = struct { id: u32, path: [:0]u16, svg_px: [2]u32, dark: bool, fg: d2d.ColorF }; // svg_px {0, 0}: raster image
-    pub const Result = struct { id: u32, pixels: ?wic.Pixels };
+    pub const Result = struct { id: u32, pixels: ?wic.Pixels, diags: []Diag = &.{} };
 
     var lock: w.SRWLOCK = .{};
     var jobs: std.ArrayList(Job) = .empty; // guarded by `lock`
@@ -395,23 +480,58 @@ const worker = struct {
         while (true) {
             _ = w.WaitForSingleObject(event.?, w.INFINITE);
             while (pop()) |job| {
-                const px = if (job.svg_px[0] > 0)
+                const res: SvgRender = if (job.svg_px[0] > 0)
                     renderSvg(&sv, job.path, job.svg_px, job.dark, job.fg)
-                else if (f) |fac| wic.decode(fac, job.path, max_side, gpa) else null;
+                else
+                    .{ .pixels = if (f) |fac| wic.decode(fac, job.path, max_side, gpa) else null };
                 gpa.free(job.path);
                 const r = gpa.create(Result) catch {
-                    if (px) |p| gpa.free(p.data);
+                    if (res.pixels) |p| gpa.free(p.data);
+                    freeDiags(res.diags);
                     continue;
                 };
-                r.* = .{ .id = job.id, .pixels = px };
+                r.* = .{ .id = job.id, .pixels = res.pixels, .diags = res.diags };
                 if (w.PostMessageW(target.?, WM_IMAGE, 0, @bitCast(@intFromPtr(r))) == 0) {
-                    if (px) |p| gpa.free(p.data);
+                    if (res.pixels) |p| gpa.free(p.data);
+                    freeDiags(res.diags);
                     gpa.destroy(r);
                 }
             }
         }
     }
 };
+
+fn basenameUtf8(path: []const u16, buf: []u8) []const u8 {
+    const start = if (std.mem.lastIndexOfAny(u16, path, &.{ '\\', '/' })) |i| i + 1 else 0;
+    var out_len: usize = 0;
+    var it = std.unicode.Utf16LeIterator.init(path[start..]);
+    while (it.nextCodepoint() catch null) |cp| {
+        var tmp: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &tmp) catch continue;
+        if (out_len + n > buf.len) break;
+        @memcpy(buf[out_len..][0..n], tmp[0..n]);
+        out_len += n;
+    }
+    return if (out_len > 0) buf[0..out_len] else "image.svg";
+}
+
+fn firstBlockForEntry(s: *const Store, doc: *const dm.Doc, entry_idx: u32) ?u32 {
+    for (s.refs.items, 0..) |ref, img_idx| {
+        const ei = switch (ref) {
+            .entry => |i| i,
+            else => continue,
+        };
+        if (ei != entry_idx or img_idx >= doc.images.items.len) continue;
+        const img = doc.images.items[img_idx];
+        for (doc.blocks.items, 0..) |b, bi| {
+            if (b.kind == .images and img_idx >= b.images.start and img_idx < b.images.start + b.images.len)
+                return @intCast(bi);
+            if (img.text.len > 0 and img.text.start >= b.text.start and img.text.start < b.text.start + b.text.len)
+                return @intCast(bi);
+        }
+    }
+    return null;
+}
 
 // ---------------------------------------------------------------- SVG helpers
 
@@ -578,7 +698,9 @@ test "render sample SVGs with qwire" {
         const bytes = readFile(p) orelse return error.TestUnexpectedResult;
         defer gpa.free(bytes);
         const sz = svgSize(bytes);
-        const px = renderSvg(&sv, p, sz, false, .{ .r = 0.12, .g = 0.14, .b = 0.16 }) orelse return error.TestUnexpectedResult;
+        const res = renderSvg(&sv, p, sz, false, .{ .r = 0.12, .g = 0.14, .b = 0.16 });
+        defer freeDiags(res.diags);
+        const px = res.pixels orelse return error.TestUnexpectedResult;
         defer gpa.free(px.data);
         try std.testing.expectEqual(sz[0], px.w);
         try std.testing.expectEqual(sz[1], px.h);

@@ -314,6 +314,8 @@ pub const View = struct {
         layout_imgs = imgs;
         layout_arena = a;
         defer layout_imgs = null;
+        math.setBlock(@intCast(i));
+        defer math.setBlock(null);
         const s = res.size();
         const y = it.y;
         it.tx = it.x;
