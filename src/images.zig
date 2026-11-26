@@ -13,6 +13,7 @@ const qsvg = @import("qsvg");
 const qdraw = @import("qdraw");
 const qdiag = @import("qdiag");
 const warnings = @import("warnings.zig");
+const stylem = @import("style.zig");
 
 /// Posted to the window when a decode finishes; lParam is a *Result for Store.onDecoded.
 pub const WM_IMAGE = w.WM_APP + 1;
@@ -79,6 +80,7 @@ const Entry = struct {
     svg_scale: f32 = 0, // scale of the last SVG render requested
     svg_dark: bool = false, // theme of the last SVG render requested
     svg_fg: d2d.ColorF = .{ .r = 0, .g = 0, .b = 0 },
+    svg_vars_sig: u64 = 0, // hash of :root CSS variables used for the last render
     diags: []Diag = &.{}, // qwire diagnostics from the last SVG render
     taken: bool = false, // scratch flag while re-syncing
 
@@ -103,6 +105,8 @@ pub const Store = struct {
     scale: f32 = 1, // device pixels per image pixel at 100%: DPI / 96 x zoom (sizes SVG renders)
     dark: bool = false,
     fg: d2d.ColorF = .{ .r = 0, .g = 0, .b = 0 },
+    svg_vars: []qsvg.Theme.Variable = &.{},
+    svg_vars_sig: u64 = 0,
 
     /// Call once the window exists: decoding results are posted to it.
     pub fn setWindow(s: *Store, hwnd: w.HWND) void {
@@ -131,7 +135,7 @@ pub const Store = struct {
         for (s.entries.items) |*e| {
             if (e.state == .pending and e.pixels == null and e.bitmap == null) {
                 s.queue(e);
-            } else if (e.svg and e.state == .ready and (e.svg_scale != s.scale or e.svg_dark != s.dark or !sameColor(e.svg_fg, s.fg))) s.queue(e);
+            } else if (e.svg and e.state == .ready and (e.svg_scale != s.scale or e.svg_dark != s.dark or !sameColor(e.svg_fg, s.fg) or e.svg_vars_sig != s.svg_vars_sig)) s.queue(e);
         }
     }
 
@@ -145,17 +149,30 @@ pub const Store = struct {
 
     /// Theme changed: SVGs are rendered again for `prefers-color-scheme` and `currentColor`.
     pub fn setTheme(s: *Store, dark: bool, fg: d2d.ColorF) void {
-        if (s.dark == dark and sameColor(s.fg, fg)) return;
+        s.setThemeVars(dark, fg, &.{});
+    }
+
+    /// Theme or `:root` CSS variables changed: SVGs are rendered again with the new palette
+    /// and host variables (`var(--accent)` etc.).
+    pub fn setThemeVars(s: *Store, dark: bool, fg: d2d.ColorF, vars: []const stylem.SvgVar) void {
+        const sig = hashVars(vars);
+        if (s.dark == dark and sameColor(s.fg, fg) and s.svg_vars_sig == sig) return;
         s.dark = dark;
         s.fg = fg;
+        if (s.svg_vars_sig != sig) {
+            freeVars(s.svg_vars);
+            s.svg_vars = dupeVars(vars);
+            s.svg_vars_sig = sig;
+        }
         for (s.entries.items) |*e| if (e.svg and e.state != .failed and e.state != .missing) s.queue(e);
     }
 
     fn queue(s: *Store, e: *Entry) void {
-        if (!e.svg) return worker.push(e.id, e.path, .{ 0, 0 }, false, .{ .r = 0, .g = 0, .b = 0 });
+        if (!e.svg) return worker.push(e.id, e.path, .{ 0, 0 }, false, .{ .r = 0, .g = 0, .b = 0 }, &.{});
         e.svg_scale = s.scale;
         e.svg_dark = s.dark;
         e.svg_fg = s.fg;
+        e.svg_vars_sig = s.svg_vars_sig;
         // Pixel size on screen at 100% width (layout may scale it down further), capped.
         var pw = @as(f32, @floatFromInt(e.info.w)) * s.scale;
         var ph = @as(f32, @floatFromInt(e.info.h)) * s.scale;
@@ -164,7 +181,7 @@ pub const Store = struct {
             pw *= max_side / longest;
             ph *= max_side / longest;
         }
-        worker.push(e.id, e.path, .{ @max(1, @as(u32, @intFromFloat(@round(pw)))), @max(1, @as(u32, @intFromFloat(@round(ph)))) }, s.dark, s.fg);
+        worker.push(e.id, e.path, .{ @max(1, @as(u32, @intFromFloat(@round(pw)))), @max(1, @as(u32, @intFromFloat(@round(ph)))) }, s.dark, s.fg, s.svg_vars);
     }
 
     fn refFor(s: *Store, src: []const u8, resolve: Resolver, old: *std.ArrayList(Entry)) Ref {
@@ -325,6 +342,76 @@ fn sameColor(a: d2d.ColorF, b: d2d.ColorF) bool {
     return a.r == b.r and a.g == b.g and a.b == b.b and a.a == b.a;
 }
 
+fn hashVars(vars: []const stylem.SvgVar) u64 {
+    if (vars.len == 0) return 0;
+    var h = std.hash.Wyhash.init(vars.len);
+    for (vars) |v| {
+        h.update(v.name);
+        h.update(&.{0});
+        h.update(v.value);
+        h.update(&.{0});
+    }
+    return h.final();
+}
+
+fn dupeVars(vars: []const stylem.SvgVar) []qsvg.Theme.Variable {
+    if (vars.len == 0) return &.{};
+    var list: std.ArrayList(qsvg.Theme.Variable) = .empty;
+    for (vars) |v| {
+        const n = gpa.dupe(u8, v.name) catch continue;
+        const val = gpa.dupe(u8, v.value) catch {
+            gpa.free(n);
+            continue;
+        };
+        list.append(gpa, .{ .name = n, .value = val }) catch {
+            gpa.free(n);
+            gpa.free(val);
+            continue;
+        };
+    }
+    return list.toOwnedSlice(gpa) catch {
+        for (list.items) |v| {
+            gpa.free(v.name);
+            gpa.free(v.value);
+        }
+        list.deinit(gpa);
+        return &.{};
+    };
+}
+
+fn cloneQVars(vars: []const qsvg.Theme.Variable) []qsvg.Theme.Variable {
+    if (vars.len == 0) return &.{};
+    var list: std.ArrayList(qsvg.Theme.Variable) = .empty;
+    for (vars) |v| {
+        const n = gpa.dupe(u8, v.name) catch continue;
+        const val = gpa.dupe(u8, v.value) catch {
+            gpa.free(n);
+            continue;
+        };
+        list.append(gpa, .{ .name = n, .value = val }) catch {
+            gpa.free(n);
+            gpa.free(val);
+            continue;
+        };
+    }
+    return list.toOwnedSlice(gpa) catch {
+        for (list.items) |v| {
+            gpa.free(v.name);
+            gpa.free(v.value);
+        }
+        list.deinit(gpa);
+        return &.{};
+    };
+}
+
+fn freeVars(vars: []qsvg.Theme.Variable) void {
+    for (vars) |v| {
+        gpa.free(v.name);
+        gpa.free(v.value);
+    }
+    if (vars.len > 0) gpa.free(vars);
+}
+
 /// Worker-thread SVG state: initialised lazily on the first SVG so raster-only documents
 /// never spin up a WARP device.
 const SvgWorker = struct {
@@ -391,7 +478,7 @@ const SvgRender = struct {
 };
 
 /// Renders an SVG file with qwire to premultiplied BGRA at `px` (worker thread).
-fn renderSvg(sv: *SvgWorker, path: [:0]const u16, px: [2]u32, dark: bool, fg: d2d.ColorF) SvgRender {
+fn renderSvg(sv: *SvgWorker, path: [:0]const u16, px: [2]u32, dark: bool, fg: d2d.ColorF, vars: []const qsvg.Theme.Variable) SvgRender {
     if (!sv.ensure()) return .{};
     const bytes = readFile(path) orelse return .{};
     defer gpa.free(bytes);
@@ -413,6 +500,7 @@ fn renderSvg(sv: *SvgWorker, path: [:0]const u16, px: [2]u32, dark: bool, fg: d2
         .theme = .{
             .color_scheme = if (dark) .dark else .light,
             .current_color = .{ .r = fg.r, .g = fg.g, .b = fg.b, .a = fg.a },
+            .variables = vars,
         },
         .diagnostics = &diags,
         .resolver = .{ .context = @ptrCast(&resolver_ctx), .read = DirResolver.read },
@@ -428,7 +516,7 @@ fn renderSvg(sv: *SvgWorker, path: [:0]const u16, px: [2]u32, dark: bool, fg: d2
 
 /// One background thread decoding images (and rendering SVGs) in document order.
 const worker = struct {
-    const Job = struct { id: u32, path: [:0]u16, svg_px: [2]u32, dark: bool, fg: d2d.ColorF }; // svg_px {0, 0}: raster image
+    const Job = struct { id: u32, path: [:0]u16, svg_px: [2]u32, dark: bool, fg: d2d.ColorF, vars: []qsvg.Theme.Variable = &.{} }; // svg_px {0, 0}: raster image
     pub const Result = struct { id: u32, pixels: ?wic.Pixels, diags: []Diag = &.{} };
 
     var lock: w.SRWLOCK = .{};
@@ -445,16 +533,21 @@ const worker = struct {
         _ = w.SetEvent(event.?); // jobs may have been queued before the window existed
     }
 
-    fn push(id: u32, path: [:0]const u16, svg_px: [2]u32, dark: bool, fg: d2d.ColorF) void {
+    fn push(id: u32, path: [:0]const u16, svg_px: [2]u32, dark: bool, fg: d2d.ColorF, vars: []const qsvg.Theme.Variable) void {
         const copy = gpa.dupeSentinel(u16, path, 0) catch return;
+        const vcopy = cloneQVars(vars);
         w.AcquireSRWLockExclusive(&lock);
         // A newer request for the same image replaces a queued one (e.g. while zooming).
         for (jobs.items, 0..) |j, k| if (j.id == id) {
             gpa.free(j.path);
+            freeVars(j.vars);
             _ = jobs.orderedRemove(k);
             break;
         };
-        jobs.append(gpa, .{ .id = id, .path = copy, .svg_px = svg_px, .dark = dark, .fg = fg }) catch gpa.free(copy);
+        jobs.append(gpa, .{ .id = id, .path = copy, .svg_px = svg_px, .dark = dark, .fg = fg, .vars = vcopy }) catch {
+            gpa.free(copy);
+            freeVars(vcopy);
+        };
         w.ReleaseSRWLockExclusive(&lock);
         if (event) |e| _ = w.SetEvent(e);
     }
@@ -462,7 +555,10 @@ const worker = struct {
     fn cancelAll() void {
         w.AcquireSRWLockExclusive(&lock);
         defer w.ReleaseSRWLockExclusive(&lock);
-        for (jobs.items) |j| gpa.free(j.path);
+        for (jobs.items) |j| {
+            gpa.free(j.path);
+            freeVars(j.vars);
+        }
         jobs.clearRetainingCapacity();
     }
 
@@ -481,10 +577,11 @@ const worker = struct {
             _ = w.WaitForSingleObject(event.?, w.INFINITE);
             while (pop()) |job| {
                 const res: SvgRender = if (job.svg_px[0] > 0)
-                    renderSvg(&sv, job.path, job.svg_px, job.dark, job.fg)
+                    renderSvg(&sv, job.path, job.svg_px, job.dark, job.fg, job.vars)
                 else
                     .{ .pixels = if (f) |fac| wic.decode(fac, job.path, max_side, gpa) else null };
                 gpa.free(job.path);
+                freeVars(job.vars);
                 const r = gpa.create(Result) catch {
                     if (res.pixels) |p| gpa.free(p.data);
                     freeDiags(res.diags);
@@ -698,7 +795,7 @@ test "render sample SVGs with qwire" {
         const bytes = readFile(p) orelse return error.TestUnexpectedResult;
         defer gpa.free(bytes);
         const sz = svgSize(bytes);
-        const res = renderSvg(&sv, p, sz, false, .{ .r = 0.12, .g = 0.14, .b = 0.16 });
+        const res = renderSvg(&sv, p, sz, false, .{ .r = 0.12, .g = 0.14, .b = 0.16 }, &.{});
         defer freeDiags(res.diags);
         const px = res.pixels orelse return error.TestUnexpectedResult;
         defer gpa.free(px.data);

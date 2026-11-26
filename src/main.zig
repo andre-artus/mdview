@@ -12,6 +12,7 @@ const filesm = @import("files.zig");
 const images = @import("images.zig");
 const math = @import("math.zig");
 const warnings = @import("warnings.zig");
+const stylem = @import("style.zig");
 const shell = @import("shell.zig");
 const L = w.L;
 
@@ -21,6 +22,7 @@ const TIMER_AUTOSCROLL = 2; // while drag-selecting past the window edge
 const TIMER_NOTICE = 3; // hides the notice
 
 const HistoryEntry = struct { path: []u16, scroll: f32 };
+const WatchedSheet = struct { path: [:0]u16, mtime: u64 };
 
 const App = struct {
     hwnd: ?w.HWND = null,
@@ -102,6 +104,8 @@ const App = struct {
     bad_utf8: ?dm.Utf8Error = null,
     warns: warnings.List = .init(gpa),
     warns_sig: u64 = 0,
+    doc_style: stylem.DocumentStyle = .init(gpa),
+    css_watch: std.ArrayList(WatchedSheet) = .empty,
     banner: ?*d2d.TextLayout = null,
     banner_toggle: ?*d2d.TextLayout = null,
     banner_rows: std.ArrayList(?*d2d.TextLayout) = .empty,
@@ -228,6 +232,7 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
     app.pill_fmt = dw.?.createTextFormat(theme.body_font, d2d.FONT_WEIGHT_NORMAL, d2d.FONT_STYLE_NORMAL, 12.5);
     if (app.pill_fmt) |pf| pf.setWrapping(d2d.WORD_WRAPPING_NO_WRAP);
     app.dark = systemDark();
+    app.doc_style.reset(app.dark);
     app.imgs.setTheme(app.dark, palette().get(.text));
     mark("fonts");
 
@@ -621,7 +626,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             const t = lastWriteTime(app.path[0..app.path_len :0]);
             if (t == 0) {
                 _ = w.SetTimer(hwnd, TIMER_RELOAD, 250, null); // mid atomic-save; retry
-            } else if (t != app.file_time) {
+            } else if (t != app.file_time or stylesheetsChanged()) {
                 _ = loadFile(app.path[0..app.path_len], true);
             }
             return 0;
@@ -631,8 +636,11 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 const s: [*:0]const u16 = @ptrFromInt(@as(usize, @bitCast(lp)));
                 if (std.mem.eql(u16, std.mem.span(s), L("ImmersiveColorSet"))) {
                     app.dark = systemDark();
-                    app.res.setPalette(palette());
-                    app.imgs.setTheme(app.dark, palette().get(.text));
+                    app.doc_style.setDark(app.dark);
+                    app.res.setStyle(app.doc_style.computed);
+                    if (app.rt != null) app.res.setPalette(palette());
+                    app.imgs.setThemeVars(app.dark, palette().get(.text), app.doc_style.computed.svg_vars);
+                    refreshWarnings(true);
                     applyDarkTitle();
                     if (app.find_brush) |br| _ = w.DeleteObject(br);
                     app.find_brush = null;
@@ -718,7 +726,7 @@ fn onKey(vk: u32) bool {
 // ---------------------------------------------------------------- painting
 
 fn palette() *const theme.Palette {
-    return if (app.dark) &theme.dark else &theme.light;
+    return &app.doc_style.computed.palette;
 }
 
 fn ensureTarget() bool {
@@ -979,6 +987,8 @@ fn refreshWarnings(force: bool) void {
     }
     math.collectWarnings(&app.warns);
     if (app.doc) |d| app.imgs.collectWarnings(d, &app.warns);
+    app.doc_style.collectWarnings(&app.warns);
+    app.res.collectWarnings(&app.warns);
 
     const sig = app.warns.signature();
     if (!force and sig == app.warns_sig) return;
@@ -1234,9 +1244,10 @@ fn loadFile(path: []const u16, keep_scroll: bool) bool {
     app.path_len = path.len;
     app.file_time = lastWriteTime(app.path[0..path.len :0]);
     app.files.showFileFolder(app.path[0..app.path_len]);
+    loadStylesheets(d);
     checkLinks(d);
     app.imgs.sync(d, resolveImage);
-    math.setDocumentConfig(d.meta.math_font, d.meta.header_includes);
+    math.setDocumentConfig(d.meta.math_font orelse app.doc_style.computed.math_font, d.meta.header_includes);
     app.toc.build(gpa, d);
     if (!keep_scroll) app.toc.scroll = 0;
     if (!keep_scroll) app.scroll = 0;
@@ -1248,6 +1259,107 @@ fn loadFile(path: []const u16, keep_scroll: bool) bool {
         _ = w.InvalidateRect(h, null, w.FALSE);
     }
     return true;
+}
+
+fn clearWatchedSheets() void {
+    for (app.css_watch.items) |ws| gpa.free(ws.path);
+    app.css_watch.clearRetainingCapacity();
+}
+
+fn stylesheetsChanged() bool {
+    for (app.css_watch.items) |ws| {
+        if (lastWriteTime(ws.path) != ws.mtime) return true;
+    }
+    return false;
+}
+
+/// Discovers the nearest `mdview.css` (walking up from the document's folder up to the
+/// opened project folder root, if any) plus any front-matter `css:` files, evaluates them
+/// with `qwire`'s CSS engine, and applies palette, typography, and SVG host variables.
+fn loadStylesheets(d: *const dm.Doc) void {
+    clearWatchedSheets();
+
+    var sheets: std.ArrayList(stylem.SourceSheet) = .empty;
+    defer {
+        for (sheets.items) |s| gpa.free(s.bytes);
+        sheets.deinit(gpa);
+    }
+    var missing: std.ArrayList([]const u8) = .empty;
+    defer missing.deinit(gpa);
+
+    // 1. Project stylesheet: nearest `mdview.css` from doc folder up to Files root.
+    if (findProjectCss()) |proj_path| {
+        defer gpa.free(proj_path);
+        if (readFileUtf8(proj_path)) |bytes| {
+            const mt = lastWriteTime(proj_path);
+            if (gpa.dupeSentinel(u16, proj_path, 0)) |pdup| {
+                app.css_watch.append(gpa, .{ .path = pdup, .mtime = mt }) catch gpa.free(pdup);
+            } else |_| {}
+            sheets.append(gpa, .{ .name = "mdview.css", .bytes = bytes }) catch gpa.free(bytes);
+        }
+    }
+
+    // 2. Document front-matter `css:` list (resolved relative to the document's folder).
+    for (d.meta.css) |rel| {
+        var buf: [w.MAX_PATH_W]u16 = undefined;
+        const resolved = resolveImage(rel, &buf) orelse {
+            missing.append(gpa, rel) catch {};
+            continue;
+        };
+        const bytes = readFileUtf8(resolved) orelse {
+            missing.append(gpa, rel) catch {};
+            continue;
+        };
+        const mt = lastWriteTime(resolved);
+        if (gpa.dupeSentinel(u16, resolved, 0)) |pdup| {
+            app.css_watch.append(gpa, .{ .path = pdup, .mtime = mt }) catch gpa.free(pdup);
+        } else |_| {}
+        sheets.append(gpa, .{ .name = rel, .bytes = bytes }) catch gpa.free(bytes);
+    }
+
+    app.doc_style.load(sheets.items, missing.items, app.dark);
+    app.res.setStyle(app.doc_style.computed);
+    if (app.rt != null) app.res.setPalette(palette());
+    app.imgs.setThemeVars(app.dark, palette().get(.text), app.doc_style.computed.svg_vars);
+}
+
+fn findProjectCss() ?[:0]u16 {
+    const doc_path = app.path[0..app.path_len];
+    var dir_end = std.mem.lastIndexOfScalar(u16, doc_path, '\\') orelse return null;
+    const stop_len: usize = if (app.files.hasRoot()) blk: {
+        const rp = app.files.rootPath();
+        if (dir_end >= rp.len) {
+            var same = true;
+            for (rp, 0..) |c, k| {
+                const a = if (c >= 'A' and c <= 'Z') c + 32 else c;
+                const b = if (doc_path[k] >= 'A' and doc_path[k] <= 'Z') doc_path[k] + 32 else doc_path[k];
+                if (a != b) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same and (dir_end == rp.len or doc_path[rp.len] == '\\')) break :blk rp.len;
+        }
+        break :blk dir_end;
+    } else dir_end;
+
+    const suffix = L("\\mdview.css");
+    var cand: [w.MAX_PATH_W]u16 = undefined;
+    while (true) {
+        if (dir_end + suffix.len < cand.len) {
+            @memcpy(cand[0..dir_end], doc_path[0..dir_end]);
+            @memcpy(cand[dir_end..][0..suffix.len], suffix);
+            cand[dir_end + suffix.len] = 0;
+            const z = cand[0 .. dir_end + suffix.len :0];
+            const attrs = w.GetFileAttributesW(z);
+            if (attrs != w.INVALID_FILE_ATTRIBUTES and attrs & w.FILE_ATTRIBUTE_DIRECTORY == 0) {
+                return gpa.dupeSentinel(u16, z, 0) catch null;
+            }
+        }
+        if (dir_end <= stop_len) break;
+        dir_end = std.mem.lastIndexOfScalar(u16, doc_path[0..dir_end], '\\') orelse break;
+    }
+    return null;
 }
 
 /// Reads a file and returns UTF-8 (UTF-16 files with a BOM are converted).

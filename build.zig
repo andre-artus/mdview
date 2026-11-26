@@ -18,6 +18,7 @@ pub fn build(b: *std.Build) void {
     mod.addImport("qsvg", qwire.module("svg"));
     mod.addImport("qdraw", qwire.module("draw"));
     mod.addImport("qdiag", qwire.module("diag"));
+    mod.addImport("qcss", qwire.module("css"));
     mod.addImport("qwin", qwire.module("win"));
     mod.addCSourceFiles(.{
         .root = md4c.path("src"),
@@ -71,6 +72,7 @@ pub fn build(b: *std.Build) void {
     img_mod.addImport("qsvg", qwire.module("svg"));
     img_mod.addImport("qdraw", qwire.module("draw"));
     img_mod.addImport("qdiag", qwire.module("diag"));
+    img_mod.addImport("qcss", qwire.module("css"));
     for ([_][]const u8{ "user32", "kernel32", "ole32" }) |lib| img_mod.linkSystemLibrary(lib, .{});
     const img_tests = b.addTest(.{ .root_module = img_mod });
     test_step.dependOn(&b.addRunArtifact(img_tests).step);
@@ -97,6 +99,16 @@ pub fn build(b: *std.Build) void {
     warn_mod.addImport("qdiag", qwire.module("diag"));
     const warn_tests = b.addTest(.{ .root_module = warn_mod });
     test_step.dependOn(&b.addRunArtifact(warn_tests).step);
+    // Document CSS styling tests.
+    const style_mod = b.createModule(.{
+        .root_source_file = b.path("src/style.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    style_mod.addImport("qcss", qwire.module("css"));
+    style_mod.addImport("qdiag", qwire.module("diag"));
+    const style_tests = b.addTest(.{ .root_module = style_mod });
+    test_step.dependOn(&b.addRunArtifact(style_tests).step);
     // Path helpers in files.zig.
     const files_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/files.zig"),

@@ -8,6 +8,8 @@ const dm = @import("doc.zig");
 const images = @import("images.zig");
 const math = @import("math.zig");
 const callout = @import("callout.zig");
+const stylem = @import("style.zig");
+const warnings = @import("warnings.zig");
 const w32 = @import("win32.zig");
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
@@ -20,6 +22,14 @@ pub const Res = struct {
     dw: *d2d.DWriteFactory,
     mono: [*:0]const u16,
     zoom: f32 = 1,
+    style: stylem.Computed = .{},
+    body_font_buf: [128]u16 = undefined,
+    body_font: [*:0]const u16 = theme.body_font,
+    head_font_buf: [128]u16 = undefined,
+    head_font: [*:0]const u16 = theme.body_font,
+    code_font_buf: [128]u16 = undefined,
+    code_font_custom: bool = false,
+    missing_fonts: [3]?[]const u8 = @splat(null),
     body: ?*TextFormat = null,
     marker: ?*TextFormat = null,
     code: ?*TextFormat = null,
@@ -32,13 +42,66 @@ pub const Res = struct {
     palette: *const theme.Palette = &theme.light,
 
     pub fn size(r: *const Res) f32 {
-        return theme.body_size * r.zoom;
+        return r.style.body_size * r.zoom;
     }
     pub fn codeSize(r: *const Res) f32 {
-        return r.size() * theme.code_scale;
+        return r.size() * r.style.code_scale;
+    }
+    pub fn monoFont(r: *const Res) [*:0]const u16 {
+        return if (r.code_font_custom) @ptrCast(&r.code_font_buf) else r.mono;
     }
     pub fn brush(r: *const Res, ink: Ink) *d2d.SolidColorBrush {
         return r.brushes[@intFromEnum(ink)].?;
+    }
+
+    /// Applies document CSS styling: resolves requested font families against installed
+    /// Windows fonts (recording any missing-font fallbacks) and rebuilds text formats.
+    pub fn setStyle(r: *Res, st: stylem.Computed) void {
+        r.style = st;
+        r.missing_fonts = @splat(null);
+        r.body_font = r.resolveFontList(st.body_fonts, &r.body_font_buf, theme.body_font, &r.missing_fonts[0]);
+        r.head_font = if (st.heading_fonts.len > 0)
+            r.resolveFontList(st.heading_fonts, &r.head_font_buf, r.body_font, &r.missing_fonts[1])
+        else
+            r.body_font;
+        if (st.code_fonts.len > 0) {
+            const picked = r.resolveFontList(st.code_fonts, &r.code_font_buf, r.mono, &r.missing_fonts[2]);
+            r.code_font_custom = picked == @as([*:0]const u16, @ptrCast(&r.code_font_buf));
+        } else {
+            r.code_font_custom = false;
+        }
+        r.buildFormats();
+    }
+
+    pub fn collectWarnings(r: *const Res, out: *warnings.List) void {
+        const roles = [_][]const u8{ "body", "heading", "code" };
+        for (r.missing_fonts, roles) |mf, role| {
+            const name = mf orelse continue;
+            var msg: [192]u8 = undefined;
+            const s = std.fmt.bufPrint(&msg, "CSS {s} font '{s}' is not installed", .{ role, name }) catch continue;
+            out.add(.{
+                .source = .svg,
+                .kind = .missing_font,
+                .origin = "stylesheet",
+                .message = s,
+                .fallback = "using default font",
+            });
+        }
+    }
+
+    fn resolveFontList(r: *const Res, families: []const []const u8, buf: *[128]u16, fallback: [*:0]const u16, missing_out: *?[]const u8) [*:0]const u16 {
+        if (families.len == 0) return fallback;
+        var first_non_generic: ?[]const u8 = null;
+        for (families) |raw| {
+            const mapped = mapGenericFont(raw);
+            if (mapped == null and first_non_generic == null) first_non_generic = raw;
+            const candidate = mapped orelse raw;
+            if (utf8ToBuf16(candidate, buf)) |wname| {
+                if (r.dw.hasFamily(wname)) return wname;
+            }
+        }
+        if (first_non_generic) |name| missing_out.* = name;
+        return fallback;
     }
 
     fn format(r: *Res, family: [*:0]const u16, weight: u32, sz: f32, line: f32) ?*TextFormat {
@@ -50,21 +113,22 @@ pub const Res = struct {
     pub fn buildFormats(r: *Res) void {
         r.releaseFormats();
         const s = r.size();
-        r.body = r.format(theme.body_font, d2d.FONT_WEIGHT_NORMAL, s, theme.line_height);
-        r.marker = r.format(theme.body_font, d2d.FONT_WEIGHT_NORMAL, s, theme.line_height);
+        const lh = r.style.line_height;
+        r.body = r.format(r.body_font, d2d.FONT_WEIGHT_NORMAL, s, lh);
+        r.marker = r.format(r.body_font, d2d.FONT_WEIGHT_NORMAL, s, lh);
         if (r.marker) |m| m.setAlignment(d2d.TEXT_ALIGNMENT_TRAILING);
         const cs = r.codeSize();
-        r.code = r.format(r.mono, d2d.FONT_WEIGHT_NORMAL, cs, 1.45);
+        r.code = r.format(r.monoFont(), d2d.FONT_WEIGHT_NORMAL, cs, 1.45);
         if (r.code) |c| c.setTabStop(cs * 0.6 * 4);
         r.math = r.format(theme.math_font, d2d.FONT_WEIGHT_NORMAL, s * 1.15, 1.45);
         if (r.math) |m| m.setAlignment(d2d.TEXT_ALIGNMENT_CENTER);
-        r.body_math = r.dw.createTextFormat(theme.body_font, d2d.FONT_WEIGHT_NORMAL, d2d.FONT_STYLE_NORMAL, s);
+        r.body_math = r.dw.createTextFormat(r.body_font, d2d.FONT_WEIGHT_NORMAL, d2d.FONT_STYLE_NORMAL, s);
         if (r.body_math) |bm| {
-            // Same 1.5 line height as `body` for ordinary lines (Segoe UI's natural line is 1.33 em).
-            if (!bm.setProportionalSpacing(theme.line_height / 1.3301)) bm.setLineSpacing(s * theme.line_height, s * theme.line_height * 0.8);
+            // Same line height as `body` for ordinary lines (Segoe UI's natural line is 1.33 em).
+            if (!bm.setProportionalSpacing(lh / 1.3301)) bm.setLineSpacing(s * lh, s * lh * 0.8);
         }
-        for (&r.heads, theme.heading_scale) |*h, scale| {
-            h.* = r.format(theme.body_font, d2d.FONT_WEIGHT_SEMIBOLD, s * scale, 1.25);
+        for (&r.heads, r.style.heading_scale, r.style.heading_weight) |*h, scale, weight| {
+            h.* = r.format(r.head_font, weight, s * scale, 1.25);
         }
     }
     pub fn releaseFormats(r: *Res) void {
@@ -98,6 +162,27 @@ pub const Res = struct {
         }
     }
 };
+
+fn mapGenericFont(name: []const u8) ?[]const u8 {
+    if (std.ascii.eqlIgnoreCase(name, "serif") or std.ascii.eqlIgnoreCase(name, "ui-serif")) return "Georgia";
+    if (std.ascii.eqlIgnoreCase(name, "sans-serif") or std.ascii.eqlIgnoreCase(name, "ui-sans-serif") or std.ascii.eqlIgnoreCase(name, "system-ui")) return "Segoe UI";
+    if (std.ascii.eqlIgnoreCase(name, "monospace") or std.ascii.eqlIgnoreCase(name, "ui-monospace")) return "Consolas";
+    return null;
+}
+
+fn utf8ToBuf16(s: []const u8, buf: *[128]u16) ?[*:0]const u16 {
+    var out_len: usize = 0;
+    var it = std.unicode.Utf8View.init(s) catch return null;
+    var cps = it.iterator();
+    while (cps.nextCodepoint()) |cp| {
+        if (cp >= 0x10000 or out_len + 1 >= buf.len) return null;
+        buf[out_len] = @intCast(cp);
+        out_len += 1;
+    }
+    if (out_len == 0) return null;
+    buf[out_len] = 0;
+    return @ptrCast(buf);
+}
 
 const Table = struct {
     col_x: []f32, // ncols + 1 offsets
@@ -242,7 +327,7 @@ pub const View = struct {
         v.items = a.alloc(Item, blocks.len) catch return;
         @memset(v.items, .{});
         v.top = top;
-        v.content_w = @max(200, @min(width - 2 * theme.margin, theme.max_width * res.zoom));
+        v.content_w = @max(200, @min(width - 2 * theme.margin, res.style.max_width * res.zoom));
         v.left = @max(theme.margin, (width - v.content_w) / 2);
         v.est = calibrate(res);
         v.lazy = doc.text.items.len > eager_chars;
@@ -283,9 +368,9 @@ pub const View = struct {
         const text = doc.slice(b.text);
         return switch (b.kind) {
             .hr => 2,
-            .paragraph => estLines(text, width, v.est.cw) * s * theme.line_height,
+            .paragraph => estLines(text, width, v.est.cw) * s * res.style.line_height,
             .heading => blk: {
-                const scale = theme.heading_scale[b.level -| 1];
+                const scale = res.style.heading_scale[b.level -| 1];
                 const lines = estLines(text, width, v.est.cw * scale * 1.04);
                 break :blk lines * s * scale * 1.25 + (if (b.level <= 2) 0.3 * s + 1 else 0);
             },
@@ -299,7 +384,7 @@ pub const View = struct {
             .table => blk: {
                 const cells = doc.cellsOf(b.cells);
                 const rows: f32 = if (cells.len > 0) @floatFromInt(cells[cells.len - 1].row + 1) else 1;
-                break :blk rows * (s * theme.line_height + 2 * theme.cell_pad_y) + 1;
+                break :blk rows * (s * res.style.line_height + 2 * theme.cell_pad_y) + 1;
             },
             .images => 200 * res.zoom,
         };
@@ -327,9 +412,9 @@ pub const View = struct {
             },
             .heading => {
                 const fmt = res.heads[b.level -| 1];
-                it.text = makeText(res, doc, b.text, b.runs, fmt, it.w, s * theme.heading_scale[b.level -| 1]);
+                it.text = makeText(res, doc, b.text, b.runs, fmt, it.w, s * res.style.heading_scale[b.level -| 1]);
             },
-            .math => if (math.get(doc.slice(b.text), s * theme.math_scale, true)) |f| {
+            .math => if (math.get(doc.slice(b.text), s * res.style.math_scale, true)) |f| {
                 // Display math: centred, with some air above and below.
                 const pad = 0.4 * s;
                 it.formula = f;
@@ -1050,17 +1135,17 @@ fn makeText(res: *Res, doc: *const dm.Doc, text: dm.Span, runs: dm.Span, fmt: ?*
         if (r.style.strike) lay.setStrike(range);
         if (r.style.underline) lay.setUnderline(range);
         if (r.style.code) {
-            lay.setFamily(res.mono, range);
-            lay.setSize(base_size * theme.code_scale, range);
+            lay.setFamily(res.monoFont(), range);
+            lay.setSize(base_size * res.style.code_scale, range);
             lay.setBrush(res.brush(.code), range);
         }
         if (r.style.math) {
-            if (math.get(doc.text.items[r.start..][0..r.len], base_size * theme.math_scale, r.style.display)) |formula| {
+            if (math.get(doc.text.items[r.start..][0..r.len], base_size * res.style.math_scale, r.style.display)) |formula| {
                 lay.setInline(&formula.obj, range);
             } else {
                 // Not valid LaTeX (for qwire): show the source, marked as an error.
-                lay.setFamily(res.mono, range);
-                lay.setSize(base_size * theme.code_scale, range);
+                lay.setFamily(res.monoFont(), range);
+                lay.setSize(base_size * res.style.code_scale, range);
                 lay.setBrush(res.brush(.link_broken), range);
             }
         }

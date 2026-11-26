@@ -90,6 +90,13 @@ Footnotes (md4c has none, so they're handled before parsing): references (`text[
 indented continuation paragraphs, lists and code) are collected at the end, after a rule, as a numbered list.
 Hovering a number previews the note; clicking jumps to it, and its ↩ jumps back. Undefined references stay as text.
 
+Warnings & styling: UTF-8 errors, `qwire` math/SVG diagnostics (syntax errors, unsupported commands/features, font
+substitutions), and stylesheet errors appear in a collapsible warning bar below the toolbar; clicking an item jumps to
+its block. YAML front matter supports Pandoc's `math-font`, `header-includes` (LaTeX `\newcommand` / `\DeclareMathOperator`
+macros), and `css` (relative stylesheet paths), layered on top of the nearest `mdview.css` up to the opened folder root.
+Stylesheets support `@media (prefers-color-scheme)`, `light-dark()`, and `:root` custom properties (`--*`) which are
+also forwarded to SVG diagrams as host `var()` values.
+
 ## Layout
 
 | File | What |
@@ -99,6 +106,8 @@ Hovering a number previews the note; clicking jumps to it, and its ↩ jumps bac
 | `src/view.zig` | Block layout with DirectWrite, painting with Direct2D, hit-testing |
 | `src/images.zig`, `src/wic.zig` | Image cache, background decoding (WIC; `qwire` for SVG), EXIF orientation |
 | `src/math.zig` | LaTeX math: `qwire` glue, formula cache, inline objects |
+| `src/style.zig` | Document/project CSS styling (`mdview.css`, front-matter `css:`) via `qwire` CSS |
+| `src/warnings.zig` | Deduplicated document warnings (UTF-8, math, SVG, CSS) |
 | `src/callout.zig` | Callout boxes: colours (incl. xcolor expressions), drawing |
 | `src/toc.zig` | Contents tab: headings, current-section highlight |
 | `src/files.zig` | Files tab: folder listing, navigation, live updates; wiki-link index |
