@@ -194,8 +194,16 @@ pub const Dialect = enum {
     }
 };
 
+/// Selected YAML front-matter keys (Pandoc conventions; unknown keys are ignored).
+pub const FrontMatter = struct {
+    math_font: ?[]const u8 = null,
+    css: []const []const u8 = &.{},
+    header_includes: []const u8 = "",
+};
+
 pub const Doc = struct {
     arena: std.heap.ArenaAllocator,
+    meta: FrontMatter = .{},
     text: std.ArrayList(u16) = .empty,
     runs: std.ArrayList(Run) = .empty,
     blocks: std.ArrayList(Block) = .empty,
@@ -425,7 +433,9 @@ pub fn parse(gpa: Allocator, source: []const u8, dialect: Dialect) !*Doc {
     doc.* = .{ .arena = arena };
     errdefer doc.deinit();
 
-    const fns = try extractFootnotes(doc.arena.allocator(), stripFrontMatter(source));
+    const fm = try extractFrontMatter(doc.arena.allocator(), source);
+    doc.meta = fm.meta;
+    const fns = try extractFootnotes(doc.arena.allocator(), fm.body);
     // Labels point into `source`, which the caller may free once parsing is done.
     for (fns.notes) |n| try doc.footnotes.append(doc.arena.allocator(), .{ .label = try doc.arena.allocator().dupe(u8, n.label) });
     const src = try fenceRawLatex(doc.arena.allocator(), fns.body);
@@ -955,24 +965,179 @@ fn isPageCommand(t: []const u16) bool {
     return isPageCommandLine(buf[0..n]);
 }
 
-fn stripFrontMatter(src: []const u8) []const u8 {
+fn extractFrontMatter(a: Allocator, src: []const u8) !struct { body: []const u8, meta: FrontMatter } {
     var s = src;
     if (std.mem.startsWith(u8, s, "\xEF\xBB\xBF")) s = s[3..];
     for ([_][]const u8{ "---", "+++" }) |fence| {
         if (!std.mem.startsWith(u8, s, fence)) continue;
-        const first_nl = std.mem.indexOfScalar(u8, s, '\n') orelse return s;
-        if (std.mem.trimEnd(u8, s[0..first_nl], " \t\r").len != 3) return s;
-        var pos = first_nl + 1;
+        const first_nl = std.mem.indexOfScalar(u8, s, '\n') orelse return .{ .body = s, .meta = .{} };
+        if (std.mem.trimEnd(u8, s[0..first_nl], " \t\r").len != 3) return .{ .body = s, .meta = .{} };
+        const fm_start = first_nl + 1;
+        var pos = fm_start;
         while (pos < s.len) {
             const nl = std.mem.indexOfScalarPos(u8, s, pos, '\n') orelse s.len;
             const line = std.mem.trimEnd(u8, s[pos..nl], " \t\r");
             if (std.mem.eql(u8, line, fence) or (fence[0] == '-' and std.mem.eql(u8, line, "..."))) {
-                return s[@min(nl + 1, s.len)..];
+                const body = s[@min(nl + 1, s.len)..];
+                const meta = if (fence[0] == '-') try parseYamlFrontMatter(a, s[fm_start..pos]) else FrontMatter{};
+                return .{ .body = body, .meta = meta };
             }
             pos = nl + 1;
         }
     }
-    return s;
+    return .{ .body = s, .meta = .{} };
+}
+
+fn unquoteYaml(a: Allocator, raw: []const u8) ![]const u8 {
+    const t = std.mem.trim(u8, raw, " \t\r");
+    if (t.len >= 2 and t[0] == '\'' and t[t.len - 1] == '\'') {
+        // Single-quoted YAML: '' escapes a literal single quote.
+        var out: std.ArrayList(u8) = .empty;
+        var i: usize = 1;
+        const end = t.len - 1;
+        while (i < end) : (i += 1) {
+            if (t[i] == '\'' and i + 1 < end and t[i + 1] == '\'') i += 1;
+            try out.append(a, t[i]);
+        }
+        return out.toOwnedSlice(a);
+    }
+    if (t.len >= 2 and t[0] == '"' and t[t.len - 1] == '"') {
+        var out: std.ArrayList(u8) = .empty;
+        var i: usize = 1;
+        const end = t.len - 1;
+        while (i < end) : (i += 1) {
+            if (t[i] == '\\' and i + 1 < end) {
+                i += 1;
+                const c: u8 = switch (t[i]) {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    '"' => '"',
+                    '\\' => '\\',
+                    else => blk: {
+                        try out.append(a, '\\');
+                        break :blk t[i];
+                    },
+                };
+                try out.append(a, c);
+            } else try out.append(a, t[i]);
+        }
+        return out.toOwnedSlice(a);
+    }
+    // Strip trailing inline comment (` #...`) on unquoted scalars.
+    var end = t.len;
+    if (std.mem.indexOf(u8, t, " #")) |ci| end = ci;
+    if (std.mem.indexOf(u8, t, "\t#")) |ci| end = @min(end, ci);
+    return a.dupe(u8, std.mem.trimEnd(u8, t[0..end], " \t"));
+}
+
+fn lineIndent(line: []const u8) usize {
+    var n: usize = 0;
+    while (n < line.len and (line[n] == ' ' or line[n] == '\t')) n += 1;
+    return n;
+}
+
+fn parseYamlFrontMatter(a: Allocator, yaml: []const u8) !FrontMatter {
+    var meta: FrontMatter = .{};
+    var css_list: std.ArrayList([]const u8) = .empty;
+    var header_buf: std.ArrayList(u8) = .empty;
+
+    var lines: std.ArrayList([]const u8) = .empty;
+    var p: usize = 0;
+    while (p < yaml.len) {
+        const nl = std.mem.indexOfScalarPos(u8, yaml, p, '\n') orelse yaml.len;
+        try lines.append(a, std.mem.trimEnd(u8, yaml[p..nl], "\r"));
+        p = @min(nl + 1, yaml.len);
+    }
+
+    var i: usize = 0;
+    while (i < lines.items.len) {
+        const raw = lines.items[i];
+        const trimmed = std.mem.trim(u8, raw, " \t");
+        if (trimmed.len == 0 or trimmed[0] == '#' or lineIndent(raw) != 0) {
+            i += 1;
+            continue;
+        }
+        const colon = std.mem.indexOfScalar(u8, raw, ':') orelse {
+            i += 1;
+            continue;
+        };
+        const key = std.mem.trim(u8, raw[0..colon], " \t");
+        const val = std.mem.trim(u8, raw[colon + 1 ..], " \t");
+        i += 1;
+
+        if (std.mem.eql(u8, key, "math-font")) {
+            const v = try unquoteYaml(a, val);
+            if (v.len > 0) meta.math_font = v;
+        } else if (std.mem.eql(u8, key, "css")) {
+            if (val.len >= 2 and val[0] == '[' and val[val.len - 1] == ']') {
+                var it = std.mem.splitScalar(u8, val[1 .. val.len - 1], ',');
+                while (it.next()) |item| {
+                    const v = try unquoteYaml(a, item);
+                    if (v.len > 0) try css_list.append(a, v);
+                }
+            } else if (val.len > 0) {
+                const v = try unquoteYaml(a, val);
+                if (v.len > 0) try css_list.append(a, v);
+            } else {
+                while (i < lines.items.len) : (i += 1) {
+                    const sub = lines.items[i];
+                    const st = std.mem.trim(u8, sub, " \t");
+                    if (st.len == 0 or st[0] == '#') continue;
+                    if (lineIndent(sub) == 0 and !std.mem.startsWith(u8, st, "- ")) break;
+                    if (std.mem.startsWith(u8, st, "- ")) {
+                        const v = try unquoteYaml(a, st[2..]);
+                        if (v.len > 0) try css_list.append(a, v);
+                    } else break;
+                }
+            }
+        } else if (std.mem.eql(u8, key, "header-includes")) {
+            const is_block = val.len > 0 and (val[0] == '|' or val[0] == '>');
+            if (is_block) {
+                var base_indent: ?usize = null;
+                while (i < lines.items.len) : (i += 1) {
+                    const sub = lines.items[i];
+                    const st = std.mem.trim(u8, sub, " \t");
+                    if (st.len == 0) {
+                        if (header_buf.items.len > 0) try header_buf.append(a, '\n');
+                        continue;
+                    }
+                    const ind = lineIndent(sub);
+                    if (ind == 0) break;
+                    if (base_indent == null) base_indent = ind;
+                    const cut = @min(base_indent.?, ind);
+                    if (header_buf.items.len > 0 and header_buf.items[header_buf.items.len - 1] != '\n')
+                        try header_buf.append(a, '\n');
+                    try header_buf.appendSlice(a, sub[cut..]);
+                }
+            } else if (val.len > 0) {
+                const v = try unquoteYaml(a, val);
+                if (v.len > 0) {
+                    if (header_buf.items.len > 0) try header_buf.append(a, '\n');
+                    try header_buf.appendSlice(a, v);
+                }
+            } else {
+                // Block sequence (`- \newcommand{...}` or `- | ...`)
+                while (i < lines.items.len) : (i += 1) {
+                    const sub = lines.items[i];
+                    const st = std.mem.trim(u8, sub, " \t");
+                    if (st.len == 0 or st[0] == '#') continue;
+                    if (lineIndent(sub) == 0 and !std.mem.startsWith(u8, st, "- ")) break;
+                    if (std.mem.startsWith(u8, st, "- ")) {
+                        const v = try unquoteYaml(a, st[2..]);
+                        if (v.len > 0) {
+                            if (header_buf.items.len > 0) try header_buf.append(a, '\n');
+                            try header_buf.appendSlice(a, v);
+                        }
+                    } else break;
+                }
+            }
+        }
+    }
+
+    if (css_list.items.len > 0) meta.css = try css_list.toOwnedSlice(a);
+    if (header_buf.items.len > 0) meta.header_includes = try header_buf.toOwnedSlice(a);
+    return meta;
 }
 
 const List = struct { ordered: bool, next: u32, tight: bool };
@@ -2243,4 +2408,46 @@ test "footnotes: labels outlive the source buffer" {
     @memset(src, 'x');
     gpa.free(src);
     try std.testing.expectEqualStrings("label", d.footnotes.items[0].label);
+}
+
+test "YAML front matter extracts math-font, css, and header-includes" {
+    const src =
+        \\---
+        \\title: Geometry Notes
+        \\math-font: Latin Modern Math
+        \\css: [../styles/textbook.css, "extra.css"]
+        \\header-includes: |
+        \\  \newcommand{\R}{\mathbb{R}}
+        \\  \DeclareMathOperator{\Tr}{Tr}
+        \\---
+        \\# Heading
+        \\
+        \\Body $\R$.
+    ;
+    const d = try parse(std.testing.allocator, src, .github);
+    defer d.deinit();
+    try std.testing.expectEqualStrings("Latin Modern Math", d.meta.math_font.?);
+    try std.testing.expectEqual(@as(usize, 2), d.meta.css.len);
+    try std.testing.expectEqualStrings("../styles/textbook.css", d.meta.css[0]);
+    try std.testing.expectEqualStrings("extra.css", d.meta.css[1]);
+    try std.testing.expectEqualStrings("\\newcommand{\\R}{\\mathbb{R}}\n\\DeclareMathOperator{\\Tr}{Tr}", d.meta.header_includes);
+    try std.testing.expectEqual(@as(usize, 2), d.blocks.items.len);
+
+    const src2 =
+        \\---
+        \\css:
+        \\  - a.css
+        \\  - 'b.css'
+        \\header-includes:
+        \\  - '\newcommand{\N}{\mathbb{N}}'
+        \\  - '\newcommand{\Z}{\mathbb{Z}}'
+        \\---
+        \\Hello
+    ;
+    const d2 = try parse(std.testing.allocator, src2, .github);
+    defer d2.deinit();
+    try std.testing.expectEqual(@as(usize, 2), d2.meta.css.len);
+    try std.testing.expectEqualStrings("a.css", d2.meta.css[0]);
+    try std.testing.expectEqualStrings("b.css", d2.meta.css[1]);
+    try std.testing.expectEqualStrings("\\newcommand{\\N}{\\mathbb{N}}\n\\newcommand{\\Z}{\\mathbb{Z}}", d2.meta.header_includes);
 }

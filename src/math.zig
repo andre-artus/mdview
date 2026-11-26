@@ -57,6 +57,12 @@ var cache: std.AutoHashMapUnmanaged(u64, *CacheEntry) = .empty;
 var generation: u32 = 0;
 var current_block: ?u32 = null;
 
+var active_font_buf: [128]u8 = undefined;
+var active_font: []const u8 = "Cambria Math";
+var active_macros: ?qmath.Macros = null;
+var preamble_diags: []DiagRecord = &.{};
+var config_sig: u64 = 0;
+
 pub fn setup(_: *d2d.Factory, dw: *d2d.DWriteFactory, mono: w.WSTR) void {
     dwrite = dw;
     const span = std.mem.span(mono);
@@ -135,8 +141,86 @@ pub fn endBuild() void {
     for (stale.items) |k| if (cache.fetchRemove(k)) |kv| kv.value.deinit();
 }
 
-/// Appends diagnostics from all formulas used in the current build to `out`.
+/// Configures document-level math settings (from YAML front matter `math-font` and
+/// `header-includes`). Clears cached formulas only when the font or preamble changed.
+pub fn setDocumentConfig(font_name: ?[]const u8, preamble: []const u8) void {
+    const want_font = if (font_name) |f| (if (f.len > 0) f else "Cambria Math") else "Cambria Math";
+    var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
+    h.update(want_font);
+    h.update(&.{0});
+    h.update(preamble);
+    const sig = h.final();
+    if (sig == config_sig) return;
+    config_sig = sig;
+
+    clearCache();
+    if (active_macros) |*m| m.deinit();
+    active_macros = null;
+    freeDiags(preamble_diags);
+    preamble_diags = &.{};
+
+    const n = @min(want_font.len, active_font_buf.len);
+    @memcpy(active_font_buf[0..n], want_font[0..n]);
+    active_font = active_font_buf[0..n];
+
+    if (preamble.len == 0) return;
+    // Extract macro definition lines so Pandoc preamble boilerplate (\usepackage, \pagestyle,
+    // etc.) doesn't stop \newcommand / \DeclareMathOperator definitions from loading.
+    var filtered: std.ArrayList(u8) = .empty;
+    defer filtered.deinit(gpa);
+    extractMacroLines(preamble, &filtered);
+    if (filtered.items.len == 0) return;
+
+    var diags: qdiag.Diagnostics = .init(gpa);
+    defer diags.deinit();
+    if (qmath.Macros.parse(gpa, filtered.items, &diags)) |m| {
+        active_macros = m;
+    } else |err| {
+        if (diags.count() == 0) diags.add(.syntax, .unknown, "failed to parse math macros ({s})", .{@errorName(err)});
+    }
+    preamble_diags = copyDiags(&diags);
+}
+
+fn clearCache() void {
+    var it = cache.valueIterator();
+    while (it.next()) |e| e.*.deinit();
+    cache.clearRetainingCapacity();
+}
+
+/// Copies macro-definition chunks from a LaTeX preamble (skipping `%` comments and
+/// non-math document commands such as `\usepackage` or `\setmainfont`).
+fn extractMacroLines(preamble: []const u8, out: *std.ArrayList(u8)) void {
+    var pos: usize = 0;
+    while (pos < preamble.len) {
+        const nl = std.mem.indexOfScalarPos(u8, preamble, pos, '\n') orelse preamble.len;
+        const line = std.mem.trim(u8, preamble[pos..nl], " \t\r");
+        pos = @min(nl + 1, preamble.len);
+        if (line.len == 0 or line[0] == '%') continue;
+        if (line[0] == '\\') {
+            var end: usize = 1;
+            while (end < line.len and std.ascii.isAlphabetic(line[end])) end += 1;
+            const cmd = line[1..end];
+            if (qmath.macros.isDefinitionCmd(cmd)) {
+                out.appendSlice(gpa, line) catch return;
+                out.append(gpa, '\n') catch return;
+            }
+        }
+    }
+}
+
+/// Appends diagnostics from preamble parsing and all formulas used in the current build to `out`.
 pub fn collectWarnings(out: *warnings.List) void {
+    for (preamble_diags) |d| {
+        out.add(.{
+            .source = .math,
+            .kind = d.kind,
+            .origin = "header-includes",
+            .location = d.location,
+            .message = d.message,
+            .fallback = d.fallback,
+            .block = null,
+        });
+    }
     var it = cache.valueIterator();
     while (it.next()) |ep| {
         const e = ep.*;
@@ -243,9 +327,10 @@ fn createEntry(src: []const u16, size: f32, display: bool) ?*CacheEntry {
 
     const maybe_inner = qmath.typeset(gpa, c, utf8.items, .{
         .style = if (display) .display else .text,
-        .font = "Cambria Math",
+        .font = active_font,
         .size = size,
         .color = default_fg,
+        .macros = if (active_macros) |*m| m else null,
         .diagnostics = &diags,
         .ignore_print_only = true,
     }) catch |err| blk: {
@@ -489,6 +574,25 @@ test "qwire math typesets, collects diagnostics, recolours default fg, and draws
         }
     }
     try std.testing.expect(saw_red and saw_fg);
+
+    // Document config: header-includes macros + missing math-font diagnostic fallback.
+    setDocumentConfig(
+        "NonExistent Math Font",
+        "\\usepackage{amsmath}\n\\newcommand{\\R}{\\mathbb{R}}\n\\DeclareMathOperator{\\Tr}{Tr}",
+    );
+    beginBuild();
+    setBlock(20);
+    const f_macro = get(w.L("\\Tr(A) \\in \\R^n"), 17.6, false) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(f_macro.width > 10);
+    setBlock(null);
+    wlist.clear();
+    collectWarnings(&wlist);
+    var saw_missing_font = false;
+    for (wlist.items.items) |it| if (it.kind == .missing_font) {
+        saw_missing_font = true;
+    };
+    try std.testing.expect(saw_missing_font);
+    setDocumentConfig(null, "");
 
     beginBuild();
     endBuild();

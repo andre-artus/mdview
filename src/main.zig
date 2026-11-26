@@ -1236,6 +1236,7 @@ fn loadFile(path: []const u16, keep_scroll: bool) bool {
     app.files.showFileFolder(app.path[0..app.path_len]);
     checkLinks(d);
     app.imgs.sync(d, resolveImage);
+    math.setDocumentConfig(d.meta.math_font, d.meta.header_includes);
     app.toc.build(gpa, d);
     if (!keep_scroll) app.toc.scroll = 0;
     if (!keep_scroll) app.scroll = 0;
