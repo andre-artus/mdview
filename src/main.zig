@@ -210,7 +210,7 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
     mark("factories");
     app.res = .{ .dw = dw.?, .mono = pickMono(dw.?) };
     app.res.buildFormats();
-    math.setup(app.d2f, dw.?, app.res.mono); // MicroTeX itself starts on the first formula
+    math.setup(app.d2f, dw.?, app.res.mono); // qwire math starts on the first formula
     app.tb.init(dw.?);
     app.toc.init(dw.?);
     app.files.init(gpa, dw.?);
@@ -219,6 +219,7 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
     app.pill_fmt = dw.?.createTextFormat(theme.body_font, d2d.FONT_WEIGHT_NORMAL, d2d.FONT_STYLE_NORMAL, 12.5);
     if (app.pill_fmt) |pf| pf.setWrapping(d2d.WORD_WRAPPING_NO_WRAP);
     app.dark = systemDark();
+    app.imgs.setTheme(app.dark, palette().get(.text));
     mark("fonts");
 
     // Parse before the window exists so the first paint has content.
@@ -601,6 +602,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 if (std.mem.eql(u16, std.mem.span(s), L("ImmersiveColorSet"))) {
                     app.dark = systemDark();
                     app.res.setPalette(palette());
+                    app.imgs.setTheme(app.dark, palette().get(.text));
                     applyDarkTitle();
                     if (app.find_brush) |br| _ = w.DeleteObject(br);
                     app.find_brush = null;

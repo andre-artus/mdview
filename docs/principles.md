@@ -33,10 +33,10 @@ An audit of current behaviour against the policy:
 | File isn't UTF-8 | Warning bar; bad bytes shown as U+FFFD | ✓ the model |
 | Broken link (missing file or heading) | Red and underlined, does nothing | ✓ visible; also list in the warnings |
 | Missing or remote image | Alt text in a box | ✓ visible; also list in the warnings with the path |
-| Formula MicroTeX can't parse | Source shown in red | ✓ visible; add a warning with the cause |
+| Formula qwire can't typeset | Source shown in red | ✓ visible; surface qwire's diagnostics in the warning bar |
 | Unsupported raw LaTeX environment, `tikzpicture` | Source shown / "not shown" note | ✓ visible; add a warning |
-| SVG text with a character the font lacks | **Silent**: drawn with Segoe UI, Cambria Math... (lunasvg patch, `faceFor`) | ✗ warn with the font, character and substitute. Needs a diagnostic out of the SVG renderer: possible with a small addition to the lunasvg patch, built in to the new library. |
-| SVG feature lunasvg doesn't support (filters, ...) | **Silent**: dropped | ✗ warn. Not practical with lunasvg; the new library's diagnostics. |
+| SVG text with a character the font lacks | **Silent in mdview**: qwire emits a `font_substitution` diagnostic | ✗ wire qwire's diagnostics into the warning bar |
+| Unsupported SVG feature | **Silent in mdview**: qwire emits a diagnostic | ✗ wire qwire's diagnostics into the warning bar |
 | Body text character Segoe UI lacks | **Silent**: DirectWrite's system fallback | Decide: warn only when a font the document *asked for* (stylesheet, front matter) lacks it or isn't installed; system fallback for the default font is normal Windows behaviour. |
 | Monospace font | First installed of JetBrains Mono, Fira Code, Cascadia Mono, Consolas | ✓ a preference list, not a fallback; becomes configurable in the stylesheet. A font the stylesheet names that isn't installed is warned. |
 | Front matter (`---` YAML) | Stripped, ignored | Becomes meaningful (§4); unknown keys are ignored (they're for other tools), malformed front matter is warned. |
@@ -44,9 +44,7 @@ An audit of current behaviour against the policy:
 
 ## 3. Fonts: installed only
 
-- mdview and its libraries use **fonts installed in Windows** (system or per-user), never fonts embedded in the
-  program. The embedded Latin Modern Math (1.3 MB, needed by MicroTeX's own font format) goes when the math
-  renderer is replaced.
+- mdview and its libraries (`qwire`) use **fonts installed in Windows** (system or per-user), never fonts embedded in the program.
 - A font the document asks for that isn't installed: fall back (to the default for that role) and warn, naming
   the font, so you can install it or change the document.
 - Recommendations per role (body, maths, diagrams, code), and which installed fonts have which symbols:

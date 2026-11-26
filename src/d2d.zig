@@ -95,7 +95,9 @@ pub const Factory = extern struct {
         _ = self.vtbl.CreatePathGeometry(self, &out);
         return out;
     }
-    pub const iid = GUID{ .a = 0x06152247, .b = 0x6f50, .c = 0x465a, .d = .{ 0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07 } };
+    /// ID2D1Factory1 IID (inherits all ID2D1Factory slots 0..16, and lets qwire's Direct2D
+    /// player call Factory1 methods on the factory returned by HwndRenderTarget::GetFactory).
+    pub const iid = GUID{ .a = 0xbb12d362, .b = 0xdaee, .c = 0x4b9a, .d = .{ 0xaa, 0x1d, 0x14, 0xba, 0x40, 0x1c, 0xfa, 0x1f } };
 };
 
 pub extern "d2d1" fn D2D1CreateFactory(factory_type: u32, riid: *const GUID, options: ?*const anyopaque, out: *?*Factory) callconv(.winapi) HRESULT;

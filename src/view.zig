@@ -335,7 +335,7 @@ pub const View = struct {
                 it.fx = it.x + @max(0, (it.w - f.width) / 2);
                 it.fy = y + pad;
             } else {
-                // MicroTeX couldn't parse it: show the source, marked as an error.
+                // qwire couldn't typeset it: show the source, marked as an error.
                 const pad = theme.code_pad * res.zoom;
                 it.tx = it.x + pad;
                 it.ty = y + pad;
@@ -1056,7 +1056,7 @@ fn makeText(res: *Res, doc: *const dm.Doc, text: dm.Span, runs: dm.Span, fmt: ?*
             if (math.get(doc.text.items[r.start..][0..r.len], base_size * theme.math_scale, r.style.display)) |formula| {
                 lay.setInline(&formula.obj, range);
             } else {
-                // Not valid LaTeX (for MicroTeX): show the source, marked as an error.
+                // Not valid LaTeX (for qwire): show the source, marked as an error.
                 lay.setFamily(res.mono, range);
                 lay.setSize(base_size * theme.code_scale, range);
                 lay.setBrush(res.brush(.link_broken), range);

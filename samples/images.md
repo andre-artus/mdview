@@ -60,7 +60,7 @@ A diagram with width/height, gradients, strokes and dashes:
 
 ![Fractions](images/fractions.svg)
 
-Text, CSS stylesheets, markers, patterns and masks (rendered by lunasvg):
+Text, CSS stylesheets, markers, patterns and masks (rendered by qwire):
 
 ![Features](images/features.svg)
 

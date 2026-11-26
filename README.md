@@ -1,8 +1,7 @@
 # mdview
 
 A small, fast, native Markdown viewer for Windows: Zig + Win32 + Direct2D/DirectWrite + [md4c](https://github.com/mity/md4c),
-with LaTeX math by [MicroTeX](https://github.com/NanoMichael/MicroTeX) and SVG by [lunasvg](https://github.com/sammycage/lunasvg). No web view, no runtime; about 2.9 MB in a
-ReleaseSmall build (1.3 MB of that is the embedded math font).
+with LaTeX math and SVG by `qwire` (pure Zig, OpenType `MATH` + Direct2D/DirectWrite). No web view, no C++ runtime, no embedded fonts; about 1.0 MB in a ReleaseSmall build.
 
 ## Build
 
@@ -16,8 +15,7 @@ zig build run -- samples\sample.md
 `update-release.ps1` renames a running `zig-out\release\bin\mdview.exe` aside and copies the new build in; the next
 launch picks it up, and the old copy is deleted on a later run.
 
-Requires Zig 0.17.1. md4c is fetched by the build (see `build.zig.zon`); MicroTeX and lunasvg are vendored in
-`third_party/` (see `VERSION.md` in each) and compiled with Zig's bundled C++ toolchain. MSVC is not needed.
+Requires Zig 0.17.1. md4c is fetched by the build (see `build.zig.zon`), and `qwire` is a sibling Zig package (`../qwire`). MSVC is not needed.
 
 ## Use
 
@@ -59,15 +57,12 @@ Images: a paragraph containing only images (local files: PNG, JPEG, GIF, BMP, TI
 plus SVG)
 shows them at natural size, scaled down to fit and laid out side by side. Phone photos are rotated per their EXIF tag.
 Sizes are read when the document loads; pixels are decoded on a background thread (downscaled to at most 2048 px),
-and kept across live reloads. SVG is rendered by lunasvg on the same thread at the on-screen size (re-rendered
-on zoom or DPI changes): text with system fonts (characters a font lacks, such as subscript digits in Arial, fall
-back to Segoe UI, Cambria Math and others), CSS stylesheets, masks, patterns, markers, `paint-order` (text halos); no filters. Missing and remote images show their alt text in a box. Images inside text (icons, badges, in table cells
+and kept across live reloads. SVG is rendered by `qwire` on the same thread at the on-screen size (re-rendered
+on zoom, DPI, or light/dark theme changes): text with system fonts, CSS stylesheets, `prefers-color-scheme` and `currentColor`, filters, masks, patterns, markers, and `paint-order`. Missing and remote images show their alt text in a box. Images inside text (icons, badges, in table cells
 and headings) sit on the baseline at their natural size; a picture inside a link follows that link.
 
 Math: `$...$` inline (sits in the text; lines with tall formulas grow), `$$...$$` on its own line and ```` ```math ````
-blocks are centred display formulas. Rendered by MicroTeX with the Latin Modern Math font, glyph outlines drawn as
-cached Direct2D geometries. Formulas MicroTeX can't parse show their source in red. MicroTeX quirks: use `\textcolor`
-(it ignores `\color` outside arrays) with `#RRGGBB` colours, and `\lim` puts its limits beside it, not below.
+blocks are centred display formulas. Rendered by `qwire` with Cambria Math (OpenType `MATH`) directly onto Direct2D/DirectWrite. Formulas `qwire` can't parse show their source in red. Supports standard LaTeX/AMS math, `\color`/`\textcolor`/`\definecolor`, matrices, `\begin{cases}`, `\begin{align}`, `\begin{CD}`, and more.
 
 Pandoc-style Markdown: like Pandoc, `$$...$$` is always a display formula on its own line (also right after a line of
 text, or inside list items), and a `$$` block spread over several lines is never read as Markdown. Raw LaTeX outside
@@ -102,8 +97,8 @@ Hovering a number previews the note; clicking jumps to it, and its ↩ jumps bac
 | `src/main.zig` | Window, message loop, scrolling, file loading, links, history, live reload |
 | `src/doc.zig` | md4c events → flat blocks with styled UTF-16 runs (no Windows deps, has tests) |
 | `src/view.zig` | Block layout with DirectWrite, painting with Direct2D, hit-testing |
-| `src/images.zig`, `src/wic.zig`, `cpp/svg_shim.cpp` | Image cache, background decoding (WIC; lunasvg for SVG), EXIF orientation |
-| `src/math.zig`, `cpp/math_shim.cpp` | LaTeX math: MicroTeX glue, drawing-command compiler, inline objects |
+| `src/images.zig`, `src/wic.zig` | Image cache, background decoding (WIC; `qwire` for SVG), EXIF orientation |
+| `src/math.zig` | LaTeX math: `qwire` glue, formula cache, inline objects |
 | `src/callout.zig` | Callout boxes: colours (incl. xcolor expressions), drawing |
 | `src/toc.zig` | Contents tab: headings, current-section highlight |
 | `src/files.zig` | Files tab: folder listing, navigation, live updates; wiki-link index |
@@ -115,9 +110,7 @@ Hovering a number previews the note; clicking jumps to it, and its ↩ jumps bac
 
 ## Notes
 
-- Licences: md4c (MIT), MicroTeX (MIT, `third_party/microtex/LICENSE`), Latin Modern Math (GUST Font License,
-  `third_party/microtex/lm-math/README`), lunasvg and plutovg (MIT; plutovg includes FreeType-derived code under the
-  FreeType License, `third_party/lunasvg/plutovg/source/FTL.TXT`).
+- Licences: md4c (MIT).
 
 - **GPU rendering by default.** Creating a GPU device loads the graphics driver: on the dev machine the first
   frame appears after about 370 ms, against about 120 ms with `--software` (D2D's software rasterizer, which

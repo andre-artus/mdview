@@ -1,13 +1,16 @@
 //! Images in image blocks: sizes are probed when a document loads (so layout is final
 //! straight away), pixels are decoded on a background thread (WIC for raster images,
-//! lunasvg for SVG, at the on-screen size), and Direct2D bitmaps are created on the UI thread. Decoded images are kept by path + modification time, so a
-//! live reload of the Markdown file doesn't re-decode (or flash) unchanged images.
+//! qwire for SVG, at the on-screen size), and Direct2D bitmaps are created on the UI thread.
+//! Decoded images are kept by path + modification time, so a live reload of the Markdown
+//! file doesn't re-decode (or flash) unchanged images.
 
 const std = @import("std");
 const w = @import("win32.zig");
 const d2d = @import("d2d.zig");
 const wic = @import("wic.zig");
 const dm = @import("doc.zig");
+const qsvg = @import("qsvg");
+const qdraw = @import("qdraw");
 
 /// Posted to the window when a decode finishes; lParam is a *Result for Store.onDecoded.
 pub const WM_IMAGE = w.WM_APP + 1;
@@ -33,8 +36,10 @@ const Entry = struct {
     state: State,
     pixels: ?wic.Pixels = null, // decoded, waiting for a render target
     bitmap: ?*d2d.Bitmap = null,
-    svg: bool = false, // rendered by lunasvg at the on-screen size (re-rendered on zoom/DPI changes)
+    svg: bool = false, // rendered by qwire at the on-screen size (re-rendered on zoom/DPI/theme changes)
     svg_scale: f32 = 0, // scale of the last SVG render requested
+    svg_dark: bool = false, // theme of the last SVG render requested
+    svg_fg: d2d.ColorF = .{ .r = 0, .g = 0, .b = 0 },
     taken: bool = false, // scratch flag while re-syncing
 
     fn deinit(e: *Entry) void {
@@ -55,6 +60,8 @@ pub const Store = struct {
     refs: std.ArrayList(Ref) = .empty, // parallel to doc.images
     next_id: u32 = 1,
     scale: f32 = 1, // device pixels per image pixel at 100%: DPI / 96 x zoom (sizes SVG renders)
+    dark: bool = false,
+    fg: d2d.ColorF = .{ .r = 0, .g = 0, .b = 0 },
 
     /// Call once the window exists: decoding results are posted to it.
     pub fn setWindow(s: *Store, hwnd: w.HWND) void {
@@ -79,11 +86,11 @@ pub const Store = struct {
         old.deinit(gpa);
 
         // Anything still waiting for pixels (new, or whose job was just cancelled) gets queued,
-        // and SVGs rendered for another zoom level are rendered again.
+        // and SVGs rendered for another zoom level or theme are rendered again.
         for (s.entries.items) |*e| {
             if (e.state == .pending and e.pixels == null and e.bitmap == null) {
                 s.queue(e);
-            } else if (e.svg and e.state == .ready and e.svg_scale != s.scale) s.queue(e);
+            } else if (e.svg and e.state == .ready and (e.svg_scale != s.scale or e.svg_dark != s.dark or !sameColor(e.svg_fg, s.fg))) s.queue(e);
         }
     }
 
@@ -95,9 +102,19 @@ pub const Store = struct {
         for (s.entries.items) |*e| if (e.svg and e.state != .failed and e.state != .missing) s.queue(e);
     }
 
+    /// Theme changed: SVGs are rendered again for `prefers-color-scheme` and `currentColor`.
+    pub fn setTheme(s: *Store, dark: bool, fg: d2d.ColorF) void {
+        if (s.dark == dark and sameColor(s.fg, fg)) return;
+        s.dark = dark;
+        s.fg = fg;
+        for (s.entries.items) |*e| if (e.svg and e.state != .failed and e.state != .missing) s.queue(e);
+    }
+
     fn queue(s: *Store, e: *Entry) void {
-        if (!e.svg) return worker.push(e.id, e.path, .{ 0, 0 });
+        if (!e.svg) return worker.push(e.id, e.path, .{ 0, 0 }, false, .{ .r = 0, .g = 0, .b = 0 });
         e.svg_scale = s.scale;
+        e.svg_dark = s.dark;
+        e.svg_fg = s.fg;
         // Pixel size on screen at 100% width (layout may scale it down further), capped.
         var pw = @as(f32, @floatFromInt(e.info.w)) * s.scale;
         var ph = @as(f32, @floatFromInt(e.info.h)) * s.scale;
@@ -106,7 +123,7 @@ pub const Store = struct {
             pw *= max_side / longest;
             ph *= max_side / longest;
         }
-        worker.push(e.id, e.path, .{ @max(1, @as(u32, @intFromFloat(@round(pw)))), @max(1, @as(u32, @intFromFloat(@round(ph)))) });
+        worker.push(e.id, e.path, .{ @max(1, @as(u32, @intFromFloat(@round(pw)))), @max(1, @as(u32, @intFromFloat(@round(ph)))) }, s.dark, s.fg);
     }
 
     fn refFor(s: *Store, src: []const u8, resolve: Resolver, old: *std.ArrayList(Entry)) Ref {
@@ -140,7 +157,7 @@ pub const Store = struct {
         };
         s.next_id +%= 1;
         if (exists and isSvg(path)) {
-            // SVG: size from the root element now; lunasvg renders it on the worker thread.
+            // SVG: size from the root element now; qwire renders it on the worker thread.
             if (readFile(path)) |bytes| {
                 defer gpa.free(bytes);
                 const sz = svgSize(bytes);
@@ -240,23 +257,95 @@ pub const Store = struct {
     }
 };
 
-extern fn mdview_svg_render(data: [*]const u8, len: usize, width: c_int, height: c_int, out: [*]u8) bool;
+fn sameColor(a: d2d.ColorF, b: d2d.ColorF) bool {
+    return a.r == b.r and a.g == b.g and a.b == b.b and a.a == b.a;
+}
 
-/// Renders an SVG file with lunasvg to premultiplied BGRA at exactly `px` (worker thread).
-fn renderSvg(path: [:0]const u16, px: [2]u32) ?wic.Pixels {
+/// Worker-thread SVG state: initialised lazily on the first SVG so raster-only documents
+/// never spin up a WARP device.
+const SvgWorker = struct {
+    ctx: ?qsvg.Context = null,
+    renderer: ?qdraw.Renderer = null,
+    failed: bool = false,
+
+    fn ensure(self: *SvgWorker) bool {
+        if (self.ctx != null and self.renderer != null) return true;
+        if (self.failed) return false;
+        self.ctx = qsvg.Context.init(gpa, .{}) catch {
+            self.failed = true;
+            return false;
+        };
+        self.renderer = qdraw.Renderer.init(.{}) catch {
+            self.ctx.?.deinit();
+            self.ctx = null;
+            self.failed = true;
+            return false;
+        };
+        return true;
+    }
+};
+
+fn hasScheme(href: []const u8) bool {
+    for (href, 0..) |c, i| {
+        if (c == ':') return i > 0;
+        if (c == '/' or c == '\\' or c == '?' or c == '#') return false;
+    }
+    return false;
+}
+
+/// Resolves relative `<image href="...">` references next to the SVG file (local files only).
+const DirResolver = struct {
+    dir: []const u16,
+
+    fn read(ctx_ptr: ?*anyopaque, href: []const u8, alloc: std.mem.Allocator) ?[]u8 {
+        const self: *const DirResolver = @ptrCast(@alignCast(ctx_ptr orelse return null));
+        if (href.len == 0 or hasScheme(href)) return null;
+        var buf: [w.MAX_PATH_W]u16 = undefined;
+        if (self.dir.len + 1 >= buf.len) return null;
+        @memcpy(buf[0..self.dir.len], self.dir);
+        var n = self.dir.len;
+        if (n > 0 and buf[n - 1] != '\\' and buf[n - 1] != '/') {
+            buf[n] = '\\';
+            n += 1;
+        }
+        const rem: c_int = @intCast(buf.len - n - 1);
+        if (rem <= 0) return null;
+        const added = w.MultiByteToWideChar(w.CP_UTF8, 0, href.ptr, @intCast(href.len), buf[n..].ptr, rem);
+        if (added <= 0) return null;
+        for (buf[n .. n + @as(usize, @intCast(added))]) |*ch| if (ch.* == '/') {
+            ch.* = '\\';
+        };
+        const total = n + @as(usize, @intCast(added));
+        buf[total] = 0;
+        return readFileAlloc(buf[0..total :0], alloc);
+    }
+};
+
+/// Renders an SVG file with qwire to premultiplied BGRA at `px` (worker thread).
+fn renderSvg(sv: *SvgWorker, path: [:0]const u16, px: [2]u32, dark: bool, fg: d2d.ColorF) ?wic.Pixels {
+    if (!sv.ensure()) return null;
     const bytes = readFile(path) orelse return null;
     defer gpa.free(bytes);
-    const data = gpa.alloc(u8, @as(usize, px[0]) * px[1] * 4) catch return null;
-    if (!mdview_svg_render(bytes.ptr, bytes.len, @intCast(px[0]), @intCast(px[1]), data.ptr)) {
-        gpa.free(data);
-        return null;
-    }
-    return .{ .data = data, .w = px[0], .h = px[1] };
+    var doc = qsvg.Document.parse(gpa, bytes, .{}) catch return null;
+    defer doc.deinit();
+
+    const dir_end = std.mem.lastIndexOfAny(u16, path, &.{ '\\', '/' }) orelse 0;
+    var resolver_ctx: DirResolver = .{ .dir = path[0..dir_end] };
+    const pix = qsvg.renderToPixels(gpa, &sv.ctx.?, &sv.renderer.?, &doc, .{
+        .width = px[0],
+        .height = px[1],
+        .theme = .{
+            .color_scheme = if (dark) .dark else .light,
+            .current_color = .{ .r = fg.r, .g = fg.g, .b = fg.b, .a = fg.a },
+        },
+        .resolver = .{ .context = @ptrCast(&resolver_ctx), .read = DirResolver.read },
+    }) catch return null;
+    return .{ .data = pix.data, .w = pix.width, .h = pix.height };
 }
 
 /// One background thread decoding images (and rendering SVGs) in document order.
 const worker = struct {
-    const Job = struct { id: u32, path: [:0]u16, svg_px: [2]u32 }; // svg_px {0, 0}: raster image
+    const Job = struct { id: u32, path: [:0]u16, svg_px: [2]u32, dark: bool, fg: d2d.ColorF }; // svg_px {0, 0}: raster image
     pub const Result = struct { id: u32, pixels: ?wic.Pixels };
 
     var lock: w.SRWLOCK = .{};
@@ -273,7 +362,7 @@ const worker = struct {
         _ = w.SetEvent(event.?); // jobs may have been queued before the window existed
     }
 
-    fn push(id: u32, path: [:0]const u16, svg_px: [2]u32) void {
+    fn push(id: u32, path: [:0]const u16, svg_px: [2]u32, dark: bool, fg: d2d.ColorF) void {
         const copy = gpa.dupeSentinel(u16, path, 0) catch return;
         w.AcquireSRWLockExclusive(&lock);
         // A newer request for the same image replaces a queued one (e.g. while zooming).
@@ -282,7 +371,7 @@ const worker = struct {
             _ = jobs.orderedRemove(k);
             break;
         };
-        jobs.append(gpa, .{ .id = id, .path = copy, .svg_px = svg_px }) catch gpa.free(copy);
+        jobs.append(gpa, .{ .id = id, .path = copy, .svg_px = svg_px, .dark = dark, .fg = fg }) catch gpa.free(copy);
         w.ReleaseSRWLockExclusive(&lock);
         if (event) |e| _ = w.SetEvent(e);
     }
@@ -304,11 +393,12 @@ const worker = struct {
     fn run(_: ?*anyopaque) callconv(.winapi) u32 {
         _ = w.CoInitializeEx(null, w.COINIT_MULTITHREADED);
         const f = wic.createFactory();
+        var sv: SvgWorker = .{};
         while (true) {
             _ = w.WaitForSingleObject(event.?, w.INFINITE);
             while (pop()) |job| {
                 const px = if (job.svg_px[0] > 0)
-                    renderSvg(job.path, job.svg_px)
+                    renderSvg(&sv, job.path, job.svg_px, job.dark, job.fg)
                 else if (f) |fac| wic.decode(fac, job.path, max_side, gpa) else null;
                 gpa.free(job.path);
                 const r = gpa.create(Result) catch {
@@ -336,15 +426,19 @@ fn isSvg(path: []const u16) bool {
 }
 
 fn readFile(path: [:0]const u16) ?[]u8 {
+    return readFileAlloc(path, gpa);
+}
+
+fn readFileAlloc(path: [:0]const u16, alloc: std.mem.Allocator) ?[]u8 {
     const h = w.CreateFileW(path, w.GENERIC_READ, w.FILE_SHARE_READ | w.FILE_SHARE_WRITE | w.FILE_SHARE_DELETE, null, w.OPEN_EXISTING, 0, null);
     if (h == w.INVALID_HANDLE_VALUE) return null;
     defer _ = w.CloseHandle(h);
     var size: i64 = 0;
     if (w.GetFileSizeEx(h, &size) == 0 or size <= 0 or size > 64 * 1024 * 1024) return null;
-    const buf = gpa.alloc(u8, @intCast(size)) catch return null;
+    const buf = alloc.alloc(u8, @intCast(size)) catch return null;
     var got: u32 = 0;
     if (w.ReadFile(h, buf.ptr, @intCast(buf.len), &got, null) == 0 or got != buf.len) {
-        gpa.free(buf);
+        alloc.free(buf);
         return null;
     }
     return buf;
@@ -434,4 +528,36 @@ test "svg size from width/height, units and viewBox" {
     try std.testing.expectEqual([2]u32{ 96, 48 }, svgSize("<svg width='1in' viewBox='0,0,2,1'>"));
     try std.testing.expectEqual([2]u32{ 300, 150 }, svgSize("<svg>"));
     try std.testing.expectEqual([2]u32{ 32, 16 }, svgSize("<svg width=\"2em\" height=\"1em\">"));
+}
+
+test "render sample SVGs with qwire" {
+    _ = w.CoInitializeEx(null, w.COINIT_MULTITHREADED);
+    var sv: SvgWorker = .{};
+    defer {
+        if (sv.renderer) |*r| r.deinit();
+        if (sv.ctx) |*c| c.deinit();
+    }
+    const paths = [_][:0]const u16{
+        w.L("samples\\images\\ok.svg"),
+        w.L("samples\\images\\warn.svg"),
+        w.L("samples\\images\\badge.svg"),
+        w.L("samples\\images\\logo.svg"),
+        w.L("samples\\images\\fractions.svg"),
+        w.L("samples\\images\\features.svg"),
+        w.L("samples\\images\\labelled.svg"),
+    };
+    for (paths) |p| {
+        const bytes = readFile(p) orelse return error.TestUnexpectedResult;
+        defer gpa.free(bytes);
+        const sz = svgSize(bytes);
+        const px = renderSvg(&sv, p, sz, false, .{ .r = 0.12, .g = 0.14, .b = 0.16 }) orelse return error.TestUnexpectedResult;
+        defer gpa.free(px.data);
+        try std.testing.expectEqual(sz[0], px.w);
+        try std.testing.expectEqual(sz[1], px.h);
+        var non_zero: usize = 0;
+        for (px.data) |b| if (b != 0) {
+            non_zero += 1;
+        };
+        try std.testing.expect(non_zero > 0);
+    }
 }

@@ -22,8 +22,7 @@ $$f(x) = \begin{cases} x^2 & \text{if } x \ge 0 \\ -x & \text{otherwise} \end{ca
 
 $$\lim_{n \to \infty} \left(1 + \frac{1}{n}\right)^n = e \qquad \nabla \times \mathbf{E} = -\frac{\partial \mathbf{B}}{\partial t}$$
 
-Colour works with `\textcolor`: $\textcolor{red}{x} + \textcolor{#00aa00}{y}$ (MicroTeX ignores `\color`
-outside arrays, and wants `#RRGGBB`, not `#RGB`).
+Colour works with `\textcolor` and `\color`: $\textcolor{red}{x} + \textcolor{#0a0}{y} + {\color{blue} z}$.
 
 ## In other places
 
@@ -39,11 +38,10 @@ outside arrays, and wants `#RRGGBB`, not `#RGB`).
 
 ## Errors
 
-MicroTeX is lenient: a missing argument renders empty ($\frac{1}{$) and unknown commands show in red:
+Formulas that can't be parsed (missing arguments like $\frac{1}{$, unknown commands, unclosed
+groups like $x^{2$ or $\left( \frac{a}{b}$, or mismatched braces like $a}b$) fail closed and show
+their source in red:
 
 $$\begin{matrix} a & b \end{matrx}$$
-
-It even recovers from $x^{2$ and $\left( \frac{a}{b}$. Errors it can't recover from show the
-source in red instead of a formula: $a}b$ and
 
 $$\frac{1}{2}}$$
