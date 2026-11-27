@@ -1574,8 +1574,14 @@ fn followLink(index: u32) void {
             var full: [w.MAX_PATH_W]u16 = undefined;
             const path = resolveLocal(link, &full) orelse return;
             if (link.kind == .markdown) {
+                // Copy any `#fragment` before `loadFile` frees the old document's arena
+                // (which owns `link.target`).
+                var frag_buf: [256]u8 = undefined;
+                const raw_frag = fragmentOf(link.target);
+                const frag_len = @min(raw_frag.len, frag_buf.len);
+                @memcpy(frag_buf[0..frag_len], raw_frag[0..frag_len]);
                 pushHistory();
-                if (loadFile(path, false)) setAnchor(fragmentOf(link.target));
+                if (loadFile(path, false)) setAnchor(frag_buf[0..frag_len]);
             } else if (isRisky(path)) {
                 if (w.MessageBoxW(app.hwnd, L("This link points to a program or script. Run it?"), L("mdview"), w.MB_YESNO | w.MB_ICONWARNING) == w.IDYES)
                     shellOpen(path);
