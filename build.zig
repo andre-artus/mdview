@@ -5,26 +5,21 @@ pub fn build(b: *std.Build) void {
         .default_target = .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu },
     });
     const optimize = b.standardOptimizeOption(.{});
-    const md4c = b.dependency("md4c", .{});
+    const vellum = b.dependency("vellum", .{ .target = target, .optimize = optimize });
     const qwire = b.dependency("qwire", .{ .target = target, .optimize = optimize });
 
     const mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = true, // md4c needs malloc & friends
     });
+    mod.addImport("vellum", vellum.module("vellum"));
     mod.addImport("qmath", qwire.module("math"));
     mod.addImport("qsvg", qwire.module("svg"));
     mod.addImport("qdraw", qwire.module("draw"));
     mod.addImport("qdiag", qwire.module("diag"));
     mod.addImport("qcss", qwire.module("css"));
     mod.addImport("qwin", qwire.module("win"));
-    mod.addCSourceFiles(.{
-        .root = md4c.path("src"),
-        .files = &.{ "md4c.c", "entity.c" },
-        .flags = &.{ "-std=c99", "-DMD4C_USE_UTF8" },
-    });
     for ([_][]const u8{ "user32", "kernel32", "gdi32", "d2d1", "dwrite", "shell32", "advapi32", "dwmapi", "ole32", "shlwapi" }) |lib| {
         mod.linkSystemLibrary(lib, .{});
     }
@@ -38,7 +33,6 @@ pub fn build(b: *std.Build) void {
         .win32_manifest = b.path("src/mdview.manifest"),
     });
     exe.subsystem = .windows;
-    exe.mingw_unicode_entry_point = true;
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
@@ -51,23 +45,18 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/doc.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = true,
     });
-    test_mod.addCSourceFiles(.{
-        .root = md4c.path("src"),
-        .files = &.{ "md4c.c", "entity.c" },
-        .flags = &.{ "-std=c99", "-DMD4C_USE_UTF8" },
-    });
+    test_mod.addImport("vellum", vellum.module("vellum"));
     test_mod.addAnonymousImport("handbook.md", .{ .root_source_file = b.path("samples/handbook.md") });
     const tests = b.addTest(.{ .root_module = test_mod });
     const test_step = b.step("test", "Run parser and image tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+
     // SVG size parsing and rendering tests in images.zig.
     const img_mod = b.createModule(.{
         .root_source_file = b.path("src/images.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = true,
     });
     img_mod.addImport("qsvg", qwire.module("svg"));
     img_mod.addImport("qdraw", qwire.module("draw"));
@@ -76,12 +65,12 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{ "user32", "kernel32", "ole32" }) |lib| img_mod.linkSystemLibrary(lib, .{});
     const img_tests = b.addTest(.{ .root_module = img_mod });
     test_step.dependOn(&b.addRunArtifact(img_tests).step);
+
     // LaTeX math typesetting + HwndRenderTarget Direct2D integration tests.
     const math_mod = b.createModule(.{
         .root_source_file = b.path("src/math.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = true,
     });
     math_mod.addImport("qmath", qwire.module("math"));
     math_mod.addImport("qdraw", qwire.module("draw"));
@@ -90,6 +79,7 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{ "user32", "kernel32", "d2d1", "dwrite" }) |lib| math_mod.linkSystemLibrary(lib, .{});
     const math_tests = b.addTest(.{ .root_module = math_mod });
     test_step.dependOn(&b.addRunArtifact(math_tests).step);
+
     // Warnings grouping and formatting tests.
     const warn_mod = b.createModule(.{
         .root_source_file = b.path("src/warnings.zig"),
@@ -99,6 +89,7 @@ pub fn build(b: *std.Build) void {
     warn_mod.addImport("qdiag", qwire.module("diag"));
     const warn_tests = b.addTest(.{ .root_module = warn_mod });
     test_step.dependOn(&b.addRunArtifact(warn_tests).step);
+
     // Document CSS styling tests.
     const style_mod = b.createModule(.{
         .root_source_file = b.path("src/style.zig"),
@@ -109,12 +100,12 @@ pub fn build(b: *std.Build) void {
     style_mod.addImport("qdiag", qwire.module("diag"));
     const style_tests = b.addTest(.{ .root_module = style_mod });
     test_step.dependOn(&b.addRunArtifact(style_tests).step);
+
     // Path helpers in files.zig.
     const files_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/files.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = true,
     }) });
     test_step.dependOn(&b.addRunArtifact(files_tests).step);
 }

@@ -6,7 +6,7 @@
 const std = @import("std");
 const qdiag = @import("qdiag");
 
-pub const Source = enum { utf8, math, svg };
+pub const Source = enum { utf8, markdown, math, svg };
 
 pub const Entry = struct {
     source: Source,
@@ -128,12 +128,15 @@ pub const List = struct {
             return w.buffered();
         }
         var n_utf8: u32 = 0;
+        var n_md: u32 = 0;
         var n_math: u32 = 0;
         var n_font: u32 = 0;
         var n_svg: u32 = 0;
         for (self.items.items) |e| {
             if (e.source == .utf8) {
                 n_utf8 += e.count;
+            } else if (e.source == .markdown) {
+                n_md += e.count;
             } else if (e.kind == .font_substitution or e.kind == .missing_font) {
                 n_font += e.count;
             } else if (e.source == .math) {
@@ -145,6 +148,7 @@ pub const List = struct {
         w.print("\u{26A0}  {d} warning{s}: ", .{ self.total, if (self.total == 1) "" else "s" }) catch {};
         var first = true;
         appendCat(&w, &first, n_utf8, "UTF-8 error", "UTF-8 errors");
+        appendCat(&w, &first, n_md, "Markdown issue", "Markdown issues");
         appendCat(&w, &first, n_math, "math issue", "math issues");
         appendCat(&w, &first, n_font, "font fallback", "font fallbacks");
         appendCat(&w, &first, n_svg, "SVG issue", "SVG issues");

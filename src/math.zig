@@ -15,7 +15,7 @@ const qdiag = @import("qdiag");
 const qwin = @import("qwin");
 const warnings = @import("warnings.zig");
 
-const gpa = std.heap.c_allocator;
+const gpa = std.heap.smp_allocator;
 
 /// Sentinel foreground colour passed to `qmath.typeset`: any command carrying this colour
 /// is recoloured to the block's/theme's foreground at draw time, while explicit `\color` /

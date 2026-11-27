@@ -19,7 +19,7 @@ const stylem = @import("style.zig");
 pub const WM_IMAGE = w.WM_APP + 1;
 /// Longest side of a decoded image, in pixels (bounds memory for large photos).
 const max_side = 2048;
-const gpa = std.heap.c_allocator; // also used from the worker thread
+const gpa = std.heap.smp_allocator; // thread-safe pure-Zig allocator (also used from worker thread)
 
 pub const State = enum { pending, ready, missing, failed, remote };
 

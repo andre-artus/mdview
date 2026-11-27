@@ -4,9 +4,8 @@
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0xb6a31838ac8ffb4d,
     .dependencies = .{
-        .md4c = .{
-            .url = "https://github.com/mity/md4c/archive/refs/tags/release-0.5.2.tar.gz",
-            .hash = "N-V-__8AABchEAAlECji-MmwhoTDo_4aoyB1HkgVStV-vfho",
+        .vellum = .{
+            .path = "../vellum",
         },
         .qwire = .{
             .path = "../qwire",

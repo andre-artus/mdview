@@ -1,4 +1,4 @@
-//! mdview: a small native Markdown viewer (Win32 + Direct2D + DirectWrite + md4c).
+//! mdview: a small native Markdown viewer (Win32 + Direct2D + DirectWrite + vellum + qwire).
 
 const std = @import("std");
 const w = @import("win32.zig");
@@ -16,7 +16,7 @@ const stylem = @import("style.zig");
 const shell = @import("shell.zig");
 const L = w.L;
 
-const gpa = std.heap.c_allocator; // libc is linked for md4c anyway
+const gpa = std.heap.smp_allocator;
 const TIMER_RELOAD = 1;
 const TIMER_AUTOSCROLL = 2; // while drag-selecting past the window edge
 const TIMER_NOTICE = 3; // hides the notice
@@ -986,7 +986,18 @@ fn refreshWarnings(force: bool) void {
         app.warns.add(.{ .source = .utf8, .kind = .syntax, .origin = "UTF-8", .message = s });
     }
     math.collectWarnings(&app.warns);
-    if (app.doc) |d| app.imgs.collectWarnings(d, &app.warns);
+    if (app.doc) |d| {
+        for (d.diagnostics.items) |md_diag| {
+            app.warns.add(.{
+                .source = .markdown,
+                .kind = .syntax,
+                .origin = "markdown",
+                .location = .{ .line = md_diag.line, .column = md_diag.column },
+                .message = md_diag.message,
+            });
+        }
+        app.imgs.collectWarnings(d, &app.warns);
+    }
     app.doc_style.collectWarnings(&app.warns);
     app.res.collectWarnings(&app.warns);
 

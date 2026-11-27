@@ -1,8 +1,8 @@
-//! Document model: md4c events flattened into a list of blocks with styled
-//! UTF-16 text runs (ready for DirectWrite). No Windows dependencies.
+//! Document model: vellum push events flattened into a list of blocks with styled
+//! UTF-16 text runs (ready for DirectWrite). Pure Zig, no Windows dependencies.
 
 const std = @import("std");
-const md = @import("md4c.zig");
+const vellum = @import("vellum");
 const Allocator = std.mem.Allocator;
 
 pub const Style = packed struct(u16) {
@@ -171,11 +171,11 @@ pub const Dialect = enum {
     github,
     obsidian,
 
-    pub fn flags(d: Dialect) c_uint {
+    pub fn extensions(d: Dialect) vellum.Extensions {
         return switch (d) {
-            .commonmark => 0,
-            .github => md.DIALECT_GITHUB | md.FLAG_LATEXMATHSPANS,
-            .obsidian => md.DIALECT_GITHUB | md.FLAG_LATEXMATHSPANS | md.FLAG_WIKILINKS,
+            .commonmark => .commonmark,
+            .github => .github_mdview,
+            .obsidian => .obsidian,
         };
     }
     pub fn name(d: Dialect) []const u8 {
@@ -201,6 +201,14 @@ pub const FrontMatter = struct {
     header_includes: []const u8 = "",
 };
 
+/// Diagnostic produced by `vellum` during Markdown parsing (e.g. unclosed front matter,
+/// unclosed LaTeX environment, undefined footnote reference).
+pub const MarkdownDiag = struct {
+    line: u32,
+    column: u32,
+    message: []const u8,
+};
+
 pub const Doc = struct {
     arena: std.heap.ArenaAllocator,
     meta: FrontMatter = .{},
@@ -212,6 +220,7 @@ pub const Doc = struct {
     images: std.ArrayList(Image) = .empty,
     callouts: std.ArrayList(Callout) = .empty,
     footnotes: std.ArrayList(Footnote) = .empty, // in number order (1, 2, ...)
+    diagnostics: std.ArrayList(MarkdownDiag) = .empty,
     anchors: std.StringHashMapUnmanaged(u32) = .empty, // heading slug -> block (see findHeading)
 
     pub fn deinit(self: *Doc) void {
@@ -433,241 +442,35 @@ pub fn parse(gpa: Allocator, source: []const u8, dialect: Dialect) !*Doc {
     doc.* = .{ .arena = arena };
     errdefer doc.deinit();
 
-    const fm = try extractFrontMatter(doc.arena.allocator(), source);
-    doc.meta = fm.meta;
-    const fns = try extractFootnotes(doc.arena.allocator(), fm.body);
-    // Labels point into `source`, which the caller may free once parsing is done.
-    for (fns.notes) |n| try doc.footnotes.append(doc.arena.allocator(), .{ .label = try doc.arena.allocator().dupe(u8, n.label) });
-    const src = try fenceRawLatex(doc.arena.allocator(), fns.body);
     // UTF-16 never needs more code units than UTF-8 has bytes.
-    try doc.text.ensureTotalCapacity(doc.arena.allocator(), src.len + 64);
+    try doc.text.ensureTotalCapacity(doc.arena.allocator(), source.len + 64);
+
+    var diag = vellum.Diagnostics.init(gpa);
+    defer diag.deinit();
 
     var b: Builder = .{ .doc = doc, .gpa = doc.arena.allocator() };
-    const parser: md.Parser = .{
-        .flags = dialect.flags(),
-        .enter_block = Builder.enterBlock,
-        .leave_block = Builder.leaveBlock,
-        .enter_span = Builder.enterSpan,
-        .leave_span = Builder.leaveSpan,
-        .text = Builder.onText,
-    };
-    const rc = md.md_parse(src.ptr, @intCast(src.len), &parser, &b);
-    if (b.failed) return error.OutOfMemory;
-    if (rc != 0) return error.ParseFailed;
+    try vellum.parse(gpa, source, .{
+        .extensions = dialect.extensions(),
+        .diagnostics = &diag,
+    }, &b);
 
-    // Footnote section: a rule, then each note as a numbered list item.
-    if (fns.notes.len > 0) {
-        try b.closeImplicit();
-        b.quote = 0;
-        b.nlists = 0;
-        b.pending = .none;
-        b.open = .{ .kind = .hr, .text_start = b.textLen(), .run_start = @intCast(doc.runs.items.len) };
-        try b.finish();
-        for (fns.notes, 0..) |n, k| {
-            doc.footnotes.items[k].block = @intCast(doc.blocks.items.len);
-            const tight = std.mem.indexOf(u8, std.mem.trim(u8, n.content, " \t\n"), "\n\n") == null;
-            b.lists[0] = .{ .ordered = true, .next = @intCast(k + 2), .tight = tight };
-            b.nlists = 1;
-            b.pending = .{ .number = @intCast(k + 1) };
-            b.item_start = true;
-            const note = try fenceRawLatex(doc.arena.allocator(), n.content);
-            if (md.md_parse(note.ptr, @intCast(note.len), &parser, &b) != 0 or b.failed) return error.ParseFailed;
-            try b.closeImplicit();
-        }
-        b.nlists = 0;
+    for (diag.items.items) |d| {
+        try doc.diagnostics.append(doc.arena.allocator(), .{
+            .line = d.line,
+            .column = d.column,
+            .message = try doc.arena.allocator().dupe(u8, d.message),
+        });
     }
+
     try doc.buildAnchors();
     return doc;
 }
 
-// ---------------------------------------------------------------- footnotes
-
-const FootnoteSrc = struct { label: []const u8, content: []const u8 };
-
-/// GFM/Pandoc footnotes (md4c has none): `[^label]: text` definitions (with indented or lazy
-/// continuation lines) are cut out; `[^label]` references, and Pandoc's inline `^[text]`,
-/// become superscript number links (`[²](#fn-label)`), numbered in order of first use. Notes
-/// come back in that order, each ending with a link back to its reference.
-fn extractFootnotes(a: Allocator, src: []const u8) !struct { body: []const u8, notes: []FootnoteSrc } {
-    if (std.mem.indexOf(u8, src, "[^") == null and std.mem.indexOf(u8, src, "^[") == null)
-        return .{ .body = src, .notes = &.{} };
-    var lines: std.ArrayList([]const u8) = .empty;
-    var it = std.mem.splitScalar(u8, src, '\n');
-    while (it.next()) |l| try lines.append(a, std.mem.trimEnd(u8, l, "\r"));
-
-    // Pass 1: definitions (outside code fences).
-    var defs: std.ArrayList(FootnoteSrc) = .empty;
-    const removed = try a.alloc(bool, lines.items.len);
-    @memset(removed, false);
-    var fence: ?[]const u8 = null;
-    var i: usize = 0;
-    while (i < lines.items.len) : (i += 1) {
-        const t = lineContent(lines.items[i]);
-        if (fence) |f| {
-            if (std.mem.startsWith(u8, t, f) and std.mem.trim(u8, t[f.len..], " \t").len == 0) fence = null;
-            continue;
-        }
-        if (fenceOpen(t)) |f| {
-            fence = f;
-            continue;
-        }
-        const def = footnoteDef(t) orelse continue;
-        var content: std.ArrayList(u8) = .empty;
-        try content.appendSlice(a, def.rest);
-        removed[i] = true;
-        var j = i + 1;
-        var prev_blank = false;
-        while (j < lines.items.len) : (j += 1) {
-            const l = lines.items[j];
-            const blank = std.mem.trim(u8, l, " \t").len == 0;
-            if (blank) {
-                // A blank line belongs to the note only if an indented line follows.
-                var k = j + 1;
-                while (k < lines.items.len and std.mem.trim(u8, lines.items[k], " \t").len == 0) k += 1;
-                if (k >= lines.items.len or indentOf(lines.items[k]) < 4) break;
-                try content.append(a, '\n');
-                removed[j] = true;
-                prev_blank = true;
-                continue;
-            }
-            if (footnoteDef(lineContent(l)) != null) break;
-            if (indentOf(l) >= 4) {
-                try content.append(a, '\n');
-                try content.appendSlice(a, l[4..]);
-            } else if (!prev_blank) {
-                try content.append(a, '\n'); // lazy continuation of the note's paragraph
-                try content.appendSlice(a, l);
-            } else break;
-            removed[j] = true;
-            prev_blank = false;
-        }
-        var dup = false;
-        for (defs.items) |d| dup = dup or std.mem.eql(u8, d.label, def.label);
-        if (!dup) try defs.append(a, .{ .label = def.label, .content = content.items });
-        i = j - 1;
-    }
-
-    // Pass 2: references, numbered in order of first use.
-    var notes: std.ArrayList(FootnoteSrc) = .empty;
-    var body: std.ArrayList(u8) = .empty;
-    try body.ensureTotalCapacity(a, src.len + 64);
-    fence = null;
-    var inline_count: usize = 0;
-    for (lines.items, 0..) |line, li| {
-        if (removed[li]) continue;
-        const t = lineContent(line);
-        if (fence) |f| {
-            if (std.mem.startsWith(u8, t, f) and std.mem.trim(u8, t[f.len..], " \t").len == 0) fence = null;
-            try body.appendSlice(a, line);
-            try body.append(a, '\n');
-            continue;
-        }
-        if (fenceOpen(t)) |f| {
-            fence = f;
-            try body.appendSlice(a, line);
-            try body.append(a, '\n');
-            continue;
-        }
-        var p: usize = 0;
-        var ticks: usize = 0; // inside an inline code span when odd
-        while (p < line.len) {
-            const c = line[p];
-            if (c == '`') ticks += 1;
-            if (ticks % 2 == 0 and c == '[' and p + 1 < line.len and line[p + 1] == '^') {
-                if (std.mem.indexOfScalarPos(u8, line, p + 2, ']')) |close| {
-                    const label = line[p + 2 .. close];
-                    const d = for (defs.items) |d| {
-                        if (std.mem.eql(u8, d.label, label)) break d;
-                    } else null;
-                    if (d != null and label.len > 0) {
-                        try appendRef(a, &body, &notes, d.?, label);
-                        p = close + 1;
-                        continue;
-                    }
-                }
-            }
-            if (ticks % 2 == 0 and c == '^' and p + 1 < line.len and line[p + 1] == '[') {
-                if (matchBracket(line, p + 1)) |close| {
-                    inline_count += 1;
-                    const label = try std.fmt.allocPrint(a, "inline-{d}", .{inline_count});
-                    try appendRef(a, &body, &notes, .{ .label = label, .content = line[p + 2 .. close] }, label);
-                    p = close + 1;
-                    continue;
-                }
-            }
-            try body.append(a, c);
-            p += 1;
-        }
-        try body.append(a, '\n');
-    }
-
-    // Each note ends with a link back to its reference.
-    for (notes.items) |*n| {
-        const trimmed = std.mem.trimEnd(u8, n.content, " \t\n");
-        const nl = std.mem.lastIndexOfScalar(u8, trimmed, '\n');
-        const last = trimmed[if (nl) |k| k + 1 else 0..];
-        // After a code fence or indented code the link needs its own paragraph.
-        const own = nl != null and (indentOf(last) >= 4 or fenceOpen(lineContent(last)) != null);
-        n.content = try std.fmt.allocPrint(a, "{s}{s}[\u{21A9}](#fnref-{s})\n", .{ trimmed, if (own) "\n\n" else " ", n.label });
-    }
-    return .{ .body = body.items, .notes = notes.items };
-}
-
-fn appendRef(a: Allocator, body: *std.ArrayList(u8), notes: *std.ArrayList(FootnoteSrc), d: FootnoteSrc, label: []const u8) !void {
-    var num: usize = 0;
-    for (notes.items, 1..) |n, k| if (std.mem.eql(u8, n.label, label)) {
-        num = k;
-    };
-    if (num == 0) {
-        try notes.append(a, d);
-        num = notes.items.len;
-    }
-    try body.append(a, '[');
-    try appendSuperscript(a, body, num);
-    try body.print(a, "](#fn-{s})", .{label});
-}
-
-fn appendSuperscript(a: Allocator, out: *std.ArrayList(u8), n: usize) !void {
-    const sup = [_][]const u8{ "\u{2070}", "\u{00B9}", "\u{00B2}", "\u{00B3}", "\u{2074}", "\u{2075}", "\u{2076}", "\u{2077}", "\u{2078}", "\u{2079}" };
+fn appendSuperscript(a: Allocator, out: *std.ArrayList(u16), n: u32) !void {
+    const sup = [_]u16{ 0x2070, 0x00B9, 0x00B2, 0x00B3, 0x2074, 0x2075, 0x2076, 0x2077, 0x2078, 0x2079 };
     var buf: [20]u8 = undefined;
     const digits = std.fmt.bufPrint(&buf, "{d}", .{n}) catch return;
-    for (digits) |c| try out.appendSlice(a, sup[c - '0']);
-}
-
-/// `[^label]: rest` at the start of a line.
-fn footnoteDef(t: []const u8) ?struct { label: []const u8, rest: []const u8 } {
-    if (!std.mem.startsWith(u8, t, "[^")) return null;
-    const close = std.mem.indexOfScalar(u8, t, ']') orelse return null;
-    if (close + 1 >= t.len or t[close + 1] != ':' or close == 2) return null;
-    const label = t[2..close];
-    for (label) |c| if (c == ' ' or c == '\t') return null;
-    return .{ .label = label, .rest = std.mem.trim(u8, t[close + 2 ..], " \t") };
-}
-
-fn indentOf(line: []const u8) usize {
-    var n: usize = 0;
-    for (line) |c| {
-        if (c == ' ') n += 1 else if (c == '\t') n += 4 else break;
-    }
-    return n;
-}
-
-/// Index of the ']' matching the '[' at `open`.
-fn matchBracket(line: []const u8, open: usize) ?usize {
-    var depth: usize = 0;
-    var k = open;
-    while (k < line.len) : (k += 1) {
-        switch (line[k]) {
-            '[' => depth += 1,
-            ']' => {
-                depth -= 1;
-                if (depth == 0) return k;
-            },
-            '\\' => k += 1,
-            else => {},
-        }
-    }
-    return null;
+    for (digits) |c| try out.append(a, sup[c - '0']);
 }
 
 fn isWordChar(c: u16) bool {
@@ -684,308 +487,6 @@ fn fold(c: u16) u16 {
 
 fn isBlank(c: u16) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x2028;
-}
-
-// ---------------------------------------------------------------- raw LaTeX (Pandoc's raw_tex)
-
-const raw_fence = "~~~~~~";
-
-/// Pandoc treats `\begin{env}...\end{env}` and lone commands like `\newpage` at the start of
-/// a line (outside math) as raw LaTeX. md4c would make them paragraph text, with any `$...$`
-/// inside them typeset as math. This pass wraps them in ```{=latex} fences (Pandoc's raw
-/// attribute syntax), which the builder turns into .raw blocks. Nested TikZ pictures, which
-/// can't be shown, collapse to a one-line note.
-fn fenceRawLatex(a: Allocator, src: []const u8) ![]const u8 {
-    if (std.mem.indexOf(u8, src, "\\") == null and std.mem.indexOf(u8, src, "$$") == null) return src;
-    var lines: std.ArrayList([]const u8) = .empty;
-    var it = std.mem.splitScalar(u8, src, '\n');
-    while (it.next()) |l| try lines.append(a, l);
-
-    var out: std.ArrayList(u8) = .empty;
-    try out.ensureTotalCapacity(a, src.len + 64);
-    var fence: ?[]const u8 = null; // open code fence (``` or ~~~ run)
-    var in_math = false; // inside a $$ ... $$ display spanning lines
-    var changed = false;
-    var i: usize = 0;
-    while (i < lines.items.len) : (i += 1) {
-        const line = lines.items[i];
-        const t = lineContent(line);
-        if (fence) |f| {
-            if (std.mem.startsWith(u8, t, f) and std.mem.trim(u8, t[f.len..], " \t\r").len == 0) fence = null;
-        } else if (fenceOpen(t)) |f| {
-            fence = f;
-        } else if (!in_math) {
-            // A $$ that opens a line and closes on a later one: make it a math fence, so its
-            // lines aren't read as Markdown (e.g. "+ 2.50 \\" in an array is not a list item).
-            if (displayEnd(lines.items, i)) |j| {
-                const indent = line[0 .. line.len - std.mem.trimStart(u8, line, " ").len];
-                try out.appendSlice(a, indent);
-                try out.appendSlice(a, raw_fence ++ "math\n");
-                for (lines.items[i .. j + 1], i..) |l, k| {
-                    var body = std.mem.trimEnd(u8, l, " \t\r");
-                    if (k == i) body = std.mem.trimStart(u8, body, " ")[2..];
-                    if (k == j) body = body[0 .. body.len - 2];
-                    if (std.mem.trim(u8, body, " \t").len == 0) continue;
-                    try out.appendSlice(a, body);
-                    try out.append(a, '\n');
-                }
-                try out.appendSlice(a, indent);
-                try out.appendSlice(a, raw_fence ++ "\n");
-                i = j;
-                changed = true;
-                continue;
-            }
-            if (envName(t)) |name| if (findEnd(lines.items, i, name)) |j| {
-                if (std.mem.eql(u8, name, "tcolorbox")) {
-                    try appendTcolorbox(a, &out, lines.items[i .. j + 1]);
-                } else {
-                    try out.appendSlice(a, raw_fence ++ "{=latex}\n");
-                    try appendCollapsingTikz(a, &out, lines.items[i .. j + 1]);
-                    try out.appendSlice(a, raw_fence ++ "\n");
-                }
-                i = j;
-                changed = true;
-                continue;
-            };
-            if (isPageCommandLine(t)) {
-                try out.appendSlice(a, raw_fence ++ "{=latex}\n");
-                try out.appendSlice(a, t);
-                try out.appendSlice(a, "\n" ++ raw_fence ++ "\n");
-                changed = true;
-                continue;
-            }
-        }
-        if (fence == null and std.mem.count(u8, line, "$$") % 2 == 1) in_math = !in_math;
-        try out.appendSlice(a, line);
-        if (i + 1 < lines.items.len) try out.append(a, '\n');
-    }
-    return if (changed) out.items else src;
-}
-
-/// If line `i` opens a display formula with `$$` (and nothing closes it on the same line),
-/// the index of the line whose end closes it.
-fn displayEnd(lines: []const []const u8, i: usize) ?usize {
-    const first = std.mem.trim(u8, lines[i], " \t\r");
-    if (!std.mem.startsWith(u8, first, "$$") or std.mem.count(u8, first, "$$") != 1) return null;
-    var k = i + 1;
-    while (k < lines.len) : (k += 1) {
-        const l = std.mem.trim(u8, lines[k], " \t\r");
-        if (l.len == 0) return null; // a blank line ends the paragraph: not a formula
-        const n = std.mem.count(u8, l, "$$");
-        if (n == 0) continue;
-        return if (n == 1 and std.mem.endsWith(u8, l, "$$")) k else null;
-    }
-    return null;
-}
-
-/// Line without up to 3 leading spaces and a trailing CR.
-fn lineContent(line: []const u8) []const u8 {
-    var s = line;
-    var n: usize = 0;
-    while (n < 3 and s.len > 0 and s[0] == ' ') : (n += 1) s = s[1..];
-    return std.mem.trimEnd(u8, s, "\r");
-}
-
-fn fenceOpen(t: []const u8) ?[]const u8 {
-    for ([_]u8{ '`', '~' }) |ch| {
-        var n: usize = 0;
-        while (n < t.len and t[n] == ch) n += 1;
-        if (n >= 3) return t[0..n];
-    }
-    return null;
-}
-
-/// "tcolorbox" from a line starting with "\begin{tcolorbox}...".
-fn envName(t: []const u8) ?[]const u8 {
-    if (!std.mem.startsWith(u8, t, "\\begin{")) return null;
-    const close = std.mem.indexOfScalarPos(u8, t, 7, '}') orelse return null;
-    const name = t[7..close];
-    if (name.len == 0) return null;
-    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '*') return null;
-    return name;
-}
-
-/// Index of the line holding the matching \end{name} (nesting of the same name counted).
-fn findEnd(lines: []const []const u8, start: usize, name: []const u8) ?usize {
-    var depth: usize = 0;
-    var begin_buf: [80]u8 = undefined;
-    var end_buf: [80]u8 = undefined;
-    const begin_tag = std.fmt.bufPrint(&begin_buf, "\\begin{{{s}}}", .{name}) catch return null;
-    const end_tag = std.fmt.bufPrint(&end_buf, "\\end{{{s}}}", .{name}) catch return null;
-    for (lines[start..], start..) |l, k| {
-        depth += std.mem.count(u8, l, begin_tag);
-        const ends = std.mem.count(u8, l, end_tag);
-        if (ends >= depth) return k;
-        depth -= ends;
-    }
-    return null;
-}
-
-fn appendCollapsingTikz(a: Allocator, out: *std.ArrayList(u8), lines: []const []const u8) !void {
-    var in_tikz: usize = 0;
-    for (lines, 0..) |l, k| {
-        const inner = k > 0 and k + 1 < lines.len; // the outer \begin/\end lines stay
-        if (inner and in_tikz == 0 and std.mem.indexOf(u8, l, "\\begin{tikzpicture}") != null) {
-            try out.appendSlice(a, "[TikZ drawing not shown]\n");
-            in_tikz = 1;
-            if (std.mem.indexOf(u8, l, "\\end{tikzpicture}") != null) in_tikz = 0;
-            continue;
-        }
-        if (in_tikz > 0) {
-            if (std.mem.indexOf(u8, l, "\\end{tikzpicture}") != null) in_tikz = 0;
-            continue;
-        }
-        try out.appendSlice(a, std.mem.trimEnd(u8, l, "\r"));
-        try out.append(a, '\n');
-    }
-}
-
-/// `\begin{tcolorbox}[title=T, colback=C, colframe=F] ... \tcblower ... \end{tcolorbox}`
-/// becomes a callout blockquote: `> [!tcolorbox|colback=C|colframe=F] T`, the body as
-/// Markdown, `\tcblower` as a divider, and nested TikZ as a raw (placeholder) block.
-fn appendTcolorbox(a: Allocator, out: *std.ArrayList(u8), lines: []const []const u8) !void {
-    const first = lineContent(lines[0]);
-    var rest = first["\\begin{tcolorbox}".len..];
-    var title: []const u8 = "";
-    var back: []const u8 = "";
-    var frame: []const u8 = "";
-    if (rest.len > 0 and rest[0] == '[') {
-        const close = std.mem.indexOfScalar(u8, rest, ']') orelse rest.len - 1;
-        var opts = OptionIterator{ .s = rest[1..close] };
-        while (opts.next()) |kv| {
-            if (std.mem.eql(u8, kv.key, "title")) title = kv.value;
-            if (std.mem.eql(u8, kv.key, "colback")) back = kv.value;
-            if (std.mem.eql(u8, kv.key, "colframe")) frame = kv.value;
-        }
-        rest = rest[@min(close + 1, rest.len)..];
-    }
-    try out.appendSlice(a, "\n> [!tcolorbox");
-    if (back.len > 0) try out.print(a, "|colback={s}", .{back});
-    if (frame.len > 0) try out.print(a, "|colframe={s}", .{frame});
-    try out.print(a, "] {s}\n>\n", .{title});
-
-    var body: std.ArrayList([]const u8) = .empty;
-    if (std.mem.trim(u8, rest, " \t\r").len > 0) try body.append(a, rest);
-    for (lines[1 .. lines.len - 1]) |l| try body.append(a, l);
-    const last = lineContent(lines[lines.len - 1]);
-    const before_end = last[0 .. std.mem.indexOf(u8, last, "\\end{tcolorbox}") orelse 0];
-    if (std.mem.trim(u8, before_end, " \t\r").len > 0) try body.append(a, before_end);
-
-    var k: usize = 0;
-    while (k < body.items.len) : (k += 1) {
-        const l = std.mem.trim(u8, body.items[k], " \t\r");
-        if (std.mem.startsWith(u8, l, "\\tcblower")) {
-            try out.appendSlice(a, ">\n> ---\n>\n");
-        } else if (std.mem.indexOf(u8, l, "\\begin{tikzpicture}") != null) {
-            while (k < body.items.len and std.mem.indexOf(u8, body.items[k], "\\end{tikzpicture}") == null) k += 1;
-            try out.appendSlice(a, ">\n> " ++ raw_fence ++ "{=latex}\n> \\begin{tikzpicture}\n> \\end{tikzpicture}\n> " ++ raw_fence ++ "\n>\n");
-        } else {
-            try out.print(a, "> {s}\n", .{l});
-        }
-    }
-    try out.appendSlice(a, "\n");
-}
-
-/// key=value pairs of a LaTeX option list, split at top-level commas; braces around a
-/// value are removed.
-const OptionIterator = struct {
-    s: []const u8,
-    pos: usize = 0,
-
-    fn next(it: *OptionIterator) ?struct { key: []const u8, value: []const u8 } {
-        while (it.pos < it.s.len) {
-            var depth: usize = 0;
-            const start = it.pos;
-            while (it.pos < it.s.len) : (it.pos += 1) {
-                switch (it.s[it.pos]) {
-                    '{' => depth += 1,
-                    '}' => depth -|= 1,
-                    ',' => if (depth == 0) break,
-                    else => {},
-                }
-            }
-            const item = std.mem.trim(u8, it.s[start..it.pos], " \t");
-            it.pos += 1;
-            const eq = std.mem.indexOfScalar(u8, item, '=') orelse continue;
-            var v = std.mem.trim(u8, item[eq + 1 ..], " \t");
-            if (v.len >= 2 and v[0] == '{' and v[v.len - 1] == '}') v = v[1 .. v.len - 1];
-            return .{ .key = std.mem.trim(u8, item[0..eq], " \t"), .value = v };
-        }
-        return null;
-    }
-};
-
-const page_commands = [_][]const u8{ "newpage", "clearpage", "cleardoublepage", "pagebreak" };
-
-fn isPageCommandLine(t: []const u8) bool {
-    const s = std.mem.trimEnd(u8, t, " \t");
-    if (s.len < 2 or s[0] != '\\') return false;
-    for (page_commands) |c| {
-        if (std.mem.startsWith(u8, s[1..], c)) {
-            const rest = s[1 + c.len ..];
-            if (rest.len == 0 or rest[0] == '[') return true;
-        }
-    }
-    return false;
-}
-
-/// Name of the environment a raw block starts with (UTF-16 text), if any.
-fn rawEnvName(t: []const u16) ?[]const u8 {
-    const S = struct {
-        var buf: [64]u8 = undefined;
-    };
-    const prefix = "\\begin{";
-    if (t.len < prefix.len) return null;
-    for (prefix, 0..) |c, k| if (t[k] != c) return null;
-    var n: usize = 0;
-    var k: usize = prefix.len;
-    while (k < t.len and t[k] != '}' and n < S.buf.len) : (k += 1) {
-        if (t[k] > 0x7f) return null;
-        S.buf[n] = @intCast(t[k]);
-        n += 1;
-    }
-    return S.buf[0..n];
-}
-
-fn isMathEnv(name: []const u8) bool {
-    const envs = [_][]const u8{ "equation", "align", "gather", "multline", "eqnarray", "displaymath", "math", "flalign", "alignat" };
-    const base = std.mem.trimEnd(u8, name, "*");
-    for (envs) |e| if (std.mem.eql(u8, base, e)) return true;
-    return false;
-}
-
-fn isPageCommand(t: []const u16) bool {
-    var buf: [32]u8 = undefined;
-    var n: usize = 0;
-    for (t) |c| {
-        if (n == buf.len or c > 0x7f) return false;
-        buf[n] = @intCast(c);
-        n += 1;
-    }
-    return isPageCommandLine(buf[0..n]);
-}
-
-fn extractFrontMatter(a: Allocator, src: []const u8) !struct { body: []const u8, meta: FrontMatter } {
-    var s = src;
-    if (std.mem.startsWith(u8, s, "\xEF\xBB\xBF")) s = s[3..];
-    for ([_][]const u8{ "---", "+++" }) |fence| {
-        if (!std.mem.startsWith(u8, s, fence)) continue;
-        const first_nl = std.mem.indexOfScalar(u8, s, '\n') orelse return .{ .body = s, .meta = .{} };
-        if (std.mem.trimEnd(u8, s[0..first_nl], " \t\r").len != 3) return .{ .body = s, .meta = .{} };
-        const fm_start = first_nl + 1;
-        var pos = fm_start;
-        while (pos < s.len) {
-            const nl = std.mem.indexOfScalarPos(u8, s, pos, '\n') orelse s.len;
-            const line = std.mem.trimEnd(u8, s[pos..nl], " \t\r");
-            if (std.mem.eql(u8, line, fence) or (fence[0] == '-' and std.mem.eql(u8, line, "..."))) {
-                const body = s[@min(nl + 1, s.len)..];
-                const meta = if (fence[0] == '-') try parseYamlFrontMatter(a, s[fm_start..pos]) else FrontMatter{};
-                return .{ .body = body, .meta = meta };
-            }
-            pos = nl + 1;
-        }
-    }
-    return .{ .body = s, .meta = .{} };
 }
 
 fn unquoteYaml(a: Allocator, raw: []const u8) ![]const u8 {
@@ -1145,19 +646,18 @@ const List = struct { ordered: bool, next: u32, tight: bool };
 const Open = struct {
     kind: Kind,
     level: u8 = 0,
+    raw: RawKind = .none,
     text_start: u32,
     run_start: u32,
     implicit: bool = false, // paragraph opened for bare text in a tight list item
     html: bool = false,
     img_start: u32 = 0,
     img_only: bool = true, // nothing but images (and whitespace) so far
-    first_break: u32 = std.math.maxInt(u32), // text position of the first line break
 };
 
 const Builder = struct {
     doc: *Doc,
     gpa: Allocator,
-    failed: bool = false,
 
     quote: u8 = 0,
     lists: [32]List = undefined,
@@ -1167,6 +667,7 @@ const Builder = struct {
 
     open: ?Open = null,
     run_floor: u32 = 0,
+    ignore_block: bool = false,
 
     // tables
     in_cell: bool = false,
@@ -1176,7 +677,16 @@ const Builder = struct {
     table_cols: u16 = 0,
     row: u32 = 0,
     col: u32 = 0,
-    in_head: bool = false,
+
+    // callouts
+    quote_callout: [32]u16 = @splat(0),
+    in_callout_title: bool = false,
+    title_text: u32 = 0,
+    title_callout: u16 = 0,
+
+    // footnotes
+    footnotes_started: bool = false,
+    fn_start_block: usize = 0,
 
     // inline style state
     bold: u16 = 0,
@@ -1192,16 +702,10 @@ const Builder = struct {
     link_stack: [16]u32 = undefined,
     nlink: u8 = 0,
     cur_img: u32 = no_link,
-    split_display: bool = false, // a $$...$$ span was split out of its paragraph
-    quote_callout: [32]u16 = @splat(0), // callout (index + 1) formed by each quote level
-    check_callout: u8 = 0, // quote level whose first paragraph may be a "[!type]" header
+    split_display: bool = false,
 
     // HTML tag stripping state
     in_tag: bool = false,
-
-    fn self(ud: ?*anyopaque) *Builder {
-        return @ptrCast(@alignCast(ud.?));
-    }
 
     fn style(b: *const Builder) Style {
         return .{
@@ -1222,54 +726,70 @@ const Builder = struct {
         return @intCast(b.doc.text.items.len);
     }
 
-    // --- block events
-
-    fn enterBlock(t: md.BLOCK, detail: ?*anyopaque, ud: ?*anyopaque) callconv(.c) c_int {
-        const b = self(ud);
-        b.enterBlockImpl(t, detail) catch {
-            b.failed = true;
-            return 1;
-        };
-        return 0;
-    }
-    fn leaveBlock(t: md.BLOCK, detail: ?*anyopaque, ud: ?*anyopaque) callconv(.c) c_int {
-        _ = detail;
-        const b = self(ud);
-        b.leaveBlockImpl(t) catch {
-            b.failed = true;
-            return 1;
-        };
+    fn innermostCallout(b: *const Builder) u16 {
+        var q: usize = @min(b.quote, b.quote_callout.len - 1);
+        while (q > 0) : (q -= 1) if (b.quote_callout[q] != 0) return b.quote_callout[q];
         return 0;
     }
 
-    fn enterBlockImpl(b: *Builder, t: md.BLOCK, detail: ?*anyopaque) !void {
-        switch (t) {
-            .doc, .thead, .tbody => {},
+    // --- vellum push-event callbacks
+
+    pub fn enterBlock(b: *Builder, block: vellum.Block, _: vellum.SourceSpan) !void {
+        switch (block) {
+            .document, .table_head, .table_body, .front_matter => {},
             else => try b.closeImplicit(),
         }
-        switch (t) {
-            .quote => {
+        switch (block) {
+            .document, .table_head, .table_body => {},
+            .front_matter => |fm| {
+                if (fm.kind == .yaml) {
+                    b.doc.meta = try parseYamlFrontMatter(b.gpa, fm.raw);
+                }
+            },
+            .block_quote => {
                 b.quote +|= 1;
                 if (b.quote < b.quote_callout.len) b.quote_callout[b.quote] = 0;
-                b.check_callout = b.quote;
             },
-            .ul, .ol => {
+            .callout => |c| {
+                b.quote +|= 1;
+                var co: Callout = .{
+                    .kind = CalloutKind.parse(c.kind_name),
+                    .quote = b.quote,
+                    .depth = @intCast(@min(b.nlists, 255)),
+                };
+                if (c.attrs.len > 0) {
+                    var parts = std.mem.splitScalar(u8, c.attrs, '|');
+                    while (parts.next()) |opt| {
+                        const eq = std.mem.indexOfScalar(u8, opt, '=') orelse continue;
+                        const v = try b.gpa.dupe(u8, opt[eq + 1 ..]);
+                        if (std.mem.eql(u8, opt[0..eq], "colback")) co.back = v;
+                        if (std.mem.eql(u8, opt[0..eq], "colframe")) co.frame = v;
+                    }
+                }
+                try b.doc.callouts.append(b.gpa, co);
+                const id: u16 = @intCast(b.doc.callouts.items.len);
+                if (b.quote < b.quote_callout.len) b.quote_callout[b.quote] = id;
+            },
+            .callout_title => {
+                b.in_callout_title = true;
+                b.title_callout = b.innermostCallout();
+                b.title_text = b.textLen();
+                b.run_floor = @intCast(b.doc.runs.items.len);
+            },
+            .list => |l| {
                 if (b.nlists < b.lists.len) {
-                    b.lists[b.nlists] = if (t == .ul) blk: {
-                        const d: *const md.UlDetail = @ptrCast(@alignCast(detail.?));
-                        break :blk .{ .ordered = false, .next = 0, .tight = d.is_tight != 0 };
-                    } else blk: {
-                        const d: *const md.OlDetail = @ptrCast(@alignCast(detail.?));
-                        break :blk .{ .ordered = true, .next = d.start, .tight = d.is_tight != 0 };
+                    b.lists[b.nlists] = .{
+                        .ordered = l.kind == .ordered,
+                        .next = l.start,
+                        .tight = l.tight,
                     };
                 }
                 b.nlists +|= 1;
             },
-            .li => {
-                const d: *const md.LiDetail = @ptrCast(@alignCast(detail.?));
+            .list_item => |li| {
                 b.item_start = true;
-                if (d.is_task != 0) {
-                    b.pending = .{ .task = d.task_mark != ' ' };
+                if (li.is_task) {
+                    b.pending = .{ .task = li.checked };
                 } else if (b.nlists > 0 and b.nlists <= b.lists.len) {
                     const l = &b.lists[b.nlists - 1];
                     if (l.ordered) {
@@ -1278,86 +798,126 @@ const Builder = struct {
                     } else b.pending = .{ .bullet = b.nlists - 1 };
                 }
             },
-            .hr => {
-                const start = b.textLen();
-                b.open = .{ .kind = .hr, .text_start = start, .run_start = @intCast(b.doc.runs.items.len) };
+            .thematic_break => {
+                b.open = .{ .kind = .hr, .text_start = b.textLen(), .run_start = @intCast(b.doc.runs.items.len) };
                 try b.finish();
             },
-            .h => {
-                const d: *const md.HDetail = @ptrCast(@alignCast(detail.?));
-                b.begin(.heading, @intCast(@min(d.level, 6)));
-            },
-            .code => {
-                const d: *const md.CodeDetail = @ptrCast(@alignCast(detail.?));
-                const lang = d.lang.slice();
-                const kind: Kind = if (std.ascii.eqlIgnoreCase(lang, "math")) .math else if (std.mem.eql(u8, lang, "{=latex}")) .raw else .code;
+            .heading => |h| b.begin(.heading, @intCast(@min(h.level, 6))),
+            .code_block => |cb| {
+                const kind: Kind = if (std.ascii.eqlIgnoreCase(cb.lang, "math"))
+                    .math
+                else if (std.mem.eql(u8, cb.lang, "{=latex}"))
+                    .raw
+                else
+                    .code;
                 b.begin(kind, 0);
             },
-            .html => {
+            .math_block => b.begin(.math, 0),
+            .raw_latex => |rl| switch (rl.kind) {
+                .page_break => b.ignore_block = true,
+                .math_env => b.begin(.math, 0),
+                .tikz => {
+                    b.begin(.raw, 0);
+                    b.open.?.raw = .tikz;
+                },
+                .tcolorbox, .other => {
+                    b.begin(.raw, 0);
+                    b.open.?.raw = .other;
+                },
+            },
+            .html_block => {
                 b.begin(.paragraph, 0);
                 b.open.?.html = true;
                 b.in_tag = false;
             },
-            .p => b.begin(.paragraph, 0),
-            .table => {
-                const d: *const md.TableDetail = @ptrCast(@alignCast(detail.?));
+            .paragraph => b.begin(.paragraph, 0),
+            .table => |t| {
                 b.table_cells = @intCast(b.doc.cells.items.len);
-                b.table_cols = @intCast(@min(d.col_count, 1024));
+                b.table_cols = @intCast(@min(t.alignments.len, 1024));
                 b.row = 0;
             },
-            .thead => b.in_head = true,
-            .tbody => b.in_head = false,
-            .tr => b.col = 0,
-            .th, .td => {
-                const d: *const md.TdDetail = @ptrCast(@alignCast(detail.?));
+            .table_row => b.col = 0,
+            .table_cell => |cell| {
                 b.in_cell = true;
                 b.cell_text = b.textLen();
                 b.run_floor = @intCast(b.doc.runs.items.len);
-                b.cell_align = switch (d.alignment) {
+                b.cell_align = switch (cell.alignment) {
                     .left => .left,
                     .center => .center,
                     .right => .right,
-                    else => .default,
+                    .default => .default,
                 };
             },
-            else => {},
+            .footnote_def => |fd| {
+                if (!b.footnotes_started) {
+                    b.footnotes_started = true;
+                    b.quote = 0;
+                    b.nlists = 0;
+                    b.pending = .none;
+                    b.open = .{ .kind = .hr, .text_start = b.textLen(), .run_start = @intCast(b.doc.runs.items.len) };
+                    try b.finish();
+                }
+                const slot = try b.ensureFootnote(fd.index, fd.label);
+                slot.block = @intCast(b.doc.blocks.items.len);
+                b.fn_start_block = b.doc.blocks.items.len;
+                b.lists[0] = .{ .ordered = true, .next = fd.index + 1, .tight = false };
+                b.nlists = 1;
+                b.pending = .{ .number = fd.index };
+                b.item_start = true;
+            },
         }
     }
 
-    fn leaveBlockImpl(b: *Builder, t: md.BLOCK) !void {
-        switch (t) {
-            .quote => {
+    pub fn leaveBlock(b: *Builder, block: vellum.Block, _: vellum.SourceSpan) !void {
+        switch (block) {
+            .document, .front_matter, .thematic_break, .table_head, .table_body => {},
+            .block_quote, .callout => {
                 try b.closeImplicit();
                 if (b.quote < b.quote_callout.len) b.quote_callout[b.quote] = 0;
                 b.quote -|= 1;
             },
-            .ul, .ol => {
+            .callout_title => {
+                if (b.title_callout != 0) {
+                    const co = &b.doc.callouts.items[b.title_callout - 1];
+                    co.title = .{ .start = b.title_text, .len = b.textLen() - b.title_text };
+                    co.title_runs = .{ .start = b.run_floor, .len = @as(u32, @intCast(b.doc.runs.items.len)) - b.run_floor };
+                }
+                b.in_callout_title = false;
+                b.title_callout = 0;
+            },
+            .list => {
                 try b.closeImplicit();
                 b.nlists -|= 1;
             },
-            .li => {
+            .list_item => {
                 try b.closeImplicit();
                 if (b.pending != .none) { // empty item: still show its marker
                     b.begin(.paragraph, 0);
                     try b.finish();
                 }
             },
-            .h, .code, .html, .p => try b.finish(),
-            .th, .td => {
+            .heading, .code_block, .math_block, .html_block, .paragraph => try b.finish(),
+            .raw_latex => {
+                if (b.ignore_block) {
+                    b.ignore_block = false;
+                } else {
+                    try b.finish();
+                }
+            },
+            .table_cell => |cell| {
                 const runs_start = b.run_floor;
                 try b.doc.cells.append(b.gpa, .{
                     .text = .{ .start = b.cell_text, .len = b.textLen() - b.cell_text },
                     .runs = .{ .start = runs_start, .len = @as(u32, @intCast(b.doc.runs.items.len)) - runs_start },
                     .row = b.row,
                     .col = b.col,
-                    .header = t == .th,
+                    .header = cell.header,
                     .alignment = b.cell_align,
                 });
                 b.in_cell = false;
                 b.col += 1;
             },
-            .tr => b.row += 1,
-            .thead => b.in_head = false,
+            .table_row => b.row += 1,
             .table => {
                 const n: u32 = @as(u32, @intCast(b.doc.cells.items.len)) - b.table_cells;
                 var blk = b.newBlock(.table);
@@ -1365,8 +925,42 @@ const Builder = struct {
                 blk.cols = b.table_cols;
                 try b.doc.blocks.append(b.gpa, blk);
             },
-            else => {},
+            .footnote_def => |fd| {
+                try b.closeImplicit();
+                // Append clickable backref arrow (`↩` -> `#fnref-label`) to the last paragraph of the note.
+                const target = try std.fmt.allocPrint(b.gpa, "#fnref-{s}", .{fd.label});
+                const blocks = b.doc.blocks.items;
+                if (blocks.len > b.fn_start_block and blocks[blocks.len - 1].kind == .paragraph and
+                    blocks[blocks.len - 1].text.start + blocks[blocks.len - 1].text.len == b.textLen() and
+                    blocks[blocks.len - 1].runs.start + blocks[blocks.len - 1].runs.len == b.doc.runs.items.len)
+                {
+                    const last = &b.doc.blocks.items[blocks.len - 1];
+                    b.run_floor = last.runs.start;
+                    try b.appendUnits(&.{' '});
+                    try b.pushLink(target, false, false);
+                    try b.appendUnits(&.{0x21A9});
+                    b.popLink();
+                    last.text.len = b.textLen() - last.text.start;
+                    last.runs.len = @as(u32, @intCast(b.doc.runs.items.len)) - last.runs.start;
+                } else {
+                    b.begin(.paragraph, 0);
+                    try b.pushLink(target, false, false);
+                    try b.appendUnits(&.{0x21A9});
+                    b.popLink();
+                    try b.finish();
+                }
+                b.nlists = 0;
+            },
         }
+    }
+
+    fn ensureFootnote(b: *Builder, index: u32, label: []const u8) !*Footnote {
+        while (b.doc.footnotes.items.len < index) {
+            try b.doc.footnotes.append(b.gpa, .{ .label = "" });
+        }
+        const f = &b.doc.footnotes.items[index - 1];
+        if (f.label.len == 0) f.label = try b.gpa.dupe(u8, label);
+        return f;
     }
 
     /// Ends the open paragraph before a display formula: kept if it has visible text,
@@ -1390,53 +984,6 @@ const Builder = struct {
         b.run_floor = b.open.?.run_start;
     }
 
-    fn innermostCallout(b: *const Builder) u16 {
-        var q: usize = @min(b.quote, b.quote_callout.len - 1);
-        while (q > 0) : (q -= 1) if (b.quote_callout[q] != 0) return b.quote_callout[q];
-        return 0;
-    }
-
-    /// If `t` (a paragraph's text) starts with "[!type|opts] title", registers a callout for
-    /// the current quote level and returns where the paragraph's own text starts after the
-    /// header line.
-    fn calloutHeader(b: *Builder, t: []const u16, abs_start: u32, first_break: u32) !?u32 {
-        if (t.len < 4 or t[0] != '[' or t[1] != '!') return null;
-        const close = std.mem.indexOfScalar(u16, t, ']') orelse return null;
-        const line_end: usize = if (first_break >= abs_start and first_break - abs_start < t.len) first_break - abs_start else t.len;
-        if (close > line_end or close < 3) return null;
-        var head: [256]u8 = undefined;
-        if (close - 2 > head.len) return null;
-        for (t[2..close], 0..) |c, k| {
-            if (c > 0x7f) return null;
-            head[k] = @intCast(c);
-        }
-        var parts = std.mem.splitScalar(u8, head[0 .. close - 2], '|');
-        const name = parts.first();
-        if (name.len == 0) return null;
-        for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return null;
-        var co: Callout = .{
-            .kind = CalloutKind.parse(name),
-            .quote = b.quote,
-            .depth = @intCast(@min(b.nlists, 255)),
-        };
-        while (parts.next()) |opt| {
-            const eq = std.mem.indexOfScalar(u8, opt, '=') orelse continue;
-            const v = try b.gpa.dupe(u8, opt[eq + 1 ..]);
-            if (std.mem.eql(u8, opt[0..eq], "colback")) co.back = v;
-            if (std.mem.eql(u8, opt[0..eq], "colframe")) co.frame = v;
-        }
-        // Title: rest of the header line (Obsidian's +/- fold marker dropped).
-        var ts = close + 1;
-        if (ts < line_end and (t[ts] == '+' or t[ts] == '-')) ts += 1;
-        while (ts < line_end and isBlank(t[ts])) ts += 1;
-        var te = line_end;
-        while (te > ts and isBlank(t[te - 1])) te -= 1;
-        co.title = .{ .start = abs_start + @as(u32, @intCast(ts)), .len = @intCast(te - ts) };
-        try b.doc.callouts.append(b.gpa, co);
-        if (b.quote < b.quote_callout.len) b.quote_callout[b.quote] = @intCast(b.doc.callouts.items.len);
-        return abs_start + @as(u32, @intCast(@min(line_end + 1, t.len)));
-    }
-
     fn closeImplicit(b: *Builder) !void {
         if (b.open) |o| if (o.implicit) try b.finish();
     }
@@ -1452,7 +999,6 @@ const Builder = struct {
             .marker = b.pending,
             .callout = b.innermostCallout(),
         };
-        if (b.check_callout == b.quote) b.check_callout = 0;
         b.pending = .none;
         b.item_start = false;
         return blk;
@@ -1461,21 +1007,19 @@ const Builder = struct {
     fn finish(b: *Builder) !void {
         const o = b.open orelse return;
         b.open = null;
-        const text = &b.doc.text;
+        const doc_text = &b.doc.text;
         if (o.kind == .code or o.kind == .math or o.kind == .raw) {
-            while (text.items.len > o.text_start and text.items[text.items.len - 1] == '\n') text.items.len -= 1;
+            while (doc_text.items.len > o.text_start and doc_text.items[doc_text.items.len - 1] == '\n') doc_text.items.len -= 1;
         }
         var text_start = o.text_start;
-        var kind = o.kind;
-        var raw: RawKind = .none;
         if (o.kind == .paragraph and !o.html) {
             // Trim surrounding whitespace (left over when display math was split out).
-            while (text.items.len > text_start and isBlank(text.items[text.items.len - 1])) text.items.len -= 1;
-            if (text.items.len == text_start and b.pending == .none) {
+            while (doc_text.items.len > text_start and isBlank(doc_text.items[doc_text.items.len - 1])) doc_text.items.len -= 1;
+            if (doc_text.items.len == text_start and b.pending == .none) {
                 b.doc.runs.items.len = o.run_start; // nothing left: no block
                 return;
             }
-            while (text_start < text.items.len and isBlank(text.items[text_start])) text_start += 1;
+            while (text_start < doc_text.items.len and isBlank(doc_text.items[text_start])) text_start += 1;
             for (b.doc.runs.items[o.run_start..]) |*r| {
                 if (r.start + r.len <= text_start) {
                     r.len = 0;
@@ -1485,116 +1029,36 @@ const Builder = struct {
                 }
             }
         }
-        var title_runs: [32]Run = undefined;
-        var title_n: usize = 0;
-        var title_of: u16 = 0; // callout whose title runs are copied after this block's runs
-        if (o.kind == .paragraph and !o.html and b.check_callout != 0 and b.check_callout == b.quote) {
-            b.check_callout = 0;
-            if (try b.calloutHeader(text.items[text_start..], text_start, o.first_break)) |body| {
-                // Keep the title's styling (it may hold emphasis or inline math).
-                title_of = @intCast(b.doc.callouts.items.len);
-                const ts = b.doc.callouts.items[title_of - 1].title;
-                for (b.doc.runs.items[o.run_start..]) |r| {
-                    const a0 = @max(r.start, ts.start);
-                    const a1 = @min(r.start + r.len, ts.start + ts.len);
-                    if (a1 > a0 and title_n < title_runs.len) {
-                        title_runs[title_n] = r;
-                        title_runs[title_n].start = a0;
-                        title_runs[title_n].len = a1 - a0;
-                        title_n += 1;
-                    }
-                }
-                // The header line is the box's title, not text: keep only what follows it.
-                var s2 = body;
-                while (s2 < text.items.len and isBlank(text.items[s2])) s2 += 1;
-                if (s2 >= text.items.len) {
-                    b.doc.runs.items.len = o.run_start;
-                    try b.addTitleRuns(title_of, title_runs[0..title_n]);
-                    return;
-                }
-                text_start = s2;
-                for (b.doc.runs.items[o.run_start..]) |*r| {
-                    if (r.start + r.len <= text_start) {
-                        r.len = 0;
-                    } else if (r.start < text_start) {
-                        r.len -= text_start - r.start;
-                        r.start = text_start;
-                    }
-                }
-            }
-        }
-        if (o.kind == .raw) {
-            const t = text.items[text_start..];
-            if (rawEnvName(t)) |name| {
-                if (isMathEnv(name)) kind = .math else raw = if (std.mem.eql(u8, name, "tikzpicture")) .tikz else .other;
-            } else if (isPageCommand(t)) {
-                text.items.len = o.text_start; // \newpage and friends mean nothing on screen
-                b.doc.runs.items.len = o.run_start;
-                return;
-            } else raw = .other;
-        }
         if (o.html) {
-            // Drop HTML blocks that had no visible text (comments, lone tags).
             var visible = false;
-            for (text.items[o.text_start..]) |c| {
+            for (doc_text.items[o.text_start..]) |c| {
                 if (c != ' ' and c != 0x2028 and c != '\n') visible = true;
             }
             if (!visible) {
-                text.items.len = o.text_start;
+                doc_text.items.len = o.text_start;
                 b.doc.runs.items.len = o.run_start;
                 return;
             }
         }
         // Runs may extend past trimmed text; clamp them.
-        const end: u32 = @intCast(text.items.len);
+        const end: u32 = @intCast(doc_text.items.len);
         for (b.doc.runs.items[o.run_start..]) |*r| {
             if (r.start >= end) r.len = 0 else if (r.start + r.len > end) r.len = end - r.start;
         }
         const nimg: u32 = @as(u32, @intCast(b.doc.images.items.len)) - o.img_start;
         const images_only = o.kind == .paragraph and !o.html and nimg > 0 and o.img_only;
-        var blk = b.newBlock(if (images_only) .images else kind);
+        var blk = b.newBlock(if (images_only) .images else o.kind);
         if (images_only) blk.images = .{ .start = o.img_start, .len = nimg };
-        blk.raw = raw;
+        blk.raw = o.raw;
         blk.level = o.level;
         blk.text = .{ .start = text_start, .len = end - text_start };
         blk.runs = .{ .start = o.run_start, .len = @as(u32, @intCast(b.doc.runs.items.len)) - o.run_start };
         try b.doc.blocks.append(b.gpa, blk);
-        if (title_of != 0) try b.addTitleRuns(title_of, title_runs[0..title_n]);
-    }
-
-    /// Stores a callout title's runs after the current block's runs (so block spans stay intact).
-    fn addTitleRuns(b: *Builder, id: u16, runs: []const Run) !void {
-        const start: u32 = @intCast(b.doc.runs.items.len);
-        try b.doc.runs.appendSlice(b.gpa, runs);
-        b.doc.callouts.items[id - 1].title_runs = .{ .start = start, .len = @intCast(runs.len) };
     }
 
     // --- span events
 
-    fn enterSpan(t: md.SPAN, detail: ?*anyopaque, ud: ?*anyopaque) callconv(.c) c_int {
-        const b = self(ud);
-        b.enterSpanImpl(t, detail) catch {
-            b.failed = true;
-            return 1;
-        };
-        return 0;
-    }
-    fn leaveSpan(t: md.SPAN, detail: ?*anyopaque, ud: ?*anyopaque) callconv(.c) c_int {
-        _ = detail;
-        const b = self(ud);
-        b.leaveSpanImpl(t) catch {
-            b.failed = true;
-            return 1;
-        };
-        return 0;
-    }
-
     fn pushLink(b: *Builder, target: []const u8, wiki: bool, autolink: bool) !void {
-        if (std.mem.startsWith(u8, target, "#fn-")) {
-            for (b.doc.footnotes.items) |*f| if (f.ref_pos == no_link and std.mem.eql(u8, f.label, target[4..])) {
-                f.ref_pos = b.textLen();
-            };
-        }
         if (b.nlink < b.link_stack.len) b.link_stack[b.nlink] = b.link;
         b.nlink +|= 1;
         b.link = @intCast(b.doc.links.items.len);
@@ -1610,15 +1074,15 @@ const Builder = struct {
         b.link = if (b.nlink < b.link_stack.len) b.link_stack[b.nlink] else no_link;
     }
 
-    fn enterSpanImpl(b: *Builder, t: md.SPAN, detail: ?*anyopaque) !void {
-        switch (t) {
-            .em => b.italic += 1,
+    pub fn enterSpan(b: *Builder, span: vellum.Span, _: vellum.SourceSpan) !void {
+        if (b.ignore_block) return;
+        switch (span) {
+            .emphasis => b.italic += 1,
             .strong => b.bold += 1,
             .code => b.code += 1,
-            .del => b.strike += 1,
-            .u => b.underline += 1,
-            .latexmath => b.math += 1,
-            .latexmath_display => {
+            .strikethrough => b.strike += 1,
+            .math_inline => b.math += 1,
+            .math_display => {
                 // Like Pandoc/GitHub: $$...$$ is a display formula on its own line, even when
                 // it shares a paragraph with text. Split the paragraph around it.
                 if (b.open) |o| if (o.kind == .paragraph and !o.html) {
@@ -1629,18 +1093,30 @@ const Builder = struct {
                 b.math += 1;
                 b.display += 1;
             },
-            .a => {
-                const d: *const md.ADetail = @ptrCast(@alignCast(detail.?));
-                try b.pushLink(d.href.slice(), false, d.is_autolink != 0);
+            .link => |l| try b.pushLink(l.href, false, l.autolink),
+            .wikilink => |wl| try b.pushLink(wl.target, true, false),
+            .footnote_ref => |fr| {
+                if (b.open == null and !b.in_cell and !b.in_callout_title) {
+                    b.begin(.paragraph, 0);
+                    b.open.?.implicit = true;
+                }
+                const slot = try b.ensureFootnote(fr.index, fr.label);
+                if (slot.ref_pos == no_link) slot.ref_pos = b.textLen();
+                const target = try std.fmt.allocPrint(b.gpa, "#fn-{s}", .{fr.label});
+                try b.pushLink(target, false, false);
+                var sup_units: std.ArrayList(u16) = .empty;
+                defer sup_units.deinit(b.gpa);
+                try appendSuperscript(b.gpa, &sup_units, fr.index);
+                try b.appendUnits(sup_units.items);
+                b.popLink();
             },
-            .wikilink => {
-                const d: *const md.WikilinkDetail = @ptrCast(@alignCast(detail.?));
-                try b.pushLink(d.target.slice(), true, false);
-            },
-            .img => {
-                const d: *const md.ImgDetail = @ptrCast(@alignCast(detail.?));
+            .image => |im| {
+                if (b.open == null and !b.in_cell and !b.in_callout_title) {
+                    b.begin(.paragraph, 0);
+                    b.open.?.implicit = true;
+                }
                 const outer = b.link;
-                try b.pushLink(d.src.slice(), false, false);
+                try b.pushLink(im.src, false, false);
                 const src_link = b.link;
                 // In a link ([![badge](b.svg)](url)), the picture's text belongs to that link.
                 if (outer != no_link) b.link = outer;
@@ -1656,29 +1132,26 @@ const Builder = struct {
                     .text = .{ .start = start },
                 });
             },
-            else => {},
         }
     }
 
-    fn leaveSpanImpl(b: *Builder, t: md.SPAN) !void {
-        switch (t) {
-            .em => b.italic -|= 1,
+    pub fn leaveSpan(b: *Builder, span: vellum.Span, _: vellum.SourceSpan) !void {
+        if (b.ignore_block) return;
+        switch (span) {
+            .emphasis => b.italic -|= 1,
             .strong => b.bold -|= 1,
             .code => b.code -|= 1,
-            .del => b.strike -|= 1,
-            .u => b.underline -|= 1,
-            .latexmath => b.math -|= 1,
-            .latexmath_display => {
+            .strikethrough => b.strike -|= 1,
+            .math_inline => b.math -|= 1,
+            .math_display => {
                 b.math -|= 1;
                 b.display -|= 1;
                 if (b.split_display) {
                     b.split_display = false;
-                    try b.finish(); // text after the formula starts a new (implicit) paragraph
+                    try b.finish();
                 }
             },
-            .a, .wikilink => {
-                // Mark links that leave mdview with a trailing arrow (part of the link,
-                // so it is clickable). Bare URLs already show where they go.
+            .link, .wikilink => {
                 if (b.link != no_link) {
                     const l = b.doc.links.items[b.link];
                     if (l.kind.leaves() and !l.autolink) {
@@ -1689,7 +1162,8 @@ const Builder = struct {
                 }
                 b.popLink();
             },
-            .img => {
+            .footnote_ref => {},
+            .image => {
                 const cur = b.cur_img;
                 if (cur != no_link) {
                     const img = &b.doc.images.items[cur];
@@ -1704,40 +1178,23 @@ const Builder = struct {
                 b.image -|= 1;
                 b.popLink();
             },
-            else => {},
         }
     }
 
     // --- text events
 
-    fn onText(t: md.TEXT, ptr: [*]const u8, size: c_uint, ud: ?*anyopaque) callconv(.c) c_int {
-        const b = self(ud);
-        b.textImpl(t, ptr[0..size]) catch {
-            b.failed = true;
-            return 1;
-        };
-        return 0;
-    }
-
-    fn textImpl(b: *Builder, t: md.TEXT, s: []const u8) !void {
-        if (b.open == null and !b.in_cell) {
+    pub fn text(b: *Builder, kind: vellum.TextKind, s: []const u8, _: vellum.SourceSpan) !void {
+        if (b.ignore_block) return;
+        if (b.open == null and !b.in_cell and !b.in_callout_title) {
             b.begin(.paragraph, 0);
             b.open.?.implicit = true;
         }
-        const in_code_block = if (b.open) |o| o.kind == .code or o.kind == .math else false;
-        switch (t) {
-            .normal, .code, .latexmath => try b.appendStyled(s),
-            .nullchar => try b.appendUnits(&.{0xFFFD}),
-            .br => try b.appendUnits(&.{if (in_code_block) '\n' else 0x2028}),
-            .softbr => {
-                if (b.open) |*o| if (o.first_break == std.math.maxInt(u32)) {
-                    o.first_break = b.textLen();
-                };
-                try b.appendUnits(&.{' '});
-            },
-            .entity => try b.appendEntity(s),
+        const in_code_block = if (b.open) |o| o.kind == .code or o.kind == .math or o.kind == .raw else false;
+        switch (kind) {
+            .normal, .code, .math, .entity => try b.appendStyled(s),
+            .hard_break => try b.appendUnits(&.{if (in_code_block) '\n' else 0x2028}),
+            .soft_break => try b.appendUnits(&.{' '}),
             .html => if (b.open != null and b.open.?.html) try b.appendHtmlBlock(s) else try b.appendInlineHtml(s),
-            else => try b.appendStyled(s),
         }
     }
 
@@ -1754,14 +1211,8 @@ const Builder = struct {
         try b.addRun(start, @intCast(units.len));
     }
 
-    fn appendCodepoint(b: *Builder, cp: u21) !void {
-        var buf: [2]u16 = undefined;
-        try b.appendUnits(encodeUtf16(cp, &buf));
-    }
-
     fn addRun(b: *Builder, start: u32, len: u32) !void {
         if (len == 0) return;
-        // Visible text outside images (decorations aside) means this isn't an image-only paragraph.
         if (b.image == 0 and b.icon == 0) if (b.open) |*o| if (o.img_only) {
             for (b.doc.text.items[start..][0..len]) |c| {
                 if (!isBlank(c)) {
@@ -1783,24 +1234,16 @@ const Builder = struct {
     }
 
     fn appendEntity(b: *Builder, s: []const u8) !void {
-        if (s.len >= 4 and s[1] == '#') {
-            const hex = s[2] == 'x' or s[2] == 'X';
-            const digits = s[(if (hex) @as(usize, 3) else 2) .. s.len - 1];
-            const v = std.fmt.parseInt(u32, digits, if (hex) 16 else 10) catch 0xFFFD;
-            const ok = v != 0 and v <= 0x10FFFF and !(v >= 0xD800 and v <= 0xDFFF);
-            return b.appendCodepoint(if (ok) @intCast(v) else 0xFFFD);
+        var ebuf: [8]u8 = undefined;
+        if (vellum.entities.decode(s, &ebuf)) |dec| {
+            try b.appendStyled(dec.text);
+        } else {
+            try b.appendStyled(s);
         }
-        if (md.entity_lookup(s.ptr, s.len)) |e| {
-            try b.appendCodepoint(@intCast(e.codepoints[0]));
-            if (e.codepoints[1] != 0) try b.appendCodepoint(@intCast(e.codepoints[1]));
-            return;
-        }
-        try b.appendStyled(s);
     }
 
     fn appendInlineHtml(b: *Builder, s: []const u8) !void {
         if (isTag(s, "br")) try b.appendUnits(&.{0x2028});
-        // Other inline tags (<kbd>, <sub>, ...) are dropped; their content arrives as normal text.
     }
 
     /// Strips tags from raw HTML blocks, keeping visible text and turning
@@ -1825,7 +1268,6 @@ const Builder = struct {
                 i += 1;
                 continue;
             }
-            // Visible text up to the next tag, with whitespace collapsed.
             const end = std.mem.indexOfScalarPos(u8, s, i, '<') orelse s.len;
             var j = i;
             while (j < end) : (j += 1) {
