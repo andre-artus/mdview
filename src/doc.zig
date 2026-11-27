@@ -367,7 +367,19 @@ pub const Doc = struct {
     }
 
     /// Heading anchors, GitHub-style: the slug, with "-1", "-2", ... for repeats. Lowercase keys.
+    /// Explicit HTML `id="..."` / `<a name="...">` anchors recorded during parsing take priority.
     fn buildAnchors(self: *Doc) !void {
+        if (self.blocks.items.len == 0) {
+            self.anchors.clearRetainingCapacity();
+            return;
+        }
+        // Clamp any trailing HTML anchor placed after the last block.
+        const max_block: u32 = @intCast(self.blocks.items.len - 1);
+        var ait = self.anchors.valueIterator();
+        while (ait.next()) |v| {
+            if (v.* > max_block) v.* = max_block;
+        }
+
         const a = self.arena.allocator();
         var seen: std.StringHashMapUnmanaged(u32) = .empty; // slug -> times seen
         defer seen.deinit(a);
@@ -1243,7 +1255,21 @@ const Builder = struct {
     }
 
     fn appendInlineHtml(b: *Builder, s: []const u8) !void {
+        try b.registerHtmlTagAnchor(s);
         if (isTag(s, "br")) try b.appendUnits(&.{0x2028});
+    }
+
+    /// Registers an explicit HTML anchor (`id="..."`, or `name="..."` on `<a>`) pointing at
+    /// the current/upcoming block index.
+    fn registerHtmlTagAnchor(b: *Builder, tag: []const u8) !void {
+        if (tag.len < 6 or tag[0] != '<' or tag[1] == '/' or tag[1] == '!' or tag[1] == '?') return;
+        const is_a = isTag(tag, "a");
+        const val = extractHtmlAttr(tag, "id") orelse (if (is_a) extractHtmlAttr(tag, "name") else null) orelse return;
+        if (val.len == 0 or val.len > 512) return;
+        const key = try b.gpa.alloc(u8, val.len);
+        _ = std.ascii.lowerString(key, val);
+        const e = try b.doc.anchors.getOrPut(b.gpa, key);
+        if (!e.found_existing) e.value_ptr.* = @intCast(b.doc.blocks.items.len);
     }
 
     /// Strips tags from raw HTML blocks, keeping visible text and turning
@@ -1259,6 +1285,8 @@ const Builder = struct {
             }
             if (c == '<') {
                 const rest = s[i..];
+                const tag_end = std.mem.indexOfScalar(u8, rest, '>') orelse rest.len;
+                try b.registerHtmlTagAnchor(rest[0..@min(tag_end + 1, rest.len)]);
                 if (isTag(rest, "br") or isTag(rest, "/p") or isTag(rest, "/div") or isTag(rest, "/li") or
                     isTag(rest, "/tr") or isTag(rest, "/summary") or (rest.len > 3 and rest[1] == '/' and (rest[2] == 'h' or rest[2] == 'H') and std.ascii.isDigit(rest[3])))
                 {
@@ -1310,6 +1338,44 @@ fn isTag(s: []const u8, name: []const u8) bool {
     if (!std.ascii.eqlIgnoreCase(s[1 .. 1 + name.len], name)) return false;
     const next = s[1 + name.len];
     return !std.ascii.isAlphanumeric(next);
+}
+
+/// Extracts an HTML attribute value (`attr="val"`, `attr='val'`, or `attr=val`) from an opening tag.
+fn extractHtmlAttr(tag: []const u8, attr: []const u8) ?[]const u8 {
+    if (tag.len < 3 or tag[0] != '<') return null;
+    // Skip tag name.
+    var i: usize = 1;
+    while (i < tag.len and (std.ascii.isAlphanumeric(tag[i]) or tag[i] == '-')) i += 1;
+    while (i < tag.len) {
+        while (i < tag.len and (tag[i] == ' ' or tag[i] == '\t' or tag[i] == '\n' or tag[i] == '\r')) i += 1;
+        if (i >= tag.len or tag[i] == '>' or tag[i] == '/') return null;
+        const name_start = i;
+        while (i < tag.len and (std.ascii.isAlphanumeric(tag[i]) or tag[i] == '-' or tag[i] == '_' or tag[i] == ':')) i += 1;
+        const name = tag[name_start..i];
+        while (i < tag.len and (tag[i] == ' ' or tag[i] == '\t')) i += 1;
+        if (i < tag.len and tag[i] == '=') {
+            i += 1;
+            while (i < tag.len and (tag[i] == ' ' or tag[i] == '\t')) i += 1;
+            if (i >= tag.len) return null;
+            var val: []const u8 = "";
+            if (tag[i] == '"' or tag[i] == '\'') {
+                const q = tag[i];
+                i += 1;
+                const vstart = i;
+                while (i < tag.len and tag[i] != q) i += 1;
+                val = tag[vstart..i];
+                if (i < tag.len) i += 1;
+            } else {
+                const vstart = i;
+                while (i < tag.len and tag[i] != ' ' and tag[i] != '\t' and tag[i] != '\n' and tag[i] != '\r' and tag[i] != '>' and tag[i] != '/') i += 1;
+                val = tag[vstart..i];
+            }
+            if (std.ascii.eqlIgnoreCase(name, attr)) return val;
+        } else if (i == name_start) {
+            i += 1;
+        }
+    }
+    return null;
 }
 
 fn encodeUtf16(cp: u21, buf: *[2]u16) []const u16 {
@@ -1417,6 +1483,32 @@ test "heading slugs" {
     defer d.deinit();
     try std.testing.expectEqual(@as(?usize, 0), d.findHeading("getting-started"));
     try std.testing.expectEqual(@as(?usize, 1), d.findHeading("getting-started-1"));
+}
+
+test "HTML anchors (<a id>, <a name>, and inline in tables)" {
+    const src =
+        \\<a id="perpendicular"></a>
+        \\> **Definition — perpendicular lines.**
+        \\
+        \\<a id="plane"></a>
+        \\We work in a plane.
+        \\
+        \\<a name="angle-types"></a>
+        \\
+        \\| Name | Symbol |
+        \\| --- | --- |
+        \\| <a id="alpha"></a>Alpha | α |
+        \\
+        \\See [perpendicular](#perpendicular) and [alpha](#alpha).
+        \\
+    ;
+    const d = try parse(std.testing.allocator, src, .github);
+    defer d.deinit();
+    try std.testing.expectEqual(@as(?usize, 0), d.findHeading("perpendicular"));
+    try std.testing.expectEqual(@as(?usize, 1), d.findHeading("plane"));
+    try std.testing.expectEqual(@as(?usize, 2), d.findHeading("angle-types"));
+    try std.testing.expectEqual(@as(?usize, 2), d.findHeading("alpha"));
+    try std.testing.expectEqual(Kind.table, d.blocks.items[2].kind);
 }
 
 test "html blocks keep visible text" {
