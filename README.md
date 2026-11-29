@@ -3,6 +3,8 @@
 A small, fast, pure-Zig native Markdown viewer for Windows: Zig + Win32 + Direct2D/DirectWrite,
 with Markdown parsing by `vellum` (CommonMark 0.31.2 + GFM + opt-in extensions) and LaTeX math, SVG, and CSS by `qwire` (OpenType `MATH` + Direct2D/DirectWrite). No web view, no C/C++ runtime (`libc`-free — Windows OS DLLs only), no embedded fonts; about 1.0 MB in a `ReleaseSmall` build.
 
+Design principles (source-first warnings, installed fonts, project styling): [docs/principles.md](docs/principles.md).
+
 ## Build
 
 ```powershell
