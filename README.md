@@ -1,13 +1,13 @@
 # mdview
 
-A small, fast, native Markdown viewer for Windows: Zig + Win32 + Direct2D/DirectWrite + [md4c](https://github.com/mity/md4c),
-with LaTeX math and SVG by `qwire` (pure Zig, OpenType `MATH` + Direct2D/DirectWrite). No web view, no C++ runtime, no embedded fonts; about 1.0 MB in a ReleaseSmall build.
+A small, fast, pure-Zig native Markdown viewer for Windows: Zig + Win32 + Direct2D/DirectWrite,
+with Markdown parsing by `vellum` (CommonMark 0.31.2 + GFM + opt-in extensions) and LaTeX math, SVG, and CSS by `qwire` (OpenType `MATH` + Direct2D/DirectWrite). No web view, no C/C++ runtime (`libc`-free — Windows OS DLLs only), no embedded fonts; about 1.0 MB in a `ReleaseSmall` build.
 
 ## Build
 
 ```powershell
 zig build -Doptimize=ReleaseSmall      # zig-out\bin\mdview.exe
-zig build test                         # parser tests
+zig build -j1 test                     # parser, image, math, style, warnings, and path tests
 zig build run -- samples\sample.md
 .\scripts\update-release.ps1           # build into zig-out\test, update zig-out\release (even while it's open)
 ```
@@ -15,7 +15,7 @@ zig build run -- samples\sample.md
 `update-release.ps1` renames a running `zig-out\release\bin\mdview.exe` aside and copies the new build in; the next
 launch picks it up, and the old copy is deleted on a later run.
 
-Requires Zig 0.17.1. md4c is fetched by the build (see `build.zig.zon`), and `qwire` is a sibling Zig package (`../qwire`). MSVC is not needed.
+Requires Zig 0.17.1. Depends only on two pure-Zig sibling packages (see `build.zig.zon`): `vellum` (`../vellum`) and `qwire` (`../qwire`). No external downloads, no C/C++ toolchain, and no `libc`.
 
 ## Use
 
@@ -45,12 +45,12 @@ mdview.exe --help          # or -h, /?: this list (in the console it was started
 | Esc | Close the find box, else clear the selection, else close the window |
 | Ctrl+W | Close |
 
-Links: `#anchors` scroll to headings (GitHub slugs). Relative `.md` links open in place. Other local files
+Links: `#anchors` scroll to headings (GitHub slugs) and explicit HTML anchors (`<a id="..."></a>`, `<a id="..."/>`, `<a name="...">`, or `id="..."` on HTML tags, including inline inside tables). Relative `.md` links open in place (and scroll to any `#fragment`). Other local files
 open with their default app, and you're asked first for programs and scripts. http(s) and mailto links open in the browser.
 
 - Links that stay in mdview (anchors, local Markdown) are blue.
 - Links that leave mdview (web, mail, other local files) are teal with a trailing ↗. Bare URLs skip the arrow.
-- Broken links (missing local file or heading, checked on every load/reload) are red and underlined, and do nothing when clicked.
+- Broken links (missing local file, heading, or anchor, checked on every load/reload) are red and underlined, and do nothing when clicked.
 - Hovering any link shows its target in a pill at the bottom-left.
 
 Images: a paragraph containing only images (local files: PNG, JPEG, GIF, BMP, TIFF and whatever else Windows can decode,
@@ -85,12 +85,12 @@ entries skipped), updating as files come and go. Going up past the opened folder
 shows its own folder. Wiki links that aren't next to the document are found by name anywhere under the opened
 folder (like an Obsidian vault). Started without arguments, mdview reopens the last folder.
 
-Footnotes (md4c has none, so they're handled before parsing): references (`text[^1]`, `[^note]`, Pandoc's inline
+Footnotes (parsed natively by `vellum`): references (`text[^1]`, `[^note]`, Pandoc's inline
 `^[text]`) become small superscript numbers, numbered in order of first use. Definitions (`[^note]: text`, with
 indented continuation paragraphs, lists and code) are collected at the end, after a rule, as a numbered list.
-Hovering a number previews the note; clicking jumps to it, and its ↩ jumps back. Undefined references stay as text.
+Hovering a number previews the note; clicking jumps to it, and its ↩ jumps back. Undefined references stay as text and are reported in the warning bar.
 
-Warnings & styling: UTF-8 errors, `qwire` math/SVG diagnostics (syntax errors, unsupported commands/features, font
+Warnings & styling: UTF-8 errors, `vellum` Markdown diagnostics (unclosed front matter or LaTeX environments, undefined footnote references), `qwire` math/SVG diagnostics (syntax errors, unsupported commands/features, font
 substitutions), and stylesheet errors appear in a collapsible warning bar below the toolbar; clicking an item jumps to
 its block. YAML front matter supports Pandoc's `math-font`, `header-includes` (LaTeX `\newcommand` / `\DeclareMathOperator`
 macros), and `css` (relative stylesheet paths), layered on top of the nearest `mdview.css` up to the opened folder root.
@@ -102,24 +102,24 @@ also forwarded to SVG diagrams as host `var()` values.
 | File | What |
 |---|---|
 | `src/main.zig` | Window, message loop, scrolling, file loading, links, history, live reload |
-| `src/doc.zig` | md4c events → flat blocks with styled UTF-16 runs (no Windows deps, has tests) |
+| `src/doc.zig` | `vellum` push events → flat blocks with styled UTF-16 runs, anchors, YAML front matter (no Windows deps, has tests) |
 | `src/view.zig` | Block layout with DirectWrite, painting with Direct2D, hit-testing |
 | `src/images.zig`, `src/wic.zig` | Image cache, background decoding (WIC; `qwire` for SVG), EXIF orientation |
 | `src/math.zig` | LaTeX math: `qwire` glue, formula cache, inline objects |
 | `src/style.zig` | Document/project CSS styling (`mdview.css`, front-matter `css:`) via `qwire` CSS |
-| `src/warnings.zig` | Deduplicated document warnings (UTF-8, math, SVG, CSS) |
+| `src/warnings.zig` | Deduplicated document warnings (UTF-8, Markdown, math, SVG, CSS) |
 | `src/callout.zig` | Callout boxes: colours (incl. xcolor expressions), drawing |
 | `src/toc.zig` | Contents tab: headings, current-section highlight |
 | `src/files.zig` | Files tab: folder listing, navigation, live updates; wiki-link index |
 | `src/toolbar.zig` | Back/forward toolbar drawn with Direct2D (Segoe MDL2 icons) |
 | `src/theme.zig` | Colours (light/dark follows Windows) and typography |
-| `src/d2d.zig`, `src/win32.zig`, `src/md4c.zig` | Hand-written bindings: only what's used |
+| `src/d2d.zig`, `src/win32.zig` | Hand-written Win32/Direct2D/DirectWrite bindings: only what's used |
 | `src/shell.zig` | `--register` / `--unregister` |
 | `res/mdview.rc`, `res/mdview.ico` | Icon and version info; `scripts/make-icon.ps1` draws the icon |
 
 ## Notes
 
-- Licences: md4c (MIT).
+- Dependencies & licences: pure Zig — sibling packages `vellum` (MIT) and `qwire` (MIT), plus Windows system DLLs only (no `libc` / UCRT).
 
 - **GPU rendering by default.** Creating a GPU device loads the graphics driver: on the dev machine the first
   frame appears after about 370 ms, against about 120 ms with `--software` (D2D's software rasterizer, which
