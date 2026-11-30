@@ -108,4 +108,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }) });
     test_step.dependOn(&b.addRunArtifact(files_tests).step);
+
+    // Custom vertical scrollbar geometry, hit-testing, and drag mapping.
+    const sb_mod = b.createModule(.{
+        .root_source_file = b.path("src/scrollbar.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    for ([_][]const u8{ "user32", "d2d1" }) |lib| sb_mod.linkSystemLibrary(lib, .{});
+    const scrollbar_tests = b.addTest(.{ .root_module = sb_mod });
+    test_step.dependOn(&b.addRunArtifact(scrollbar_tests).step);
 }

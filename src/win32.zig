@@ -41,15 +41,6 @@ pub const WNDCLASSEXW = extern struct {
     lpszClassName: WSTR,
     hIconSm: ?HANDLE = null,
 };
-pub const SCROLLINFO = extern struct {
-    cbSize: u32 = @sizeOf(SCROLLINFO),
-    fMask: u32,
-    nMin: i32 = 0,
-    nMax: i32 = 0,
-    nPage: u32 = 0,
-    nPos: i32 = 0,
-    nTrackPos: i32 = 0,
-};
 pub const FILETIME = extern struct { lo: u32, hi: u32 };
 pub fn filetimeTicks(ft: FILETIME) u64 {
     return (@as(u64, ft.hi) << 32) | ft.lo;
@@ -75,7 +66,6 @@ pub const WM_SETCURSOR = 0x0020;
 pub const WM_KEYDOWN = 0x0100;
 pub const WM_SYSKEYDOWN = 0x0104;
 pub const WM_TIMER = 0x0113;
-pub const WM_VSCROLL = 0x0115;
 pub const WM_MOUSEMOVE = 0x0200;
 pub const WM_LBUTTONDOWN = 0x0201;
 pub const WM_LBUTTONUP = 0x0202;
@@ -86,7 +76,6 @@ pub const WM_DROPFILES = 0x0233;
 pub const WM_DPICHANGED = 0x02E0;
 
 pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF0000;
-pub const WS_VSCROLL: u32 = 0x00200000;
 pub const CW_USEDEFAULT: i32 = @bitCast(@as(u32, 0x80000000));
 pub const CS_HREDRAW = 0x2;
 pub const CS_VREDRAW = 0x1;
@@ -96,21 +85,8 @@ pub const IDC_ARROW: usize = 32512;
 pub const IDC_HAND: usize = 32649;
 pub const IDI_APPLICATION: usize = 32512;
 
-pub const SB_VERT = 1;
-pub const SIF_RANGE = 0x1;
-pub const SIF_PAGE = 0x2;
-pub const SIF_POS = 0x4;
-pub const SIF_TRACKPOS = 0x10;
-pub const SIF_DISABLENOSCROLL = 0x8;
 /// Our path buffer size (long paths beyond MAX_PATH, but not the full 32K).
 pub const MAX_PATH_W = 4096;
-pub const SB_LINEUP = 0;
-pub const SB_LINEDOWN = 1;
-pub const SB_PAGEUP = 2;
-pub const SB_PAGEDOWN = 3;
-pub const SB_THUMBTRACK = 5;
-pub const SB_TOP = 6;
-pub const SB_BOTTOM = 7;
 
 pub const VK_BACK = 0x08;
 pub const VK_ESCAPE = 0x1B;
@@ -166,8 +142,6 @@ pub extern "user32" fn GetClientRect(HWND, *RECT) callconv(.winapi) BOOL;
 pub extern "user32" fn InvalidateRect(HWND, ?*const RECT, BOOL) callconv(.winapi) BOOL;
 pub extern "user32" fn ValidateRect(HWND, ?*const RECT) callconv(.winapi) BOOL;
 pub extern "user32" fn SetWindowTextW(HWND, WSTR) callconv(.winapi) BOOL;
-pub extern "user32" fn SetScrollInfo(HWND, i32, *const SCROLLINFO, BOOL) callconv(.winapi) i32;
-pub extern "user32" fn GetScrollInfo(HWND, i32, *SCROLLINFO) callconv(.winapi) BOOL;
 pub extern "user32" fn ScreenToClient(HWND, *POINT) callconv(.winapi) BOOL;
 pub extern "user32" fn GetDpiForWindow(HWND) callconv(.winapi) u32;
 pub extern "user32" fn SetWindowPos(HWND, ?HWND, i32, i32, i32, i32, u32) callconv(.winapi) BOOL;

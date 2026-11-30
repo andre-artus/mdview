@@ -9,7 +9,7 @@ Design principles (source-first warnings, installed fonts, project styling): [do
 
 ```powershell
 zig build -Doptimize=ReleaseSmall      # zig-out\bin\mdview.exe
-zig build -j1 test                     # parser, image, math, style, warnings, and path tests
+zig build -j1 test                     # parser, image, math, style, warnings, path, and scrollbar tests
 zig build run -- samples\sample.md
 .\scripts\update-release.ps1           # build into zig-out\test, update zig-out\release (even while it's open)
 ```
@@ -114,6 +114,7 @@ also forwarded to SVG diagrams as host `var()` values.
 | `src/toc.zig` | Contents tab: headings, current-section highlight |
 | `src/files.zig` | Files tab: folder listing, navigation, live updates; wiki-link index |
 | `src/toolbar.zig` | Back/forward toolbar drawn with Direct2D (Segoe MDL2 icons) |
+| `src/scrollbar.zig` | Custom Direct2D vertical scrollbar (geometry, hit-testing, painting) |
 | `src/theme.zig` | Colours (light/dark follows Windows) and typography |
 | `src/d2d.zig`, `src/win32.zig` | Hand-written Win32/Direct2D/DirectWrite bindings: only what's used |
 | `src/shell.zig` | `--register` / `--unregister` |
@@ -131,8 +132,9 @@ also forwarded to SVG diagrams as host `var()` values.
   screen gets laid out; the rest is measured in the background when idle, keeping the view steady while the
   scrollbar settles. Layouts far from the view are released. An 11 MB file opens in under a second (parsing is
   most of that) and uses about 200 MB, instead of 11 s and 3 GB. The table of contents works the same way.
-- The remaining startup time is mostly Windows itself: about 20 ms in the loader, and 40–60 ms in `ShowWindow`.
-  Dropping the themed system scrollbar for a drawn one would save about 15–20 ms.
+- The remaining startup time is mostly Windows itself (the process loader and `ShowWindow`, plus graphics
+  driver initialization in GPU mode); the vertical scrollbar is drawn directly with Direct2D rather than
+  relying on the themed Win32 system scrollbar (`WS_VSCROLL` / `Common-Controls` v6).
 
 ## Next
 

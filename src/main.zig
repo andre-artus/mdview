@@ -7,6 +7,7 @@ const theme = @import("theme.zig");
 const dm = @import("doc.zig");
 const view = @import("view.zig");
 const toolbar = @import("toolbar.zig");
+const scrollbar = @import("scrollbar.zig");
 const tocm = @import("toc.zig");
 const filesm = @import("files.zig");
 const images = @import("images.zig");
@@ -20,6 +21,7 @@ const gpa = std.heap.smp_allocator;
 const TIMER_RELOAD = 1;
 const TIMER_AUTOSCROLL = 2; // while drag-selecting past the window edge
 const TIMER_NOTICE = 3; // hides the notice
+const TIMER_VSCROLL = 4; // repeating page scroll while holding scrollbar track
 
 const HistoryEntry = struct { path: []u16, scroll: f32 };
 const WatchedSheet = struct { path: [:0]u16, mtime: u64 };
@@ -89,6 +91,9 @@ const App = struct {
     anchor_len: usize = 0,
     keep_place: ?view.Place = null, // where the view was before a reload (see relayout)
     hdrag: ?struct { block: usize, x0: f32, sx0: f32, ratio: f32 } = null, // dragging a wide block's scrollbar
+    vscroll_hover: scrollbar.Hit = .none,
+    vscroll_active: scrollbar.Active = .none,
+    vscroll_grab: f32 = 0, // cursor offset from thumb top when dragging
     last_commit: i64 = 0, // when background-measured heights were last applied
 
     back: std.ArrayList(HistoryEntry) = .empty,
@@ -259,7 +264,7 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
         .hIcon = w.LoadIconW(inst, 1) orelse w.LoadIconW(null, w.IDI_APPLICATION),
         .lpszClassName = class,
     });
-    const hwnd = w.CreateWindowExW(0, class, L("mdview"), w.WS_OVERLAPPEDWINDOW | w.WS_VSCROLL | w.WS_CLIPCHILDREN, w.CW_USEDEFAULT, w.CW_USEDEFAULT, w.CW_USEDEFAULT, w.CW_USEDEFAULT, null, null, inst, null) orelse return 1;
+    const hwnd = w.CreateWindowExW(0, class, L("mdview"), w.WS_OVERLAPPEDWINDOW | w.WS_CLIPCHILDREN, w.CW_USEDEFAULT, w.CW_USEDEFAULT, w.CW_USEDEFAULT, w.CW_USEDEFAULT, null, null, inst, null) orelse return 1;
     app.hwnd = hwnd;
     app.imgs.setWindow(hwnd);
     app.dpi = @floatFromInt(w.GetDpiForWindow(hwnd));
@@ -383,10 +388,6 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             }
             return 0;
         },
-        w.WM_VSCROLL => {
-            onScrollbar(w.loword(wp));
-            return 0;
-        },
         w.WM_KEYDOWN => if (onKey(@intCast(wp))) return 0,
         w.WM_SYSKEYDOWN => {
             if (wp == w.VK_LEFT) return navigate(.back);
@@ -408,14 +409,18 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             const p = toDip(lp);
             app.mouse_x = p.x;
             app.mouse_y = p.y;
+            if (app.vscroll_active == .drag) {
+                if (vbarGeom()) |g| {
+                    scrollTo(scrollbar.scrollForDrag(g, p.y, app.vscroll_grab));
+                } else {
+                    _ = w.ReleaseCapture();
+                }
+                return 0;
+            }
+            if (app.vscroll_active != .none) return 0;
             if (app.hdrag) |dr| {
                 if (app.v.setScrollX(dr.block, dr.sx0 + (p.x - dr.x0) * dr.ratio)) _ = w.InvalidateRect(hwnd, null, w.FALSE);
                 return 0;
-            }
-            const bh = barAtClient(p.x, p.y);
-            if (bh != app.v.bar_hover) {
-                app.v.bar_hover = bh;
-                _ = w.InvalidateRect(hwnd, null, w.FALSE);
             }
             if (app.selecting) {
                 if (@abs(p.x - app.down_x) > 3 or @abs(p.y - app.down_y) > 3) app.sel_moved = true;
@@ -425,8 +430,13 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 if (outside) _ = w.SetTimer(hwnd, TIMER_AUTOSCROLL, 30, null) else _ = w.KillTimer(hwnd, TIMER_AUTOSCROLL);
                 return 0;
             }
+            const prev_cursor = cursorId();
             const bn = bannerHit(p.x, p.y);
-            if (bn != app.banner_hover) {
+            const vh: scrollbar.Hit = if (bn == null) vbarHit(p.x, p.y) else .none;
+            const bh = if (vh == .none) barAtClient(p.x, p.y) else null;
+            if (vh != app.vscroll_hover or bh != app.v.bar_hover or bn != app.banner_hover) {
+                app.vscroll_hover = vh;
+                app.v.bar_hover = bh;
                 app.banner_hover = bn;
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
             }
@@ -437,7 +447,6 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             const fh: ?filesm.Hit = if (in_side and app.side == .files) app.files.hit(p.x, p.y - sideTop()) else null;
             const sh: ?Side = if (p.x < tocW() and p.y >= chromeH() and p.y < sideTop()) tabAt(p.x) else null;
             const link = linkAtCursor(lp);
-            const was_hand = handCursor();
             if (th != app.toc.hover or !filesm.Hit.eql(fh, app.files.hover) or sh != app.side_hover) {
                 app.toc.hover = th;
                 app.files.hover = fh;
@@ -445,8 +454,8 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
             }
             if (link != app.hover_link) setHoverLink(link);
-            const hand = handCursor();
-            if (hand != was_hand) _ = w.SetCursor(w.LoadCursorW(null, cursorId()));
+            const next_cursor = cursorId();
+            if (next_cursor != prev_cursor) _ = w.SetCursor(w.LoadCursorW(null, next_cursor));
             return 0;
         },
         w.WM_SETCURSOR => if (w.loword(lp) == w.HTCLIENT) {
@@ -456,6 +465,10 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
         w.WM_MOUSELEAVE => {
             app.tracking_mouse = false;
             if (app.hdrag == null) app.v.bar_hover = null;
+            if (app.vscroll_active == .none and app.vscroll_hover != .none) {
+                app.vscroll_hover = .none;
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            }
             setHoverLink(null);
             if (app.toc.hover != null or app.files.hover != null or app.side_hover != null) {
                 app.toc.hover = null;
@@ -487,6 +500,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 app.banner_hover = null;
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
             }
+            if (onVbarDown(hwnd, p.x, p.y)) return 0;
             if (barAtClient(p.x, p.y)) |i| {
                 const it = app.v.items[i];
                 const bar = view.hbar(it).?;
@@ -526,6 +540,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
         },
         w.WM_LBUTTONDBLCLK => {
             const p = toDip(lp);
+            if (bannerHit(p.x, p.y) == null and onVbarDown(hwnd, p.x, p.y)) return 0;
             if (!inContent(p.x, p.y)) return 0;
             if (app.doc) |d| {
                 const word = d.wordAt(posAtClient(p.x, p.y));
@@ -547,10 +562,23 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             app.hdrag = null;
             app.selecting = false;
             _ = w.KillTimer(hwnd, TIMER_AUTOSCROLL);
+            if (app.vscroll_active != .none) {
+                app.vscroll_active = .none;
+                _ = w.KillTimer(hwnd, TIMER_VSCROLL);
+                app.vscroll_hover = vbarHit(app.mouse_x, app.mouse_y);
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            }
             return 0;
         },
         w.WM_LBUTTONUP => {
             const p = toDip(lp);
+            if (app.vscroll_active != .none) {
+                _ = w.ReleaseCapture(); // ends the drag/track (WM_CAPTURECHANGED)
+                app.hover_text = inContent(p.x, p.y);
+                setHoverLink(linkAtCursor(lp));
+                _ = w.SetCursor(w.LoadCursorW(null, cursorId()));
+                return 0;
+            }
             if (app.hdrag != null) {
                 _ = w.ReleaseCapture(); // ends the drag (WM_CAPTURECHANGED)
                 return 0;
@@ -630,6 +658,24 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 _ = loadFile(app.path[0..app.path_len], true);
             }
             return 0;
+        } else if (wp == TIMER_VSCROLL) {
+            if (app.vscroll_active == .track_up or app.vscroll_active == .track_down) {
+                if (vbarGeom()) |g| {
+                    if (app.mouse_x >= g.lane.left and app.mouse_x <= g.lane.right) {
+                        if (app.vscroll_active == .track_up and app.mouse_y < g.thumb.top) {
+                            scrollTo(app.scroll - pageStep());
+                        } else if (app.vscroll_active == .track_down and app.mouse_y >= g.thumb.bottom) {
+                            scrollTo(app.scroll + pageStep());
+                        }
+                    }
+                    _ = w.SetTimer(hwnd, TIMER_VSCROLL, 60, null);
+                } else {
+                    _ = w.ReleaseCapture();
+                }
+            } else {
+                _ = w.KillTimer(hwnd, TIMER_VSCROLL);
+            }
+            return 0;
         },
         w.WM_SETTINGCHANGE => {
             if (lp != 0) {
@@ -679,7 +725,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
 
 fn onKey(vk: u32) bool {
     const ctrl = w.GetKeyState(w.VK_CONTROL) < 0;
-    const page = @max(lineStep(), app.client_h - chromeH() - 2 * lineStep());
+    const page = pageStep();
     if (ctrl) {
         switch (vk) {
             w.VK_OEM_PLUS, w.VK_ADD => zoom(1.1),
@@ -775,6 +821,7 @@ fn paint() void {
             .matches = if (app.find_open) app.matches.items else &.{},
             .current = if (app.find_open) app.match_current else null,
         }, tocW(), app.scroll, app.client_h);
+        paintScrollbar(rt);
     } else if (app.files.hasRoot() and app.error_msg == null) {
         paintMessage(rt, "Pick a Markdown file from the list.");
     } else {
@@ -1150,13 +1197,16 @@ fn lineStep() f32 {
     return app.res.size() * theme.line_height;
 }
 
+fn pageStep() f32 {
+    return @max(lineStep(), app.client_h - chromeH() - 2 * lineStep());
+}
+
 fn maxScroll() f32 {
     return @max(0, app.v.height - app.client_h);
 }
 
 fn clampScroll() void {
     app.scroll = std.math.clamp(app.scroll, 0, maxScroll());
-    updateScrollbar();
 }
 
 /// Lays out what's on screen (large documents are laid out lazily); may adjust the scroll
@@ -1164,7 +1214,10 @@ fn clampScroll() void {
 fn syncView() void {
     const d = app.doc orelse return;
     if (app.laid_w != contentW()) return;
-    if (app.v.realize(&app.res, d, &app.imgs, &app.scroll, chromeH(), app.client_h)) updateScrollbar();
+    _ = app.v.realize(&app.res, d, &app.imgs, &app.scroll, chromeH(), app.client_h);
+    if (app.vscroll_active == .none and app.tracking_mouse) {
+        app.vscroll_hover = vbarHit(app.mouse_x, app.mouse_y);
+    }
     refreshWarnings(false);
 }
 
@@ -1173,37 +1226,50 @@ fn scrollTo(y: f32) void {
     if (ny == app.scroll) return;
     app.scroll = ny;
     syncView();
-    updateScrollbar();
+    if (app.vscroll_active == .none and app.tracking_mouse) {
+        app.vscroll_hover = vbarHit(app.mouse_x, app.mouse_y);
+    }
     setHoverLink(null);
     _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
 }
 
-fn updateScrollbar() void {
-    const hwnd = app.hwnd orelse return;
-    _ = w.SetScrollInfo(hwnd, w.SB_VERT, &.{
-        .fMask = w.SIF_RANGE | w.SIF_PAGE | w.SIF_POS | w.SIF_DISABLENOSCROLL,
-        .nMax = @intFromFloat(@max(0, app.v.height)),
-        .nPage = @intFromFloat(@max(0, app.client_h)),
-        .nPos = @intFromFloat(app.scroll),
-    }, w.TRUE);
+fn vbarGeom() ?scrollbar.Geometry {
+    if (app.doc == null or app.laid_w != contentW()) return null;
+    return scrollbar.geometry(chromeH(), app.client_w, app.client_h, app.v.height, app.scroll);
 }
 
-fn onScrollbar(code: u16) void {
-    const page = @max(lineStep(), app.client_h - chromeH() - 2 * lineStep());
-    switch (code) {
-        w.SB_LINEUP => scrollTo(app.scroll - lineStep()),
-        w.SB_LINEDOWN => scrollTo(app.scroll + lineStep()),
-        w.SB_PAGEUP => scrollTo(app.scroll - page),
-        w.SB_PAGEDOWN => scrollTo(app.scroll + page),
-        w.SB_TOP => scrollTo(0),
-        w.SB_BOTTOM => scrollTo(app.v.height),
-        w.SB_THUMBTRACK => {
-            var si: w.SCROLLINFO = .{ .fMask = w.SIF_TRACKPOS };
-            _ = w.GetScrollInfo(app.hwnd.?, w.SB_VERT, &si);
-            scrollTo(@floatFromInt(si.nTrackPos));
+fn vbarHit(x: f32, y: f32) scrollbar.Hit {
+    return scrollbar.hit(vbarGeom(), x, y);
+}
+
+fn onVbarDown(hwnd: w.HWND, x: f32, y: f32) bool {
+    const g = vbarGeom() orelse return false;
+    const h = scrollbar.hit(g, x, y);
+    switch (h) {
+        .none => return false,
+        .thumb => {
+            app.vscroll_active = .drag;
+            app.vscroll_hover = .thumb;
+            app.vscroll_grab = y - g.thumb.top;
+            _ = w.SetCapture(hwnd);
+            _ = w.InvalidateRect(hwnd, null, w.FALSE);
         },
-        else => {},
+        .track_up, .track_down => {
+            app.vscroll_active = if (h == .track_up) .track_up else .track_down;
+            app.vscroll_hover = h;
+            scrollTo(app.scroll + if (h == .track_up) -pageStep() else pageStep());
+            _ = w.SetCapture(hwnd);
+            _ = w.SetTimer(hwnd, TIMER_VSCROLL, 350, null);
+            _ = w.InvalidateRect(hwnd, null, w.FALSE);
+        },
     }
+    return true;
+}
+
+fn paintScrollbar(rt: *d2d.HwndRenderTarget) void {
+    const g = vbarGeom() orelse return;
+    const brush = app.res.scratch orelse return;
+    scrollbar.paint(rt, brush, palette(), g, app.vscroll_hover, app.vscroll_active);
 }
 
 fn zoom(factor: f32) void {
@@ -1249,6 +1315,8 @@ fn loadFile(path: []const u16, keep_scroll: bool) bool {
         app.banner_open = false;
         app.banner_scroll = 0;
         app.banner_hover = null;
+        app.vscroll_hover = .none;
+        if (app.vscroll_active != .none and app.hwnd != null) _ = w.ReleaseCapture();
     }
     app.warns_sig = 0;
     @memcpy(app.path[0 .. path.len + 1], pathz[0 .. path.len + 1]);
@@ -1532,11 +1600,10 @@ fn toDip(lp: w.LPARAM) struct { x: f32, y: f32 } {
 fn linkAtCursor(lp: w.LPARAM) ?u32 {
     const d = app.doc orelse return null;
     if (app.laid_w != contentW()) return null;
-    const scale = 96 / app.dpi;
-    const x = @as(f32, @floatFromInt(w.xParam(lp))) * scale - tocW();
-    const cy = @as(f32, @floatFromInt(w.yParam(lp))) * scale;
-    if (cy < chromeH() or x < 0) return null; // over the toolbar / warning bar / TOC
-    return app.v.linkAt(d, &app.imgs, x, cy + app.scroll);
+    const p = toDip(lp);
+    const x = p.x - tocW();
+    if (p.y < chromeH() or x < 0 or vbarHit(p.x, p.y) != .none) return null; // over chrome, TOC, or vertical scrollbar
+    return app.v.linkAt(d, &app.imgs, x, p.y + app.scroll);
 }
 
 fn followLink(index: u32) void {
@@ -1939,7 +2006,7 @@ fn msSinceProcessStart() f64 {
 
 /// The wide block whose scrollbar is under a client-space point (DIPs).
 fn barAtClient(x: f32, y: f32) ?usize {
-    if (app.doc == null or app.laid_w != contentW() or y < chromeH() or x < tocW()) return null;
+    if (app.doc == null or app.laid_w != contentW() or y < chromeH() or x < tocW() or vbarHit(x, y) != .none) return null;
     return app.v.barAt(x - tocW(), y + app.scroll);
 }
 
@@ -1953,6 +2020,7 @@ fn scrollWide(x: f32, y: f32, dx: f32) void {
 fn inContent(x: f32, y: f32) bool {
     if (app.doc == null or y < chromeH() or x < tocW()) return false;
     if (bannerHit(x, y) != null) return false;
+    if (vbarHit(x, y) != .none) return false;
     if (barAtClient(x, y) != null) return false;
     if (app.find_open) {
         const r = findRect();
