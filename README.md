@@ -140,3 +140,9 @@ also forwarded to SVG diagrams as host `var()` values.
 
 - [ ] Folder view extras: type-to-filter in the Files tab, full-text search across the folder, a most-recently-used
   list of folders and files.
+- [ ] Checkable task-list checkboxes: clicking a GFM `- [ ]` / `- [x]` checkbox toggles it directly in the source
+  `.md` file (using `vellum`'s exact UTF-8 byte spans) and updates the view cleanly.
+- [ ] Windows close shortcut convention: replace `Ctrl+W` (close) with `Ctrl+F4` (alongside Windows' built-in
+  `Alt+F4`).
+- [ ] Expand / shrink selection (`Ctrl+W` / `Ctrl+Shift+W`): progressively expand selection across word, sentence
+  or inline span, paragraph/block, section, and document, and shrink back through the history.
