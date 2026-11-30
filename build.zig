@@ -118,4 +118,22 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{ "user32", "d2d1" }) |lib| sb_mod.linkSystemLibrary(lib, .{});
     const scrollbar_tests = b.addTest(.{ .root_module = sb_mod });
     test_step.dependOn(&b.addRunArtifact(scrollbar_tests).step);
+
+    // View layout, caret hit-testing, line navigation, and Direct2D caret painting tests.
+    const view_mod = b.createModule(.{
+        .root_source_file = b.path("src/view.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    view_mod.addImport("vellum", vellum.module("vellum"));
+    view_mod.addAnonymousImport("handbook.md", .{ .root_source_file = b.path("samples/handbook.md") });
+    view_mod.addImport("qmath", qwire.module("math"));
+    view_mod.addImport("qsvg", qwire.module("svg"));
+    view_mod.addImport("qdraw", qwire.module("draw"));
+    view_mod.addImport("qdiag", qwire.module("diag"));
+    view_mod.addImport("qcss", qwire.module("css"));
+    view_mod.addImport("qwin", qwire.module("win"));
+    for ([_][]const u8{ "user32", "kernel32", "d2d1", "dwrite", "ole32" }) |lib| view_mod.linkSystemLibrary(lib, .{});
+    const view_tests = b.addTest(.{ .root_module = view_mod });
+    test_step.dependOn(&b.addRunArtifact(view_tests).step);
 }

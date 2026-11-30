@@ -482,6 +482,10 @@ pub const TextLayout = extern struct {
         if (self.vtbl.GetLineMetrics(self, &lm, lm.len, &n) < 0 or n == 0) return 0;
         return lm[0].baseline;
     }
+    /// Fills `buf` with visual line metrics. Returns false (with `actual` set) if `buf` is too small.
+    pub fn getLineMetrics(self: *TextLayout, buf: []LineMetrics, actual: *u32) bool {
+        return succeeded(self.vtbl.GetLineMetrics(self, buf.ptr, @intCast(buf.len), actual));
+    }
     pub fn metrics(self: *TextLayout) TextMetrics {
         var m: TextMetrics = undefined;
         _ = self.vtbl.GetMetrics(self, &m);
@@ -500,6 +504,15 @@ pub const TextLayout = extern struct {
         if (!succeeded(self.vtbl.HitTestPoint(self, x, y, &trailing, &inside, &m))) return null;
         return if (inside != 0) m.text_position else null;
     }
+    /// Returns the caret position under (x, y) only if the point is directly inside the text.
+    pub fn hitTestCaret(self: *TextLayout, x: f32, y: f32) ?u32 {
+        var trailing: BOOL = 0;
+        var inside: BOOL = 0;
+        var m: HitTestMetrics = undefined;
+        if (!succeeded(self.vtbl.HitTestPoint(self, x, y, &trailing, &inside, &m))) return null;
+        if (inside == 0) return null;
+        return m.text_position + (if (trailing != 0) m.length else 0);
+    }
     /// The caret position nearest to (x, y), even outside the text (for selecting).
     pub fn positionAt(self: *TextLayout, x: f32, y: f32) u32 {
         var trailing: BOOL = 0;
@@ -507,6 +520,15 @@ pub const TextLayout = extern struct {
         var m: HitTestMetrics = undefined;
         if (!succeeded(self.vtbl.HitTestPoint(self, x, y, &trailing, &inside, &m))) return 0;
         return m.text_position + (if (trailing != 0) m.length else 0);
+    }
+    pub const CaretPos = struct { x: f32, y: f32, h: f32 };
+    /// Caret coordinates (relative to layout origin) for `pos`.
+    pub fn caretPos(self: *TextLayout, pos: u32) ?CaretPos {
+        var px: f32 = 0;
+        var py: f32 = 0;
+        var m: HitTestMetrics = undefined;
+        if (!succeeded(self.vtbl.HitTestTextPosition(self, pos, w.FALSE, &px, &py, &m))) return null;
+        return .{ .x = px, .y = m.top, .h = m.height };
     }
     /// Fills `out` with the rectangles covering a text range; returns how many.
     pub fn rangeRects(self: *TextLayout, start: u32, len: u32, out: []HitTestMetrics) []HitTestMetrics {

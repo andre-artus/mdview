@@ -261,10 +261,12 @@ const eager_chars = 30_000;
 /// Most blocks that keep their layouts in a lazy view; the farthest ones are released.
 const live_cap = 1500;
 
-/// Text to highlight while painting: the selection and find matches (positions in doc.text).
+/// Text to highlight while painting: the selection, active caret, and find matches (positions in doc.text).
 pub const Highlights = struct {
     sel_a: u32 = 0, // selection [sel_a, sel_b)
     sel_b: u32 = 0,
+    caret: ?u32 = null, // active caret position in doc.text
+    dpi: f32 = 96,
     matches: []const dm.Span = &.{}, // sorted
     current: ?usize = null, // index into matches
 };
@@ -607,10 +609,9 @@ pub const View = struct {
         v.live.items.len = n;
     }
 
-    /// Lays out the block holding a text position (one that may be off screen), so its exact
-    /// position is known: before scrolling to a find match or a footnote reference.
-    pub fn ensurePos(v: *View, res: *Res, doc: *const dm.Doc, imgs: *const images.Store, pos: u32) void {
-        const i = blockAt(doc, pos) orelse return;
+    /// Lays out block `i` (which may be off screen), so its exact position and layouts exist.
+    pub fn ensureItem(v: *View, res: *Res, doc: *const dm.Doc, imgs: *const images.Store, i: usize) void {
+        if (i >= v.items.len) return;
         const it = &v.items[i];
         if (it.live) return;
         const old = it.h;
@@ -620,6 +621,13 @@ pub const View = struct {
             v.position(doc, res, v.dirty_from);
             v.dirty_from = no_dirty;
         }
+    }
+
+    /// Lays out the block holding a text position (one that may be off screen), so its exact
+    /// position is known: before scrolling to a find match or a footnote reference.
+    pub fn ensurePos(v: *View, res: *Res, doc: *const dm.Doc, imgs: *const images.Store, pos: u32) void {
+        const i = blockAt(doc, pos) orelse return;
+        v.ensureItem(res, doc, imgs, i);
     }
 
     /// The first block starting at or below document position `y` (the top of the view).
@@ -750,12 +758,303 @@ pub const View = struct {
         return b.text.start + b.text.len;
     }
 
+    /// Returns the `doc.text` position only when `(x, y)` is directly on text (not blank margin,
+    /// gaps, images, or horizontal rules). Used for click-to-place caret and text hover detection.
+    pub fn textPosAt(v: *const View, doc: *const dm.Doc, x: f32, y: f32) ?u32 {
+        const i = v.itemAt(y) orelse return null;
+        const it = v.items[i];
+        const b = doc.blocks.items[i];
+        if (b.kind == .table) {
+            const t = it.table orelse return null;
+            if (it.sw > 0 and (x < it.x or x >= it.x + it.w)) return null;
+            const lx = x - it.x + it.sx;
+            const ly = y - it.y;
+            if (lx < 0 or lx >= t.col_x[t.col_x.len - 1] or ly < 0 or ly >= t.row_y[t.row_y.len - 1]) return null;
+            for (doc.cellsOf(b.cells), t.cells) |c, lay| {
+                const cx = t.col_x[c.col];
+                const cy = t.row_y[c.row];
+                if (lx < cx or lx >= t.col_x[c.col + 1] or ly < cy or ly >= t.row_y[c.row + 1]) continue;
+                const l = lay orelse return null;
+                const rel = l.hitTestCaret(lx - cx - theme.cell_pad_x, ly - cy - theme.cell_pad_y) orelse return null;
+                return snapCaretPos(doc, c.runs, c.text.start + rel);
+            }
+            return null;
+        }
+        if (!dm.Doc.isTextBlock(b) or it.formula != null) return null;
+        if (it.sw > 0 and (x < it.x or x >= it.x + it.w)) return null;
+        const t = it.text orelse return null;
+        const rel = t.hitTestCaret(x - it.tx + it.sx, y - it.ty) orelse return null;
+        return snapCaretPos(doc, b.runs, b.text.start + rel);
+    }
+
+    pub const CaretRect = struct { x: f32, y: f32, h: f32, block: usize };
+
+    /// Caret rectangle in document space (incorporating horizontal scroll `it.sx`).
+    pub fn caretRect(v: *const View, doc: *const dm.Doc, pos: u32) ?CaretRect {
+        const i = blockAt(doc, pos) orelse return null;
+        if (i >= v.items.len) return null;
+        const it = v.items[i];
+        const b = doc.blocks.items[i];
+        if (!it.live) return .{ .x = it.x, .y = it.y, .h = it.h, .block = i };
+        if (it.table) |t| {
+            for (doc.cellsOf(b.cells), t.cells) |c, lay| {
+                if (pos < c.text.start or pos > c.text.start + c.text.len) continue;
+                const x0 = it.x - it.sx + t.col_x[c.col] + theme.cell_pad_x;
+                const y0 = it.y + t.row_y[c.row] + theme.cell_pad_y;
+                const l = lay orelse return .{ .x = x0, .y = y0, .h = t.row_y[c.row + 1] - t.row_y[c.row], .block = i };
+                const cp = l.caretPos(pos - c.text.start) orelse return .{ .x = x0, .y = y0, .h = 20, .block = i };
+                return .{ .x = x0 + cp.x, .y = y0 + cp.y, .h = @max(cp.h, 4), .block = i };
+            }
+            return .{ .x = it.x, .y = it.y, .h = it.h, .block = i };
+        }
+        if (it.formula) |f| {
+            const fx = it.fx - it.sx + (if (pos > b.text.start) f.width else 0);
+            return .{ .x = fx, .y = it.fy, .h = f.height(), .block = i };
+        }
+        if (it.text) |l| {
+            const cp = l.caretPos(pos - b.text.start) orelse return .{ .x = it.tx - it.sx, .y = it.ty, .h = it.h, .block = i };
+            return .{ .x = it.tx - it.sx + cp.x, .y = it.ty + cp.y, .h = @max(cp.h, 4), .block = i };
+        }
+        return .{ .x = it.x, .y = it.y, .h = it.h, .block = i };
+    }
+
+    /// Document-space vertical extent `[top, bot]` of `span`, for revealing expanded/shrunk selections.
+    pub fn rangeSpanRect(v: *View, res: *Res, doc: *const dm.Doc, imgs: *const images.Store, span: dm.Span) ?struct { top: f32, bot: f32 } {
+        if (v.items.len == 0) return null;
+        if (span.len == 0) {
+            v.ensurePos(res, doc, imgs, span.start);
+            const cr = v.caretRect(doc, span.start) orelse return null;
+            return .{ .top = cr.y, .bot = cr.y + cr.h };
+        }
+        const a = span.start;
+        const b_end = span.start + span.len;
+        var first_blk: ?usize = null;
+        var last_blk: usize = 0;
+        for (doc.blocks.items, 0..) |_, bi| {
+            const s = doc.blockStartPos(bi) orelse continue;
+            const e = doc.blockEndPos(bi) orelse continue;
+            if (e <= a or s >= b_end) continue;
+            if (first_blk == null) first_blk = bi;
+            last_blk = bi;
+        }
+        const fb = first_blk orelse return null;
+        v.ensureItem(res, doc, imgs, fb);
+        if (fb != last_blk) v.ensureItem(res, doc, imgs, last_blk);
+        const top_r = v.rangeTop(doc, .{ .start = @max(a, doc.blockStartPos(fb).?), .len = 1 });
+        const top_y = if (top_r) |tr| tr.y else v.items[fb].y;
+        const end_pos = @min(b_end, doc.blockEndPos(last_blk).?);
+        const bot_r = v.caretRect(doc, end_pos);
+        const bot_y = if (bot_r) |br| br.y + br.h else v.items[last_blk].y + v.items[last_blk].h;
+        return .{ .top = top_y, .bot = @max(top_y + 4, bot_y) };
+    }
+
+    /// Scrolls a wide block sideways if needed so `pos` is visible inside `[it.x + 12, it.x + it.w - 12]`.
+    pub fn revealCaretX(v: *View, doc: *const dm.Doc, pos: u32) bool {
+        const i = blockAt(doc, pos) orelse return false;
+        if (i >= v.items.len) return false;
+        const it = v.items[i];
+        if (it.sw <= 0) return false;
+        const b = doc.blocks.items[i];
+        var unshifted_x: f32 = 0;
+        if (it.table) |t| {
+            for (doc.cellsOf(b.cells), t.cells) |c, lay| {
+                if (pos < c.text.start or pos > c.text.start + c.text.len) continue;
+                const l = lay orelse return false;
+                const cp = l.caretPos(pos - c.text.start) orelse return false;
+                unshifted_x = it.x + t.col_x[c.col] + theme.cell_pad_x + cp.x;
+                break;
+            } else return false;
+        } else if (it.formula) |f| {
+            unshifted_x = it.fx + (if (pos > b.text.start) f.width else 0);
+        } else if (it.text) |l| {
+            const cp = l.caretPos(pos - b.text.start) orelse return false;
+            unshifted_x = it.tx + cp.x;
+        } else return false;
+
+        const pad: f32 = 16;
+        const vis_x = unshifted_x - it.sx;
+        if (vis_x >= it.x + pad and vis_x <= it.x + it.w - pad) return false;
+        const target_sx = if (vis_x < it.x + pad)
+            unshifted_x - (it.x + pad)
+        else
+            unshifted_x - (it.x + it.w - pad);
+        return v.setScrollX(i, target_sx);
+    }
+
+    /// Visual line start (`Home`) or end (`End`) in the block/cell containing `pos`.
+    pub fn lineEdge(v: *View, res: *Res, doc: *const dm.Doc, imgs: *const images.Store, pos: u32, edge: enum { home, end }) u32 {
+        const loc = doc.spanLocAt(pos) orelse return pos;
+        v.ensureItem(res, doc, imgs, loc.block);
+        const it = v.items[loc.block];
+        if (it.formula != null) {
+            return if (edge == .home) loc.span.start else loc.span.start + loc.span.len;
+        }
+        const lay_info = v.layoutForLoc(doc, loc) orelse return pos;
+        var stack: [256]d2d.LineMetrics = undefined;
+        const lms = getLineMetricsSlice(lay_info.lay, &stack) orelse return pos;
+        defer if (lms.heap) std.heap.page_allocator.free(lms.slice);
+        const lines = lms.slice;
+        if (lines.len == 0) return pos;
+        const rel = pos - loc.span.start;
+        const li = lineIndexForPos(lines, rel, loc.span.len);
+        const bounds = lineBounds(lines, li, loc.span.len);
+        const target_rel = if (edge == .home) bounds.start else bounds.end_caret;
+        return snapCaretPos(doc, loc.runs, loc.span.start + target_rel);
+    }
+
+    /// Moves one visual line up or down using DirectWrite line metrics and preserved document `target_x`.
+    pub fn moveLine(v: *View, res: *Res, doc: *const dm.Doc, imgs: *const images.Store, pos: u32, dir: enum { up, down }, target_x: f32) u32 {
+        const loc = doc.spanLocAt(pos) orelse return pos;
+        v.ensureItem(res, doc, imgs, loc.block);
+        const b = doc.blocks.items[loc.block];
+
+        if (v.layoutForLoc(doc, loc)) |info| {
+            var stack: [256]d2d.LineMetrics = undefined;
+            if (getLineMetricsSlice(info.lay, &stack)) |lms| {
+                defer if (lms.heap) std.heap.page_allocator.free(lms.slice);
+                const lines = lms.slice;
+                if (lines.len > 0) {
+                    const rel = pos - loc.span.start;
+                    const li = lineIndexForPos(lines, rel, loc.span.len);
+                    if (dir == .up and li > 0) {
+                        return hitLineAtX(doc, info.lay, loc.span, loc.runs, lines, li - 1, target_x - (info.ox - info.sx));
+                    }
+                    if (dir == .down and li + 1 < lines.len) {
+                        return hitLineAtX(doc, info.lay, loc.span, loc.runs, lines, li + 1, target_x - (info.ox - info.sx));
+                    }
+                }
+            }
+        }
+
+        // Cross table rows vertically in the same column.
+        if (loc.cell) |ci| {
+            const it = v.items[loc.block];
+            const cur = doc.cells.items[ci];
+            const cells = doc.cellsOf(b.cells);
+            if (dir == .up and cur.row > 0) {
+                if (findCellInRow(cells, cur.row - 1, cur.col)) |rel_ci| {
+                    return v.hitCellEdgeLine(doc, it, b.cells.start + rel_ci, true, target_x);
+                }
+            } else if (dir == .down) {
+                if (findCellInRow(cells, cur.row + 1, cur.col)) |rel_ci| {
+                    return v.hitCellEdgeLine(doc, it, b.cells.start + rel_ci, false, target_x);
+                }
+            }
+        }
+
+        // Cross to the adjacent navigable block.
+        var nb = loc.block;
+        while (true) {
+            if (dir == .up) {
+                if (nb == 0) return pos;
+                nb -= 1;
+            } else {
+                nb += 1;
+                if (nb >= doc.blocks.items.len) return pos;
+            }
+            if (dm.Doc.isTextBlock(doc.blocks.items[nb])) break;
+        }
+        v.ensureItem(res, doc, imgs, nb);
+        const nit = v.items[nb];
+        const nblk = doc.blocks.items[nb];
+        if (nit.table) |t| {
+            const cells = doc.cellsOf(nblk.cells);
+            if (cells.len == 0) return pos;
+            const target_row: u32 = if (dir == .up) cells[cells.len - 1].row else 0;
+            const rel_ci = closestCellInRowByX(cells, nit, t, target_row, target_x) orelse return pos;
+            return v.hitCellEdgeLine(doc, nit, nblk.cells.start + rel_ci, dir == .up, target_x);
+        }
+        if (nit.formula) |f| {
+            return if (target_x > nit.fx - nit.sx + f.width / 2) nblk.text.start + nblk.text.len else nblk.text.start;
+        }
+        if (nit.text) |lay| {
+            var stack: [256]d2d.LineMetrics = undefined;
+            const lms = getLineMetricsSlice(lay, &stack) orelse return nblk.text.start;
+            defer if (lms.heap) std.heap.page_allocator.free(lms.slice);
+            if (lms.slice.len == 0) return nblk.text.start;
+            const li = if (dir == .up) lms.slice.len - 1 else 0;
+            return hitLineAtX(doc, lay, nblk.text, nblk.runs, lms.slice, li, target_x - (nit.tx - nit.sx));
+        }
+        return pos;
+    }
+
+    /// Start of the first visible line in the first visible text block (for F7 caret placement).
+    pub fn firstVisibleLineStart(v: *View, res: *Res, doc: *const dm.Doc, imgs: *const images.Store, view_top: f32, view_bot: f32) ?u32 {
+        if (v.items.len == 0) return null;
+        var fallback_pos: ?u32 = null;
+        var i = v.firstEndingAfter(view_top);
+        while (i < v.items.len) : (i += 1) {
+            if (v.items[i].y >= view_bot) break;
+            const b = doc.blocks.items[i];
+            if (!dm.Doc.isTextBlock(b)) continue;
+            v.ensureItem(res, doc, imgs, i);
+            const it = v.items[i];
+            if (it.y + it.h < view_top + 4) continue;
+            if (it.y >= view_top) return doc.blockStartPos(i);
+            // Partially scrolled off the top: find the first line whose top is >= view_top.
+            if (it.table) |t| {
+                for (doc.cellsOf(b.cells)) |c| {
+                    const row_top = it.y + t.row_y[c.row];
+                    if (row_top >= view_top) return c.text.start;
+                    if (it.y + t.row_y[c.row + 1] > view_top + 4 and fallback_pos == null) fallback_pos = c.text.start;
+                }
+            } else if (it.text) |lay| {
+                var stack: [256]d2d.LineMetrics = undefined;
+                if (getLineMetricsSlice(lay, &stack)) |lms| {
+                    defer if (lms.heap) std.heap.page_allocator.free(lms.slice);
+                    var start: u32 = 0;
+                    for (lms.slice) |lm| {
+                        const cp = lay.caretPos(start);
+                        const ly = it.ty + (if (cp) |p| p.y else 0);
+                        const lh = if (cp) |p| p.h else lm.height;
+                        if (ly >= view_top and ly < view_bot) return snapCaretPos(doc, b.runs, b.text.start + start);
+                        if (ly + lh > view_top + 4) fallback_pos = snapCaretPos(doc, b.runs, b.text.start + start);
+                        start += lm.length;
+                    }
+                }
+            } else if (fallback_pos == null) {
+                fallback_pos = doc.blockStartPos(i);
+            }
+        }
+        return fallback_pos;
+    }
+
+    fn layoutForLoc(v: *const View, doc: *const dm.Doc, loc: dm.Doc.SpanLoc) ?struct { lay: *TextLayout, ox: f32, oy: f32, sx: f32 } {
+        const it = v.items[loc.block];
+        if (loc.cell) |ci| {
+            const b = doc.blocks.items[loc.block];
+            const t = it.table orelse return null;
+            const c = doc.cells.items[ci];
+            const lay = t.cells[ci - b.cells.start] orelse return null;
+            return .{ .lay = lay, .ox = it.x + t.col_x[c.col] + theme.cell_pad_x, .oy = it.y + t.row_y[c.row] + theme.cell_pad_y, .sx = it.sx };
+        }
+        const lay = it.text orelse return null;
+        return .{ .lay = lay, .ox = it.tx, .oy = it.ty, .sx = it.sx };
+    }
+
+    fn hitCellEdgeLine(v: *const View, doc: *const dm.Doc, it: Item, abs_ci: usize, last_line: bool, target_x: f32) u32 {
+        _ = v;
+        const c = doc.cells.items[abs_ci];
+        const t = it.table orelse return c.text.start;
+        const b = doc.blocks.items[blockAt(doc, c.text.start) orelse return c.text.start];
+        const lay = t.cells[abs_ci - b.cells.start] orelse return c.text.start;
+        var stack: [256]d2d.LineMetrics = undefined;
+        const lms = getLineMetricsSlice(lay, &stack) orelse return c.text.start;
+        defer if (lms.heap) std.heap.page_allocator.free(lms.slice);
+        if (lms.slice.len == 0) return c.text.start;
+        const li = if (last_line) lms.slice.len - 1 else 0;
+        const ox = it.x - it.sx + t.col_x[c.col] + theme.cell_pad_x;
+        return hitLineAtX(doc, lay, c.text, c.runs, lms.slice, li, target_x - ox);
+    }
+
     /// Document y and height of the first line of a text range (to scroll a find match into view).
     pub fn rangeTop(v: *const View, doc: *const dm.Doc, span: dm.Span) ?struct { y: f32, h: f32 } {
         for (v.items, doc.blocks.items) |it, b| {
+            if (!dm.Doc.isTextBlock(b)) continue;
             if (it.table) |t| {
                 for (doc.cellsOf(b.cells), t.cells) |c, lay| {
                     if (span.start < c.text.start or span.start > c.text.start + c.text.len) continue;
+                    if (span.len > 0 and span.start == c.text.start + c.text.len) continue;
                     const l = lay orelse return .{ .y = it.y + t.row_y[c.row], .h = t.row_y[c.row + 1] - t.row_y[c.row] };
                     var rects: [4]d2d.HitTestMetrics = undefined;
                     const r = l.rangeRects(span.start - c.text.start, span.len, &rects);
@@ -765,6 +1064,7 @@ pub const View = struct {
                 continue;
             }
             if (span.start < b.text.start or span.start > b.text.start + b.text.len) continue;
+            if (span.len > 0 and span.start == b.text.start + b.text.len) continue;
             if (it.formula) |f| return .{ .y = it.fy, .h = f.height() };
             const l = it.text orelse return .{ .y = it.y, .h = it.h };
             var rects: [4]d2d.HitTestMetrics = undefined;
@@ -871,6 +1171,10 @@ pub const View = struct {
                     const ink = wholeHighlight(b.text, hl);
                     if (ink) |k| rt.fillRoundedRect(.{ .left = fx - 4, .top = it.fy - 2, .right = fx + f.width + 4, .bottom = it.fy + f.height() + 2 }, 3, res.brush(k));
                     math.draw(f, rt, d2d.Matrix3x2F.mul(.translation(fx, it.fy), rt.getTransform()), res.scratch.?, res.palette.get(fg));
+                    if (hl.caret) |cpos| if (cpos >= b.text.start and cpos <= b.text.start + b.text.len) {
+                        const cx = fx + (if (cpos > b.text.start) f.width else 0);
+                        drawCaretBar(rt, res.brush(fg), cx, it.fy, f.height(), hl.dpi);
+                    };
                 } else {
                     rt.fillRoundedRect(.{ .left = it.x, .top = it.y, .right = it.x + it.w, .bottom = it.y + it.h }, theme.radius, res.brush(.code_bg));
                     if (it.text) |t| paintCodeText(rt, res, it, t, b.text, hl, .code, true);
@@ -882,6 +1186,7 @@ pub const View = struct {
                 .heading => if (it.text) |t| {
                     paintHighlights(rt, res, t, b.text, it.tx, it.ty, hl);
                     rt.drawText(it.tx, it.ty, t, res.brush(.heading));
+                    if (hl.caret) |cpos| paintCaret(rt, res.brush(.heading), t, b.text, cpos, it.tx, it.ty, hl.dpi);
                     if (b.level <= 2) {
                         const ly = it.y + it.h - 1;
                         rt.fillRect(.{ .left = it.x, .top = ly, .right = it.x + it.w, .bottom = ly + 1 }, res.brush(.rule));
@@ -891,6 +1196,7 @@ pub const View = struct {
                     paintInlineCode(rt, res, doc, b.runs, b.text.start, t, it.tx, it.ty);
                     paintHighlights(rt, res, t, b.text, it.tx, it.ty, hl);
                     rt.drawText(it.tx, it.ty, t, res.brush(fg));
+                    if (hl.caret) |cpos| paintCaret(rt, res.brush(fg), t, b.text, cpos, it.tx, it.ty, hl.dpi);
                 },
                 .raw => {
                     const r: d2d.RectF = .{ .left = it.x, .top = it.y, .right = it.x + it.w, .bottom = it.y + it.h };
@@ -986,6 +1292,21 @@ fn paintCodeText(rt: *d2d.HwndRenderTarget, res: *const Res, it: Item, t: *TextL
     const x = it.tx - it.sx;
     if (highlight) paintHighlights(rt, res, t, span, x, it.ty, hl);
     rt.drawText(x, it.ty, t, res.brush(ink));
+    if (highlight) if (hl.caret) |cpos| paintCaret(rt, res.brush(ink), t, span, cpos, x, it.ty, hl.dpi);
+}
+
+fn drawCaretBar(rt: *d2d.HwndRenderTarget, brush: *d2d.SolidColorBrush, x: f32, y: f32, h: f32, dpi: f32) void {
+    const scale = @max(1.0, dpi / 96.0);
+    const w_px = @max(1.0, @round(1.5 * scale));
+    const cw = w_px / scale;
+    const cx = @round(x * scale) / scale;
+    rt.fillRect(.{ .left = cx, .top = y, .right = cx + cw, .bottom = y + @max(h, 4) }, brush);
+}
+
+fn paintCaret(rt: *d2d.HwndRenderTarget, brush: *d2d.SolidColorBrush, lay: *TextLayout, span: dm.Span, pos: u32, x: f32, y: f32, dpi: f32) void {
+    if (pos < span.start or pos > span.start + span.len) return;
+    const cp = lay.caretPos(pos - span.start) orelse return;
+    drawCaretBar(rt, brush, x + cp.x, y + cp.y, cp.h, dpi);
 }
 
 /// Layout width for text that shouldn't wrap (code): wide blocks scroll instead.
@@ -1024,6 +1345,7 @@ fn calibrate(res: *Res) Est {
 /// The block whose text holds a position (table blocks: their cells).
 fn blockAt(doc: *const dm.Doc, pos: u32) ?usize {
     for (doc.blocks.items, 0..) |b, i| {
+        if (!dm.Doc.isTextBlock(b)) continue;
         if (b.kind == .table) {
             const cells = doc.cellsOf(b.cells);
             if (cells.len > 0 and pos >= cells[0].text.start and pos <= cells[cells.len - 1].text.start + cells[cells.len - 1].text.len) return i;
@@ -1032,6 +1354,90 @@ fn blockAt(doc: *const dm.Doc, pos: u32) ?usize {
         if (pos >= b.text.start and pos <= b.text.start + b.text.len) return i;
     }
     return null;
+}
+
+fn snapCaretPos(doc: *const dm.Doc, runs: dm.Span, pos: u32) u32 {
+    if (doc.atomicRunAt(runs, pos)) |r| {
+        if (pos > r.start and pos < r.start + r.len) {
+            return if (pos - r.start >= r.len / 2) r.start + r.len else r.start;
+        }
+    }
+    return pos;
+}
+
+const LineMetricsSlice = struct { slice: []d2d.LineMetrics, heap: bool };
+
+fn getLineMetricsSlice(lay: *TextLayout, stack: *[256]d2d.LineMetrics) ?LineMetricsSlice {
+    var actual: u32 = 0;
+    if (lay.getLineMetrics(stack, &actual)) {
+        return .{ .slice = stack[0..actual], .heap = false };
+    }
+    if (actual == 0) return null;
+    const buf = std.heap.page_allocator.alloc(d2d.LineMetrics, actual) catch return null;
+    var got: u32 = 0;
+    if (!lay.getLineMetrics(buf, &got)) {
+        std.heap.page_allocator.free(buf);
+        return null;
+    }
+    return .{ .slice = buf[0..got], .heap = true };
+}
+
+fn lineIndexForPos(lines: []const d2d.LineMetrics, rel: u32, text_len: u32) usize {
+    var start: u32 = 0;
+    for (lines, 0..) |lm, idx| {
+        const end = start + lm.length;
+        if (rel < end or idx + 1 == lines.len) return idx;
+        start = end;
+    }
+    _ = text_len;
+    return lines.len -| 1;
+}
+
+fn lineBounds(lines: []const d2d.LineMetrics, line_idx: usize, text_len: u32) struct { start: u32, end_caret: u32 } {
+    var start: u32 = 0;
+    for (lines[0..line_idx]) |lm| start += lm.length;
+    const lm = lines[line_idx];
+    const end_caret = if (lm.newline_length > 0)
+        start + (lm.length -| lm.newline_length)
+    else if (line_idx + 1 < lines.len)
+        start + (lm.length -| lm.trailing_whitespace_length)
+    else
+        text_len;
+    return .{ .start = start, .end_caret = @max(start, end_caret) };
+}
+
+fn hitLineAtX(doc: *const dm.Doc, lay: *TextLayout, span: dm.Span, runs: dm.Span, lines: []const d2d.LineMetrics, line_idx: usize, local_x: f32) u32 {
+    const b = lineBounds(lines, line_idx, span.len);
+    const cp = lay.caretPos(b.start) orelse return span.start + b.start;
+    const raw = lay.positionAt(local_x, cp.y + cp.h * 0.5);
+    const clamped = std.math.clamp(raw, b.start, b.end_caret);
+    return snapCaretPos(doc, runs, span.start + clamped);
+}
+
+fn findCellInRow(cells: []const dm.Cell, target_row: u32, target_col: u32) ?usize {
+    var fallback: ?usize = null;
+    for (cells, 0..) |c, idx| {
+        if (c.row != target_row) continue;
+        if (c.col == target_col) return idx;
+        fallback = idx;
+    }
+    return fallback;
+}
+
+fn closestCellInRowByX(cells: []const dm.Cell, it: Item, t: *const Table, target_row: u32, target_x: f32) ?usize {
+    var best_idx: ?usize = null;
+    var best_dist: f32 = std.math.floatMax(f32);
+    for (cells, 0..) |c, idx| {
+        if (c.row != target_row or c.col + 1 >= t.col_x.len) continue;
+        const x0 = it.x - it.sx + t.col_x[c.col];
+        const x1 = it.x - it.sx + t.col_x[c.col + 1];
+        const dist = if (target_x < x0) x0 - target_x else if (target_x > x1) target_x - x1 else 0;
+        if (dist < best_dist) {
+            best_dist = dist;
+            best_idx = idx;
+        }
+    }
+    return best_idx;
 }
 
 /// Vertical offset for a list marker so it sits on the block's first baseline (lines with
@@ -1116,6 +1522,7 @@ fn paintTable(rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, b:
         paintInlineCode(rt, res, doc, c.runs, c.text.start, l, x, y);
         paintHighlights(rt, res, l, c.text, x, y, hl);
         rt.drawText(x, y, l, res.brush(.text));
+        if (hl.caret) |cpos| paintCaret(rt, res.brush(.text), l, c.text, cpos, x, y, hl.dpi);
     }
 }
 
@@ -1454,4 +1861,112 @@ fn paintImages(rt: *d2d.HwndRenderTarget, res: *const Res, imgs: *const images.S
             rt.fillRoundedRect(r, theme.radius, res.brush(.code_bg)); // still decoding
         }
     }
+}
+
+test "view caret hit-test, line navigation, and Direct2D caret paint" {
+    var d2f: ?*d2d.Factory = null;
+    try std.testing.expect(d2d.succeeded(d2d.D2D1CreateFactory(0, &d2d.Factory.iid, null, &d2f)));
+    defer d2d.release(d2f.?);
+
+    var dw: ?*d2d.DWriteFactory = null;
+    try std.testing.expect(d2d.succeeded(d2d.DWriteCreateFactory(0, &d2d.DWriteFactory.iid, &dw)));
+    defer d2d.release(dw.?);
+
+    var res: Res = .{ .dw = dw.?, .mono = L("Consolas") };
+    res.buildFormats();
+    defer res.releaseFormats();
+
+    const hwnd = w32.CreateWindowExW(0, w32.L("STATIC"), w32.L(""), 0, 0, 0, 500, 400, null, null, null, null) orelse return error.TestUnexpectedResult;
+    defer _ = w32.DestroyWindow(hwnd);
+
+    var rt: ?*d2d.HwndRenderTarget = null;
+    const hr = d2f.?.vtbl.CreateHwndRenderTarget(d2f.?, &.{ .type = 1, .dpi_x = 96, .dpi_y = 96 }, &.{
+        .hwnd = hwnd,
+        .size = .{ .width = 500, .height = 400 },
+    }, &rt);
+    try std.testing.expect(d2d.succeeded(hr));
+    defer d2d.release(rt.?);
+
+    res.createBrushes(rt.?, &theme.light);
+    defer res.releaseBrushes();
+
+    const src =
+        \\First line wraps across a narrow viewport so we can test line movement cleanly.
+        \\
+        \\```
+        \\abc
+        \\
+        \\defgh
+        \\```
+        \\
+        \\| A | B |
+        \\|---|---|
+        \\| 1 | 2 |
+        \\
+    ;
+    const doc = try dm.parse(std.testing.allocator, src, .github);
+    defer doc.deinit();
+    var imgs: images.Store = .{};
+    var v: View = .{};
+    defer v.release();
+
+    v.build(&res, doc, &imgs, 320, 36);
+    var scroll: f32 = 0;
+    _ = v.realize(&res, doc, &imgs, &scroll, 36, 400);
+
+    // Clicking blank left margin does NOT hit text.
+    try std.testing.expect(v.textPosAt(doc, 2, v.items[0].ty + 4) == null);
+    // Clicking directly on text hits a valid position.
+    const hit_p = v.textPosAt(doc, v.items[0].tx + 20, v.items[0].ty + 6).?;
+    const cr = v.caretRect(doc, hit_p).?;
+    try std.testing.expect(cr.h > 4);
+
+    // Home / End on first visual line of wrapped paragraph.
+    const b0 = doc.blocks.items[0].text;
+    const home0 = v.lineEdge(&res, doc, &imgs, b0.start + 5, .home);
+    try std.testing.expectEqual(b0.start, home0);
+    const end0 = v.lineEdge(&res, doc, &imgs, b0.start, .end);
+    try std.testing.expect(end0 > b0.start and end0 < b0.start + b0.len);
+
+    // Down from line 0 -> line 1 in wrapped paragraph, preserving X.
+    const tx = v.caretRect(doc, b0.start + 5).?.x;
+    const down1 = v.moveLine(&res, doc, &imgs, b0.start + 5, .down, tx);
+    try std.testing.expect(down1 > end0);
+    const up0 = v.moveLine(&res, doc, &imgs, down1, .up, tx);
+    try std.testing.expect(up0 <= end0);
+
+    // Code block with empty line in the middle ("abc\n\ndefgh"): target X preserved across blank line.
+    const code = doc.blocks.items[1].text;
+    const code_col2 = code.start + 2; // 'c' in "abc"
+    const code_tx = v.caretRect(doc, code_col2).?.x;
+    const blank_pos = v.moveLine(&res, doc, &imgs, code_col2, .down, code_tx);
+    try std.testing.expectEqual(code.start + 4, blank_pos); // empty line between \n and \n
+    const line3_pos = v.moveLine(&res, doc, &imgs, blank_pos, .down, code_tx);
+    try std.testing.expect(line3_pos >= code.start + 5 + 1 and line3_pos <= code.start + code.len);
+
+    // Table column movement: row 0 col 1 ("B") -> Down -> row 1 col 1 ("2").
+    const tbl = doc.blocks.items[2];
+    const cell_b = doc.cellsOf(tbl.cells)[1];
+    const cell_2 = doc.cellsOf(tbl.cells)[3];
+    const tbl_tx = v.caretRect(doc, cell_b.text.start).?.x;
+    const moved_cell = v.moveLine(&res, doc, &imgs, cell_b.text.start, .down, tbl_tx);
+    try std.testing.expect(moved_cell >= cell_2.text.start and moved_cell <= cell_2.text.start + cell_2.text.len);
+
+    // firstVisibleLineStart skips scrolled-past lines without jumping backward.
+    const vis0 = v.firstVisibleLineStart(&res, doc, &imgs, 0, 400).?;
+    try std.testing.expectEqual(b0.start, vis0);
+    const mid_b0 = v.items[0].y + v.items[0].h - 6;
+    const vis_scrolled = v.firstVisibleLineStart(&res, doc, &imgs, mid_b0, mid_b0 + 400).?;
+    try std.testing.expect(vis_scrolled > b0.start);
+
+    // Paint with active caret and selection succeeds in Direct2D.
+    rt.?.beginDraw();
+    rt.?.clear(theme.light.get(.bg));
+    v.paint(rt.?, &res, doc, &imgs, .{
+        .sel_a = b0.start,
+        .sel_b = b0.start + 5,
+        .caret = hit_p,
+        .dpi = 144,
+    }, 0, 0, 400);
+    try std.testing.expect(d2d.succeeded(rt.?.endDraw()));
 }

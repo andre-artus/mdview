@@ -125,6 +125,10 @@ pub const Footnote = struct {
     block: u32 = no_link, // first block of the note in the footnote section
 };
 
+pub const ContainerKind = enum(u8) { list_item, list, blockquote, callout, footnote };
+/// Block-range container `[first_block, last_block)` recorded during parsing (innermost first).
+pub const Container = struct { kind: ContainerKind, first_block: u32, last_block: u32 };
+
 pub const Link = struct {
     target: []const u8,
     wiki: bool = false,
@@ -216,6 +220,7 @@ pub const Doc = struct {
     runs: std.ArrayList(Run) = .empty,
     blocks: std.ArrayList(Block) = .empty,
     cells: std.ArrayList(Cell) = .empty,
+    containers: std.ArrayList(Container) = .empty,
     links: std.ArrayList(Link) = .empty,
     images: std.ArrayList(Image) = .empty,
     callouts: std.ArrayList(Callout) = .empty,
@@ -243,26 +248,697 @@ pub const Doc = struct {
     // --- text ranges (selection, copy, find). Positions are indexes into `text`; only text
     // that belongs to blocks and table cells counts (not callout header lines etc.).
 
-    /// The block (or table cell) text span containing `pos`.
-    pub fn spanAt(self: *const Doc, pos: u32) ?Span {
-        for (self.blocks.items) |b| {
+    /// True if block `b` holds selectable/navigable text.
+    pub fn isTextBlock(b: Block) bool {
+        if (b.kind == .table) return b.cells.len > 0;
+        return b.kind != .hr and b.kind != .images and !(b.kind == .raw and b.raw == .tikz) and b.text.len > 0;
+    }
+
+    pub fn blockStartPos(self: *const Doc, bi: usize) ?u32 {
+        if (bi >= self.blocks.items.len) return null;
+        const b = self.blocks.items[bi];
+        if (b.kind == .table) {
+            const cells = self.cellsOf(b.cells);
+            return if (cells.len > 0) cells[0].text.start else null;
+        }
+        return if (isTextBlock(b)) b.text.start else null;
+    }
+
+    pub fn blockEndPos(self: *const Doc, bi: usize) ?u32 {
+        if (bi >= self.blocks.items.len) return null;
+        const b = self.blocks.items[bi];
+        if (b.kind == .table) {
+            const cells = self.cellsOf(b.cells);
+            if (cells.len == 0) return null;
+            const last = cells[cells.len - 1].text;
+            return last.start + last.len;
+        }
+        return if (isTextBlock(b)) b.text.start + b.text.len else null;
+    }
+
+    pub const SpanLoc = struct {
+        block: usize,
+        cell: ?usize = null, // index into doc.cells (absolute)
+        span: Span,
+        runs: Span,
+    };
+
+    /// The navigable block or table cell containing `pos`.
+    pub fn spanLocAt(self: *const Doc, pos: u32) ?SpanLoc {
+        for (self.blocks.items, 0..) |b, bi| {
             if (b.kind == .table) {
-                for (self.cellsOf(b.cells)) |c| if (pos >= c.text.start and pos <= c.text.start + c.text.len) return c.text;
-            } else if (pos >= b.text.start and pos <= b.text.start + b.text.len) return b.text;
+                for (self.cellsOf(b.cells), 0..) |c, ci| {
+                    if (pos >= c.text.start and pos <= c.text.start + c.text.len) {
+                        return .{ .block = bi, .cell = b.cells.start + ci, .span = c.text, .runs = c.runs };
+                    }
+                }
+            } else if (isTextBlock(b) and pos >= b.text.start and pos <= b.text.start + b.text.len) {
+                return .{ .block = bi, .span = b.text, .runs = b.runs };
+            }
         }
         return null;
     }
 
-    /// The word around `pos` (letters, digits, '_'), within its block.
+    /// The unique block or table cell containing `[lo, hi)`, or null if spanning multiple.
+    pub fn spanLocForRange(self: *const Doc, lo: u32, hi: u32) ?SpanLoc {
+        if (lo == hi) return self.spanLocAt(lo);
+        for (self.blocks.items, 0..) |b, bi| {
+            if (b.kind == .table) {
+                for (self.cellsOf(b.cells), 0..) |c, ci| {
+                    if (lo >= c.text.start and hi <= c.text.start + c.text.len) {
+                        return .{ .block = bi, .cell = b.cells.start + ci, .span = c.text, .runs = c.runs };
+                    }
+                }
+            } else if (isTextBlock(b) and lo >= b.text.start and hi <= b.text.start + b.text.len) {
+                return .{ .block = bi, .span = b.text, .runs = b.runs };
+            }
+        }
+        return null;
+    }
+
+    pub fn firstNavPos(self: *const Doc) ?u32 {
+        for (0..self.blocks.items.len) |bi| {
+            if (self.blockStartPos(bi)) |p| return p;
+        }
+        return null;
+    }
+
+    pub fn lastNavPos(self: *const Doc) ?u32 {
+        var bi = self.blocks.items.len;
+        while (bi > 0) {
+            bi -= 1;
+            if (self.blockEndPos(bi)) |p| return p;
+        }
+        return null;
+    }
+
+    /// Clamps `pos` to the nearest valid navigable text position in the document.
+    pub fn clampNavPos(self: *const Doc, pos: u32) ?u32 {
+        if (self.spanLocAt(pos)) |loc| {
+            // Avoid landing strictly inside an atomic math/image/icon run.
+            if (self.atomicRunAt(loc.runs, pos)) |r| {
+                if (pos > r.start and pos < r.start + r.len) return r.start;
+            }
+            return pos;
+        }
+        var prev_end: ?u32 = null;
+        for (self.blocks.items) |b| {
+            if (b.kind == .table) {
+                for (self.cellsOf(b.cells)) |c| {
+                    if (c.text.start >= pos) return c.text.start;
+                    prev_end = c.text.start + c.text.len;
+                }
+            } else if (isTextBlock(b)) {
+                if (b.text.start >= pos) return b.text.start;
+                prev_end = b.text.start + b.text.len;
+            }
+        }
+        return prev_end;
+    }
+
+    pub fn nextNavLoc(self: *const Doc, loc: SpanLoc) ?SpanLoc {
+        if (loc.cell) |ci| {
+            const b = self.blocks.items[loc.block];
+            const rel = ci - b.cells.start;
+            if (rel + 1 < b.cells.len) {
+                const c = self.cells.items[ci + 1];
+                return .{ .block = loc.block, .cell = ci + 1, .span = c.text, .runs = c.runs };
+            }
+        }
+        var bi = loc.block + 1;
+        while (bi < self.blocks.items.len) : (bi += 1) {
+            const b = self.blocks.items[bi];
+            if (b.kind == .table) {
+                const cells = self.cellsOf(b.cells);
+                if (cells.len > 0) return .{ .block = bi, .cell = b.cells.start, .span = cells[0].text, .runs = cells[0].runs };
+            } else if (isTextBlock(b)) {
+                return .{ .block = bi, .span = b.text, .runs = b.runs };
+            }
+        }
+        return null;
+    }
+
+    pub fn prevNavLoc(self: *const Doc, loc: SpanLoc) ?SpanLoc {
+        if (loc.cell) |ci| {
+            const b = self.blocks.items[loc.block];
+            if (ci > b.cells.start) {
+                const c = self.cells.items[ci - 1];
+                return .{ .block = loc.block, .cell = ci - 1, .span = c.text, .runs = c.runs };
+            }
+        }
+        var bi = loc.block;
+        while (bi > 0) {
+            bi -= 1;
+            const b = self.blocks.items[bi];
+            if (b.kind == .table) {
+                const cells = self.cellsOf(b.cells);
+                if (cells.len > 0) {
+                    const last_ci = b.cells.start + cells.len - 1;
+                    const c = self.cells.items[last_ci];
+                    return .{ .block = bi, .cell = last_ci, .span = c.text, .runs = c.runs };
+                }
+            } else if (isTextBlock(b)) {
+                return .{ .block = bi, .span = b.text, .runs = b.runs };
+            }
+        }
+        return null;
+    }
+
+    /// Returns the atomic inline run (math, image, or decoration icon) covering `pos`, if any.
+    pub fn atomicRunAt(self: *const Doc, runs: Span, pos: u32) ?Run {
+        for (self.runsOf(runs)) |r| {
+            if ((r.style.math or r.style.image or r.style.icon) and pos >= r.start and pos < r.start + r.len) return r;
+        }
+        return null;
+    }
+
+    /// Moves one grapheme cluster (or atomic inline run) right, across blocks/cells.
+    pub fn stepRight(self: *const Doc, pos: u32) u32 {
+        const loc = self.spanLocAt(pos) orelse return self.clampNavPos(pos) orelse pos;
+        const end = loc.span.start + loc.span.len;
+        if (pos < end) {
+            if (self.atomicRunAt(loc.runs, pos)) |r| return r.start + r.len;
+            return graphemeEnd(self.text.items, pos, end);
+        }
+        if (self.nextNavLoc(loc)) |next| return next.span.start;
+        return pos;
+    }
+
+    /// Moves one grapheme cluster (or atomic inline run) left, across blocks/cells.
+    pub fn stepLeft(self: *const Doc, pos: u32) u32 {
+        const loc = self.spanLocAt(pos) orelse return self.clampNavPos(pos) orelse pos;
+        if (pos > loc.span.start) {
+            if (self.atomicRunAt(loc.runs, pos - 1)) |r| return r.start;
+            return graphemeStart(self.text.items, pos, loc.span.start);
+        }
+        if (self.prevNavLoc(loc)) |prev| return prev.span.start + prev.span.len;
+        return pos;
+    }
+
+    /// Moves to the end of the current/next word (Ctrl+Right).
+    pub fn stepWordRight(self: *const Doc, pos: u32) u32 {
+        const loc = self.spanLocAt(pos) orelse return self.clampNavPos(pos) orelse pos;
+        const end = loc.span.start + loc.span.len;
+        if (pos >= end) {
+            if (self.nextNavLoc(loc)) |next| return next.span.start;
+            return pos;
+        }
+        const t = self.text.items;
+        var p = pos;
+        // Skip non-word units (treating inline math/image as a single word).
+        while (p < end) {
+            if (self.atomicRunAt(loc.runs, p)) |r| {
+                if (r.style.icon) {
+                    p = r.start + r.len;
+                    continue;
+                }
+                return r.start + r.len;
+            }
+            if (isWordChar(t[p])) break;
+            p = graphemeEnd(t, p, end);
+        }
+        // Advance through word characters.
+        while (p < end) {
+            if (self.atomicRunAt(loc.runs, p) != null) break;
+            if (!isWordChar(t[p])) break;
+            p = graphemeEnd(t, p, end);
+        }
+        return p;
+    }
+
+    /// Moves to the start of the current/previous word (Ctrl+Left).
+    pub fn stepWordLeft(self: *const Doc, pos: u32) u32 {
+        const loc = self.spanLocAt(pos) orelse return self.clampNavPos(pos) orelse pos;
+        if (pos <= loc.span.start) {
+            if (self.prevNavLoc(loc)) |prev| return prev.span.start + prev.span.len;
+            return pos;
+        }
+        const t = self.text.items;
+        var p = pos;
+        while (p > loc.span.start) {
+            if (self.atomicRunAt(loc.runs, p - 1)) |r| {
+                if (r.style.icon) {
+                    p = r.start;
+                    continue;
+                }
+                return r.start;
+            }
+            if (isWordChar(t[p - 1])) break;
+            p = graphemeStart(t, p, loc.span.start);
+        }
+        while (p > loc.span.start) {
+            if (self.atomicRunAt(loc.runs, p - 1) != null) break;
+            if (!isWordChar(t[p - 1])) break;
+            p = graphemeStart(t, p, loc.span.start);
+        }
+        return p;
+    }
+
+    /// The block (or table cell) text span containing `pos`.
+    pub fn spanAt(self: *const Doc, pos: u32) ?Span {
+        const loc = self.spanLocAt(pos) orelse return null;
+        return loc.span;
+    }
+
+    /// The word around `pos` (letters, digits, '_'), within its block, respecting surrogate pairs
+    /// and atomic inline math/image runs.
     pub fn wordAt(self: *const Doc, pos: u32) Span {
-        const span = self.spanAt(pos) orelse return .{ .start = pos };
+        const loc = self.spanLocAt(pos) orelse return .{ .start = pos };
+        const span = loc.span;
+        const end = span.start + span.len;
         const t = self.text.items;
         var a = pos;
         var b = pos;
-        while (a > span.start and isWordChar(t[a - 1])) a -= 1;
-        while (b < span.start + span.len and isWordChar(t[b])) b += 1;
-        if (a == b and b < span.start + span.len) b += 1; // not on a word: select one character
+        // If caret is strictly inside an atomic math/image run, select the whole run.
+        if (pos < end) if (self.atomicRunAt(loc.runs, pos)) |r| {
+            if (pos > r.start) {
+                return if (r.style.math or r.style.image) .{ .start = r.start, .len = r.len } else .{ .start = pos };
+            }
+        };
+        while (a > span.start and isWordChar(t[a - 1]) and self.atomicRunAt(loc.runs, a - 1) == null) a -= 1;
+        while (b < end and isWordChar(t[b]) and self.atomicRunAt(loc.runs, b) == null) b += 1;
+        if (a == b) {
+            if (pos > span.start) if (self.atomicRunAt(loc.runs, pos - 1)) |r| {
+                if (r.style.math or r.style.image) return .{ .start = r.start, .len = r.len };
+            };
+            if (b < end) {
+                if (self.atomicRunAt(loc.runs, b)) |r| {
+                    if (r.style.math or r.style.image) return .{ .start = r.start, .len = r.len };
+                    return .{ .start = pos }; // icon run: let inline/link handle it
+                }
+                b = graphemeEnd(t, a, end);
+            }
+        }
         return .{ .start = a, .len = b - a };
+    }
+
+    /// Next structurally larger selection strictly containing `[cur_lo, cur_hi)`, or null when at document root.
+    pub fn expandSelection(self: *const Doc, cur_lo: u32, cur_hi: u32) ?Span {
+        const doc_len: u32 = @intCast(self.text.items.len);
+        if (doc_len == 0) return null;
+        const lo = @min(cur_lo, doc_len);
+        const hi = @min(@max(cur_lo, cur_hi), doc_len);
+        if (lo == 0 and hi == doc_len) return null;
+
+        // Levels 1..4 apply when `[lo, hi)` sits inside a single navigable block or table cell.
+        if (self.spanLocForRange(lo, hi)) |loc| {
+            // Level 1: Word (wordAt on empty caret, or align partial word bounds for an existing range).
+            if (lo == hi) {
+                const w = self.wordAt(lo);
+                if (strictlyContains(w.start, w.len, lo, hi)) return w;
+            } else {
+                const w = self.alignWordRange(loc, lo, hi);
+                if (strictlyContains(w.start, w.len, lo, hi)) return w;
+            }
+
+            // Levels 2 & 3: Smallest enclosing inline span (styled run or quoted text) or sentence/line.
+            var best_inner: ?Span = null;
+            if (self.smallestInlineSpan(loc, lo, hi)) |isp| {
+                best_inner = pickSmaller(best_inner, isp);
+            }
+            if (self.sentenceOrLineAt(loc, lo, hi)) |sl| {
+                best_inner = pickSmaller(best_inner, sl);
+            }
+            if (best_inner) |sp| return sp;
+
+            // Level 4: Whole block or table cell.
+            if (strictlyContains(loc.span.start, loc.span.len, lo, hi)) return loc.span;
+        }
+
+        // Levels 5..7: Table row -> Whole table -> Containers -> Sections -> Whole document.
+        var b_lo: usize = 0;
+        var b_hi: usize = 0;
+        if (self.blockRangeOverlapping(lo, hi)) |br| {
+            b_lo = br.first;
+            b_hi = br.last;
+        } else {
+            return if (strictlyContains(0, doc_len, lo, hi)) .{ .start = 0, .len = doc_len } else null;
+        }
+
+        if (b_lo + 1 == b_hi and self.blocks.items[b_lo].kind == .table) {
+            const tbl = self.blocks.items[b_lo];
+            const cells = self.cellsOf(tbl.cells);
+            if (cells.len > 0) {
+                if (tableRowSpanFor(cells, lo, hi)) |row_sp| {
+                    if (strictlyContains(row_sp.start, row_sp.len, lo, hi)) return row_sp;
+                }
+                const tbl_start = cells[0].text.start;
+                const last_cell = cells[cells.len - 1].text;
+                const tbl_len = last_cell.start + last_cell.len - tbl_start;
+                if (strictlyContains(tbl_start, tbl_len, lo, hi)) return .{ .start = tbl_start, .len = tbl_len };
+            }
+        }
+
+        // Enclosing container (list item -> list -> blockquote/callout/footnote) and enclosing section.
+        var best_block_scope: ?Span = null;
+        for (self.containers.items) |cont| {
+            if (cont.first_block <= b_lo and b_hi <= cont.last_block) {
+                if (self.blockRangeTextSpan(cont.first_block, cont.last_block)) |sp| {
+                    if (strictlyContains(sp.start, sp.len, lo, hi)) {
+                        best_block_scope = sp;
+                        break; // containers are stored innermost-first
+                    }
+                }
+            }
+        }
+
+        var min_level: u8 = 7;
+        var idx: usize = b_lo + 1;
+        while (idx > 0) {
+            idx -= 1;
+            const b = self.blocks.items[idx];
+            if (b.kind != .heading or b.level >= min_level) continue;
+            min_level = b.level;
+            var sec_end = idx + 1;
+            while (sec_end < self.blocks.items.len) : (sec_end += 1) {
+                const nb = self.blocks.items[sec_end];
+                if (nb.kind == .heading and nb.level <= b.level) break;
+            }
+            if (idx <= b_lo and b_hi <= sec_end) {
+                if (self.blockRangeTextSpan(idx, sec_end)) |sp| {
+                    if (strictlyContains(sp.start, sp.len, lo, hi)) {
+                        best_block_scope = pickSmaller(best_block_scope, sp);
+                        break;
+                    }
+                }
+            }
+            if (b.level <= 1) break;
+        }
+        if (best_block_scope) |sp| return sp;
+
+        // Level 7: Whole document.
+        if (strictlyContains(0, doc_len, lo, hi)) return .{ .start = 0, .len = doc_len };
+        return null;
+    }
+
+    fn alignWordRange(self: *const Doc, loc: SpanLoc, lo: u32, hi: u32) Span {
+        const t = self.text.items;
+        const end = loc.span.start + loc.span.len;
+        var a = lo;
+        var b = hi;
+        if (self.atomicRunAt(loc.runs, a)) |r| a = r.start;
+        if (b > loc.span.start) {
+            if (self.atomicRunAt(loc.runs, b - 1)) |r| b = r.start + r.len;
+        }
+        if (a > loc.span.start and a < end and isWordChar(t[a - 1]) and isWordChar(t[a]) and self.atomicRunAt(loc.runs, a - 1) == null) {
+            while (a > loc.span.start and isWordChar(t[a - 1]) and self.atomicRunAt(loc.runs, a - 1) == null) a -= 1;
+        }
+        if (b > loc.span.start and b < end and isWordChar(t[b - 1]) and isWordChar(t[b]) and self.atomicRunAt(loc.runs, b) == null) {
+            while (b < end and isWordChar(t[b]) and self.atomicRunAt(loc.runs, b) == null) b += 1;
+        }
+        // Keep surrogate pairs / combining clusters intact.
+        if (a > loc.span.start and a < end and (isLowSurrogate(t[a]) or isCombiningMark(t[a]))) {
+            a = graphemeStart(t, a + 1, loc.span.start);
+        }
+        if (b > loc.span.start and b < end and (isLowSurrogate(t[b]) or isCombiningMark(t[b]))) {
+            b = graphemeEnd(t, b - 1, end);
+        }
+        return .{ .start = a, .len = b - a };
+    }
+
+    fn smallestInlineSpan(self: *const Doc, loc: SpanLoc, lo: u32, hi: u32) ?Span {
+        const runs = self.runsOf(loc.runs);
+        var best: ?Span = null;
+        if (runs.len > 0) {
+            const Attr = enum { math, image, code, italic, bold, strike, underline, link };
+            inline for (std.enums.values(Attr)) |attr| {
+                const hasAttr = struct {
+                    fn f(r: Run) bool {
+                        if (r.style.icon) return false;
+                        return switch (attr) {
+                            .math => r.style.math,
+                            .image => r.style.image,
+                            .code => r.style.code,
+                            .italic => r.style.italic,
+                            .bold => r.style.bold,
+                            .strike => r.style.strike,
+                            .underline => r.style.underline,
+                            .link => r.link != no_link,
+                        };
+                    }
+                }.f;
+                const matchLink = struct {
+                    fn f(r: Run, link_id: u32) bool {
+                        return if (attr == .link) !r.style.icon and r.link == link_id else hasAttr(r);
+                    }
+                }.f;
+
+                // Locate runs covering `[lo, hi)` (or touching `lo` when `lo == hi`).
+                var r0: ?usize = null;
+                var r1: usize = 0;
+                if (lo < hi) {
+                    var ok = true;
+                    for (runs, 0..) |r, idx| {
+                        if (r.start + r.len <= lo or r.start >= hi) continue;
+                        if (!hasAttr(r)) {
+                            ok = false;
+                            break;
+                        }
+                        if (r0 == null) r0 = idx else if (attr == .link and r.link != runs[r0.?].link) {
+                            ok = false;
+                            break;
+                        }
+                        r1 = idx;
+                    }
+                    if (!ok) r0 = null;
+                } else {
+                    for (runs, 0..) |r, idx| {
+                        if (lo >= r.start and lo < r.start + r.len and hasAttr(r)) {
+                            r0 = idx;
+                            r1 = idx;
+                            break;
+                        }
+                    }
+                    if (r0 == null and lo > loc.span.start) {
+                        for (runs, 0..) |r, idx| {
+                            if (lo == r.start + r.len and hasAttr(r)) {
+                                r0 = idx;
+                                r1 = idx;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (r0) |start_idx| {
+                    const link_id = runs[start_idx].link;
+                    var a_idx = start_idx;
+                    while (a_idx > 0 and matchLink(runs[a_idx - 1], link_id)) a_idx -= 1;
+                    var b_idx = r1;
+                    while (b_idx + 1 < runs.len and matchLink(runs[b_idx + 1], link_id)) b_idx += 1;
+                    const sp_start = runs[a_idx].start;
+                    const sp_end = runs[b_idx].start + runs[b_idx].len;
+                    if (strictlyContains(sp_start, sp_end - sp_start, lo, hi)) {
+                        best = pickSmaller(best, .{ .start = sp_start, .len = sp_end - sp_start });
+                    }
+                }
+            }
+        }
+
+        // Paired quotes: "...", “...”, '...', ‘...’ within `loc.span`.
+        const is_code = blk_code: {
+            const k = self.blocks.items[loc.block].kind;
+            break :blk_code k == .code or k == .raw;
+        };
+        if (self.smallestQuoteSpan(loc, lo, hi, is_code)) |qsp| {
+            best = pickSmaller(best, qsp);
+        }
+        return best;
+    }
+
+    fn smallestQuoteSpan(self: *const Doc, loc: SpanLoc, lo: u32, hi: u32, is_code: bool) ?Span {
+        const t = self.text.items;
+        const start = loc.span.start;
+        const end = start + loc.span.len;
+        var best: ?Span = null;
+        var open_dbl: ?u32 = null; // ASCII "
+        var open_curly_dbl: ?u32 = null; // “ ... ”
+        var open_sgl: ?u32 = null; // ASCII '
+        var open_curly_sgl: ?u32 = null; // ‘ ... ’
+
+        const considerPair = struct {
+            fn f(cur_best: *?Span, open_p: u32, close_p: u32, sel_lo: u32, sel_hi: u32) void {
+                if (open_p + 1 < close_p and strictlyContains(open_p + 1, close_p - open_p - 1, sel_lo, sel_hi)) {
+                    cur_best.* = pickSmaller(cur_best.*, .{ .start = open_p + 1, .len = close_p - open_p - 1 });
+                }
+                if (strictlyContains(open_p, close_p + 1 - open_p, sel_lo, sel_hi)) {
+                    cur_best.* = pickSmaller(cur_best.*, .{ .start = open_p, .len = close_p + 1 - open_p });
+                }
+            }
+        }.f;
+
+        var i = start;
+        while (i < end) : (i += 1) {
+            const c = t[i];
+            if (is_code and c == '\n') {
+                open_dbl = null;
+                open_sgl = null;
+                continue;
+            }
+            if (self.atomicRunAt(loc.runs, i)) |r| {
+                i = r.start + r.len - 1;
+                continue;
+            }
+            if (is_code and (c == '"' or c == '\'')) {
+                var bs: u32 = 0;
+                var k = i;
+                while (k > start and t[k - 1] == '\\') : (k -= 1) bs += 1;
+                if (bs % 2 == 1) continue;
+            }
+            switch (c) {
+                '"' => {
+                    if (open_dbl) |op| {
+                        considerPair(&best, op, i, lo, hi);
+                        open_dbl = null;
+                    } else open_dbl = i;
+                },
+                0x201C => open_curly_dbl = i,
+                0x201D => if (open_curly_dbl) |op| {
+                    considerPair(&best, op, i, lo, hi);
+                    open_curly_dbl = null;
+                },
+                '\'' => {
+                    // Ignore apostrophes inside words (e.g. don't, Bob's).
+                    const is_apos = i > start and i + 1 < end and isWordChar(t[i - 1]) and isWordChar(t[i + 1]);
+                    if (is_apos) continue;
+                    if (open_sgl) |op| {
+                        considerPair(&best, op, i, lo, hi);
+                        open_sgl = null;
+                    } else open_sgl = i;
+                },
+                0x2018 => open_curly_sgl = i,
+                0x2019 => {
+                    const is_apos = i > start and i + 1 < end and isWordChar(t[i - 1]) and isWordChar(t[i + 1]);
+                    if (is_apos) continue;
+                    if (open_curly_sgl) |op| {
+                        considerPair(&best, op, i, lo, hi);
+                        open_curly_sgl = null;
+                    }
+                },
+                else => {},
+            }
+        }
+        return best;
+    }
+
+    fn sentenceOrLineAt(self: *const Doc, loc: SpanLoc, lo: u32, hi: u32) ?Span {
+        const t = self.text.items;
+        const start = loc.span.start;
+        const end = start + loc.span.len;
+        const blk_kind = self.blocks.items[loc.block].kind;
+        if (blk_kind == .code or blk_kind == .raw) {
+            var line_lo = start;
+            var p = start;
+            while (p <= end) : (p += 1) {
+                if (p == end or t[p] == '\n') {
+                    if (strictlyContains(line_lo, p - line_lo, lo, hi)) {
+                        return .{ .start = line_lo, .len = p - line_lo };
+                    }
+                    line_lo = p + 1;
+                }
+            }
+            return null;
+        }
+
+        // Prose sentence splitting within `loc.span`.
+        var sent_start = start;
+        var i = start;
+        while (i < end) : (i += 1) {
+            const c = t[i];
+            if (self.isCodeOrMath(loc.runs, i)) continue;
+            if (!isSentencePunct(c)) continue;
+
+            // Consume runs of terminator punctuation like "...", "?!", "!!".
+            var p = i;
+            while (p + 1 < end and !self.isCodeOrMath(loc.runs, p + 1) and isSentencePunct(t[p + 1])) p += 1;
+
+            // A dot followed directly by alnum/slash/dot is a decimal, version, path, or domain.
+            if (t[p] == '.' and p + 1 < end and isIdentifierCont(t[p + 1])) {
+                i = p;
+                continue;
+            }
+            // Check abbreviations before a single '.'.
+            if (c == '.' and p == i and isAbbrevBeforeDot(t, start, i, end)) {
+                i = p;
+                continue;
+            }
+
+            // Include trailing closing quotes, parens, brackets, footnote superscripts, and link icons.
+            var close_end = p + 1;
+            while (close_end < end) {
+                if (self.atomicRunAt(loc.runs, close_end)) |ar| {
+                    if (ar.style.icon) {
+                        close_end = ar.start + ar.len;
+                        continue;
+                    }
+                    break;
+                }
+                if (isSentenceClosing(t[close_end])) {
+                    close_end += 1;
+                } else break;
+            }
+
+            // Must end at span boundary or whitespace/break.
+            if (close_end < end and !isBlank(t[close_end])) {
+                i = p;
+                continue;
+            }
+
+            // Ellipsis "..." followed by lowercase continues the same sentence.
+            if (p > i and t[p] == '.') {
+                var nw = close_end;
+                while (nw < end and isBlank(t[nw])) nw += 1;
+                if (nw < end and isLowerLetter(t[nw])) {
+                    i = p;
+                    continue;
+                }
+            }
+
+            if (trimmedSentence(t, sent_start, close_end)) |sp| {
+                if (strictlyContains(sp.start, sp.len, lo, hi)) return sp;
+            }
+            sent_start = close_end;
+            i = close_end -| 1;
+        }
+        if (sent_start < end) {
+            if (trimmedSentence(t, sent_start, end)) |sp| {
+                if (strictlyContains(sp.start, sp.len, lo, hi)) return sp;
+            }
+        }
+        return null;
+    }
+
+    fn isCodeOrMath(self: *const Doc, runs: Span, pos: u32) bool {
+        for (self.runsOf(runs)) |r| {
+            if (pos >= r.start and pos < r.start + r.len) return r.style.code or r.style.math or r.style.icon;
+        }
+        return false;
+    }
+
+    fn blockRangeOverlapping(self: *const Doc, lo: u32, hi: u32) ?struct { first: usize, last: usize } {
+        var first: ?usize = null;
+        var last: usize = 0;
+        for (self.blocks.items, 0..) |b, bi| {
+            const sp_start = self.blockStartPos(bi) orelse continue;
+            const sp_end = self.blockEndPos(bi) orelse continue;
+            _ = b;
+            const overlaps = if (lo == hi) (lo >= sp_start and lo <= sp_end) else (sp_end > lo and sp_start < hi);
+            if (!overlaps) continue;
+            if (first == null) first = bi;
+            last = bi + 1;
+        }
+        return if (first) |f| .{ .first = f, .last = last } else null;
+    }
+
+    fn blockRangeTextSpan(self: *const Doc, first_block: usize, last_block: usize) ?Span {
+        var min_s: ?u32 = null;
+        var max_e: u32 = 0;
+        for (first_block..last_block) |bi| {
+            const s = self.blockStartPos(bi) orelse continue;
+            const e = self.blockEndPos(bi) orelse continue;
+            min_s = if (min_s) |m| @min(m, s) else s;
+            max_e = @max(max_e, e);
+        }
+        return if (min_s) |s| .{ .start = s, .len = max_e - s } else null;
     }
 
     /// Plain text of [a, b) for the clipboard: blocks separated by line breaks, table cells by
@@ -273,7 +949,8 @@ pub const Doc = struct {
             if (blk.kind == .table) {
                 var row: ?u32 = null;
                 for (self.cellsOf(blk.cells), 0..) |c, k| {
-                    if (c.text.start + c.text.len < a or c.text.start >= b) {
+                    const before = if (c.text.len > 0) c.text.start + c.text.len <= a else c.text.start < a;
+                    if (before or c.text.start >= b) {
                         // Keep column positions for cells that are skipped inside a selected row.
                         if (row != null and row.? == c.row and c.text.start < b) try out.append(gpa, '\t');
                         continue;
@@ -288,8 +965,12 @@ pub const Doc = struct {
                 }
                 continue;
             }
-            if (blk.text.start + blk.text.len < a or blk.text.start >= b) continue;
-            if (blk.text.len == 0 and blk.kind != .hr) continue;
+            if (blk.kind == .hr) {
+                if (blk.text.start <= a or blk.text.start >= b) continue;
+            } else {
+                if (blk.text.len == 0) continue;
+                if (blk.text.start + blk.text.len <= a or blk.text.start >= b) continue;
+            }
             if (!first) try out.appendSlice(gpa, &.{ '\r', '\n' });
             first = false;
             try self.appendRange(gpa, blk.text, blk.runs, a, b, out);
@@ -478,6 +1159,205 @@ pub fn parse(gpa: Allocator, source: []const u8, dialect: Dialect) !*Doc {
     return doc;
 }
 
+pub const SelRange = struct {
+    a: u32,
+    b: u32,
+    caret: bool = false,
+
+    pub fn lo(self: SelRange) u32 {
+        return @min(self.a, self.b);
+    }
+    pub fn hi(self: SelRange) u32 {
+        return @max(self.a, self.b);
+    }
+};
+
+/// Bounded selection history stack for structural Ctrl+W / Ctrl+Shift+W expand and shrink.
+pub const ExpandStack = struct {
+    items: [128]SelRange = undefined,
+    len: usize = 0,
+
+    pub fn clear(self: *ExpandStack) void {
+        self.len = 0;
+    }
+    pub fn push(self: *ExpandStack, r: SelRange) void {
+        if (self.len < self.items.len) {
+            self.items[self.len] = r;
+            self.len += 1;
+        } else {
+            std.mem.copyForwards(SelRange, self.items[0 .. self.items.len - 1], self.items[1..]);
+            self.items[self.items.len - 1] = r;
+        }
+    }
+    pub fn pop(self: *ExpandStack) ?SelRange {
+        if (self.len == 0) return null;
+        self.len -= 1;
+        return self.items[self.len];
+    }
+};
+
+fn strictlyContains(start: u32, len: u32, lo: u32, hi: u32) bool {
+    const end = start + len;
+    return len > 0 and start <= lo and end >= hi and (start < lo or end > hi);
+}
+
+fn pickSmaller(cur: ?Span, cand: Span) Span {
+    const existing = cur orelse return cand;
+    return if (cand.len < existing.len) cand else existing;
+}
+
+fn tableRowSpanFor(cells: []const Cell, lo: u32, hi: u32) ?Span {
+    var target_row: ?u32 = null;
+    for (cells) |c| {
+        const overlaps = if (lo == hi)
+            (lo >= c.text.start and lo <= c.text.start + c.text.len)
+        else if (c.text.len == 0)
+            (c.text.start >= lo and c.text.start < hi)
+        else
+            (c.text.start + c.text.len > lo and c.text.start < hi);
+        if (!overlaps) continue;
+        if (target_row == null) target_row = c.row else if (target_row.? != c.row) return null;
+    }
+    const row = target_row orelse return null;
+    var r_start: ?u32 = null;
+    var r_end: u32 = 0;
+    for (cells) |c| {
+        if (c.row != row) continue;
+        if (r_start == null) r_start = c.text.start;
+        r_end = c.text.start + c.text.len;
+    }
+    return if (r_start) |s| .{ .start = s, .len = r_end - s } else null;
+}
+
+fn isHighSurrogate(c: u16) bool {
+    return c >= 0xD800 and c <= 0xDBFF;
+}
+
+fn isLowSurrogate(c: u16) bool {
+    return c >= 0xDC00 and c <= 0xDFFF;
+}
+
+fn isCombiningMark(c: u16) bool {
+    return (c >= 0x0300 and c <= 0x036F) or
+        (c >= 0x1AB0 and c <= 0x1AFF) or
+        (c >= 0x1DC0 and c <= 0x1DFF) or
+        (c >= 0x20D0 and c <= 0x20FF) or
+        (c >= 0xFE00 and c <= 0xFE0F) or
+        (c >= 0xFE20 and c <= 0xFE2F);
+}
+
+fn isSkinToneModifier(t: []const u16, pos: u32, limit: u32) bool {
+    return pos + 1 < limit and t[pos] == 0xD83C and t[pos + 1] >= 0xDFFB and t[pos + 1] <= 0xDFFF;
+}
+
+fn graphemeEnd(t: []const u16, pos: u32, limit: u32) u32 {
+    if (pos >= limit) return limit;
+    var p = pos;
+    if (isHighSurrogate(t[p]) and p + 1 < limit and isLowSurrogate(t[p + 1])) p += 2 else p += 1;
+    while (p < limit) {
+        if (isCombiningMark(t[p])) {
+            p += 1;
+        } else if (isSkinToneModifier(t, p, limit)) {
+            p += 2;
+        } else if (t[p] == 0x200D and p + 1 < limit) {
+            p += 1;
+            if (isHighSurrogate(t[p]) and p + 1 < limit and isLowSurrogate(t[p + 1])) p += 2 else p += 1;
+        } else break;
+    }
+    return p;
+}
+
+fn graphemeStart(t: []const u16, pos: u32, start: u32) u32 {
+    if (pos <= start) return start;
+    var p = pos;
+    while (p > start) {
+        if (p >= start + 2 and isLowSurrogate(t[p - 1]) and isHighSurrogate(t[p - 2])) p -= 2 else p -= 1;
+        if (p == start) break;
+        if (isCombiningMark(t[p])) continue;
+        if (p + 1 < pos and isSkinToneModifier(t, p, pos)) continue;
+        if (t[p - 1] == 0x200D) {
+            p -= 1;
+            continue;
+        }
+        break;
+    }
+    return p;
+}
+
+fn isSentencePunct(c: u16) bool {
+    return c == '.' or c == '!' or c == '?' or c == 0x3002 or c == 0xFF01 or c == 0xFF1F;
+}
+
+fn isIdentifierCont(c: u16) bool {
+    if (c < 0x80) return std.ascii.isAlphanumeric(@intCast(c)) or c == '_' or c == '/' or c == '\\';
+    return false;
+}
+
+fn isSentenceClosing(c: u16) bool {
+    return c == '"' or c == '\'' or c == ')' or c == ']' or c == 0x201D or c == 0x2019 or
+        c == 0x00B2 or c == 0x00B3 or c == 0x00B9 or (c >= 0x2070 and c <= 0x2079);
+}
+
+fn isLowerLetter(c: u16) bool {
+    if (c < 0x80) return std.ascii.isLower(@intCast(c));
+    return c >= 0xDF and c <= 0xFF and c != 0xF7;
+}
+
+fn isAbbrevBeforeDot(t: []const u16, span_start: u32, dot: u32, span_end: u32) bool {
+    if (dot <= span_start) return false;
+    var a = dot;
+    while (a > span_start and !isBlank(t[a - 1]) and t[a - 1] != '(' and t[a - 1] != '[') a -= 1;
+    // Strip leading quote if any.
+    while (a < dot and (t[a] == '"' or t[a] == '\'' or t[a] == 0x201C or t[a] == 0x2018)) a += 1;
+    if (a >= dot) return false;
+    const tok = t[a..dot];
+    var buf: [24]u8 = undefined;
+    if (tok.len > buf.len) return false;
+    var has_internal_dot = false;
+    for (tok, 0..) |u, k| {
+        if (u >= 0x80) return false;
+        const ch: u8 = @intCast(u);
+        if (ch == '.') has_internal_dot = true;
+        buf[k] = std.ascii.toLower(ch);
+    }
+    const low = buf[0..tok.len];
+    if (has_internal_dot) {
+        // Multi-dot abbreviations like "e.g.", "i.e.", "U.S.", "a.m.", "Ph.D.": not a sentence end
+        // unless followed by whitespace + uppercase/digit/EOF? Even then, check next word.
+        var nw = dot + 1;
+        while (nw < span_end and isSentenceClosing(t[nw])) nw += 1;
+        while (nw < span_end and isBlank(t[nw])) nw += 1;
+        if (nw < span_end and isLowerLetter(t[nw])) return true;
+        if (std.mem.eql(u8, low, "e.g") or std.mem.eql(u8, low, "i.e")) return true;
+        return false;
+    }
+    const always = [_][]const u8{ "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "fig", "eq", "sec", "ch", "vol", "pp", "no" };
+    for (always) |ab| if (std.mem.eql(u8, low, ab)) return true;
+
+    // Context-sensitive abbreviations ("etc.", "vs.", "al.", "approx.", "inc.", "ltd.", "st."):
+    // not a sentence end if followed by lowercase, digit, or comma.
+    const contextual = [_][]const u8{ "etc", "vs", "al", "approx", "inc", "ltd", "st" };
+    var is_ctx = false;
+    for (contextual) |ab| if (std.mem.eql(u8, low, ab)) {
+        is_ctx = true;
+        break;
+    };
+    if (!is_ctx) return false;
+    var nw = dot + 1;
+    while (nw < span_end and isSentenceClosing(t[nw])) nw += 1;
+    while (nw < span_end and isBlank(t[nw])) nw += 1;
+    if (nw >= span_end) return false;
+    return isLowerLetter(t[nw]) or (t[nw] >= '0' and t[nw] <= '9') or t[nw] == ',';
+}
+
+fn trimmedSentence(t: []const u16, start: u32, end: u32) ?Span {
+    var a = start;
+    var b = end;
+    while (a < b and isBlank(t[a])) a += 1;
+    while (b > a and isBlank(t[b - 1])) b -= 1;
+    return if (b > a) .{ .start = a, .len = b - a } else null;
+}
+
 fn appendSuperscript(a: Allocator, out: *std.ArrayList(u16), n: u32) !void {
     const sup = [_]u16{ 0x2070, 0x00B9, 0x00B2, 0x00B3, 0x2074, 0x2075, 0x2076, 0x2077, 0x2078, 0x2079 };
     var buf: [20]u8 = undefined;
@@ -654,11 +1534,13 @@ fn parseYamlFrontMatter(a: Allocator, yaml: []const u8) !FrontMatter {
 }
 
 const List = struct { ordered: bool, next: u32, tight: bool };
+const OpenContainer = struct { kind: ContainerKind, first_block: u32 };
 
 const Open = struct {
     kind: Kind,
     level: u8 = 0,
     raw: RawKind = .none,
+    sep_pos: u32 = 0,
     text_start: u32,
     run_start: u32,
     implicit: bool = false, // paragraph opened for bare text in a tight list item
@@ -676,6 +1558,8 @@ const Builder = struct {
     nlists: u8 = 0,
     pending: Marker = .none,
     item_start: bool = false,
+    containers: [136]OpenContainer = undefined,
+    ncontainers: u16 = 0,
 
     open: ?Open = null,
     run_floor: u32 = 0,
@@ -683,6 +1567,7 @@ const Builder = struct {
 
     // tables
     in_cell: bool = false,
+    cell_sep: u32 = 0,
     cell_text: u32 = 0,
     cell_align: Align = .default,
     table_cells: u32 = 0,
@@ -744,6 +1629,25 @@ const Builder = struct {
         return 0;
     }
 
+    fn pushContainer(b: *Builder, kind: ContainerKind) void {
+        if (b.ncontainers < b.containers.len) {
+            b.containers[b.ncontainers] = .{ .kind = kind, .first_block = @intCast(b.doc.blocks.items.len) };
+        }
+        b.ncontainers +|= 1;
+    }
+
+    fn popContainer(b: *Builder, expected: ContainerKind) !void {
+        if (b.ncontainers == 0) return;
+        b.ncontainers -= 1;
+        if (b.ncontainers >= b.containers.len) return;
+        const top = b.containers[b.ncontainers];
+        if (top.kind != expected) return;
+        const last: u32 = @intCast(b.doc.blocks.items.len);
+        if (last > top.first_block) {
+            try b.doc.containers.append(b.gpa, .{ .kind = top.kind, .first_block = top.first_block, .last_block = last });
+        }
+    }
+
     // --- vellum push-event callbacks
 
     pub fn enterBlock(b: *Builder, block: vellum.Block, _: vellum.SourceSpan) !void {
@@ -759,10 +1663,12 @@ const Builder = struct {
                 }
             },
             .block_quote => {
+                b.pushContainer(.blockquote);
                 b.quote +|= 1;
                 if (b.quote < b.quote_callout.len) b.quote_callout[b.quote] = 0;
             },
             .callout => |c| {
+                b.pushContainer(.callout);
                 b.quote +|= 1;
                 var co: Callout = .{
                     .kind = CalloutKind.parse(c.kind_name),
@@ -783,12 +1689,14 @@ const Builder = struct {
                 if (b.quote < b.quote_callout.len) b.quote_callout[b.quote] = id;
             },
             .callout_title => {
+                if (b.textLen() > 0) try b.doc.text.append(b.gpa, 0);
                 b.in_callout_title = true;
                 b.title_callout = b.innermostCallout();
                 b.title_text = b.textLen();
                 b.run_floor = @intCast(b.doc.runs.items.len);
             },
             .list => |l| {
+                b.pushContainer(.list);
                 if (b.nlists < b.lists.len) {
                     b.lists[b.nlists] = .{
                         .ordered = l.kind == .ordered,
@@ -799,6 +1707,7 @@ const Builder = struct {
                 b.nlists +|= 1;
             },
             .list_item => |li| {
+                b.pushContainer(.list_item);
                 b.item_start = true;
                 if (li.is_task) {
                     b.pending = .{ .task = li.checked };
@@ -811,10 +1720,10 @@ const Builder = struct {
                 }
             },
             .thematic_break => {
-                b.open = .{ .kind = .hr, .text_start = b.textLen(), .run_start = @intCast(b.doc.runs.items.len) };
+                b.open = .{ .kind = .hr, .sep_pos = b.textLen(), .text_start = b.textLen(), .run_start = @intCast(b.doc.runs.items.len) };
                 try b.finish();
             },
-            .heading => |h| b.begin(.heading, @intCast(@min(h.level, 6))),
+            .heading => |h| try b.begin(.heading, @intCast(@min(h.level, 6))),
             .code_block => |cb| {
                 const kind: Kind = if (std.ascii.eqlIgnoreCase(cb.lang, "math"))
                     .math
@@ -822,27 +1731,27 @@ const Builder = struct {
                     .raw
                 else
                     .code;
-                b.begin(kind, 0);
+                try b.begin(kind, 0);
             },
-            .math_block => b.begin(.math, 0),
+            .math_block => try b.begin(.math, 0),
             .raw_latex => |rl| switch (rl.kind) {
                 .page_break => b.ignore_block = true,
-                .math_env => b.begin(.math, 0),
+                .math_env => try b.begin(.math, 0),
                 .tikz => {
-                    b.begin(.raw, 0);
+                    try b.begin(.raw, 0);
                     b.open.?.raw = .tikz;
                 },
                 .tcolorbox, .other => {
-                    b.begin(.raw, 0);
+                    try b.begin(.raw, 0);
                     b.open.?.raw = .other;
                 },
             },
             .html_block => {
-                b.begin(.paragraph, 0);
+                try b.begin(.paragraph, 0);
                 b.open.?.html = true;
                 b.in_tag = false;
             },
-            .paragraph => b.begin(.paragraph, 0),
+            .paragraph => try b.begin(.paragraph, 0),
             .table => |t| {
                 b.table_cells = @intCast(b.doc.cells.items.len);
                 b.table_cols = @intCast(@min(t.alignments.len, 1024));
@@ -850,6 +1759,8 @@ const Builder = struct {
             },
             .table_row => b.col = 0,
             .table_cell => |cell| {
+                b.cell_sep = b.textLen();
+                if (b.cell_sep > 0) try b.doc.text.append(b.gpa, 0);
                 b.in_cell = true;
                 b.cell_text = b.textLen();
                 b.run_floor = @intCast(b.doc.runs.items.len);
@@ -866,9 +1777,10 @@ const Builder = struct {
                     b.quote = 0;
                     b.nlists = 0;
                     b.pending = .none;
-                    b.open = .{ .kind = .hr, .text_start = b.textLen(), .run_start = @intCast(b.doc.runs.items.len) };
+                    b.open = .{ .kind = .hr, .sep_pos = b.textLen(), .text_start = b.textLen(), .run_start = @intCast(b.doc.runs.items.len) };
                     try b.finish();
                 }
+                b.pushContainer(.footnote);
                 const slot = try b.ensureFootnote(fd.index, fd.label);
                 slot.block = @intCast(b.doc.blocks.items.len);
                 b.fn_start_block = b.doc.blocks.items.len;
@@ -887,6 +1799,7 @@ const Builder = struct {
                 try b.closeImplicit();
                 if (b.quote < b.quote_callout.len) b.quote_callout[b.quote] = 0;
                 b.quote -|= 1;
+                try b.popContainer(if (block == .callout) .callout else .blockquote);
             },
             .callout_title => {
                 if (b.title_callout != 0) {
@@ -900,13 +1813,15 @@ const Builder = struct {
             .list => {
                 try b.closeImplicit();
                 b.nlists -|= 1;
+                try b.popContainer(.list);
             },
             .list_item => {
                 try b.closeImplicit();
                 if (b.pending != .none) { // empty item: still show its marker
-                    b.begin(.paragraph, 0);
+                    try b.begin(.paragraph, 0);
                     try b.finish();
                 }
+                try b.popContainer(.list_item);
             },
             .heading, .code_block, .math_block, .html_block, .paragraph => try b.finish(),
             .raw_latex => {
@@ -955,13 +1870,14 @@ const Builder = struct {
                     last.text.len = b.textLen() - last.text.start;
                     last.runs.len = @as(u32, @intCast(b.doc.runs.items.len)) - last.runs.start;
                 } else {
-                    b.begin(.paragraph, 0);
+                    try b.begin(.paragraph, 0);
                     try b.pushLink(target, false, false);
                     try b.appendUnits(&.{0x21A9});
                     b.popLink();
                     try b.finish();
                 }
                 b.nlists = 0;
+                try b.popContainer(.footnote);
             },
         }
     }
@@ -980,15 +1896,18 @@ const Builder = struct {
     fn endParagraphPart(b: *Builder) !void {
         const o = b.open orelse return;
         for (b.doc.text.items[o.text_start..]) |c| if (!isBlank(c)) return b.finish();
-        b.doc.text.items.len = o.text_start;
+        b.doc.text.items.len = o.sep_pos;
         b.doc.runs.items.len = o.run_start;
         b.open = null;
     }
 
-    fn begin(b: *Builder, kind: Kind, level: u8) void {
+    fn begin(b: *Builder, kind: Kind, level: u8) !void {
+        const sep = b.textLen();
+        if (sep > 0) try b.doc.text.append(b.gpa, 0);
         b.open = .{
             .kind = kind,
             .level = level,
+            .sep_pos = sep,
             .text_start = b.textLen(),
             .run_start = @intCast(b.doc.runs.items.len),
             .img_start = @intCast(b.doc.images.items.len),
@@ -1028,6 +1947,7 @@ const Builder = struct {
             // Trim surrounding whitespace (left over when display math was split out).
             while (doc_text.items.len > text_start and isBlank(doc_text.items[doc_text.items.len - 1])) doc_text.items.len -= 1;
             if (doc_text.items.len == text_start and b.pending == .none) {
+                doc_text.items.len = o.sep_pos;
                 b.doc.runs.items.len = o.run_start; // nothing left: no block
                 return;
             }
@@ -1047,7 +1967,7 @@ const Builder = struct {
                 if (c != ' ' and c != 0x2028 and c != '\n') visible = true;
             }
             if (!visible) {
-                doc_text.items.len = o.text_start;
+                doc_text.items.len = o.sep_pos;
                 b.doc.runs.items.len = o.run_start;
                 return;
             }
@@ -1099,7 +2019,7 @@ const Builder = struct {
                 // it shares a paragraph with text. Split the paragraph around it.
                 if (b.open) |o| if (o.kind == .paragraph and !o.html) {
                     try b.endParagraphPart();
-                    b.begin(.math, 0);
+                    try b.begin(.math, 0);
                     b.split_display = true;
                 };
                 b.math += 1;
@@ -1109,7 +2029,7 @@ const Builder = struct {
             .wikilink => |wl| try b.pushLink(wl.target, true, false),
             .footnote_ref => |fr| {
                 if (b.open == null and !b.in_cell and !b.in_callout_title) {
-                    b.begin(.paragraph, 0);
+                    try b.begin(.paragraph, 0);
                     b.open.?.implicit = true;
                 }
                 const slot = try b.ensureFootnote(fr.index, fr.label);
@@ -1124,7 +2044,7 @@ const Builder = struct {
             },
             .image => |im| {
                 if (b.open == null and !b.in_cell and !b.in_callout_title) {
-                    b.begin(.paragraph, 0);
+                    try b.begin(.paragraph, 0);
                     b.open.?.implicit = true;
                 }
                 const outer = b.link;
@@ -1198,7 +2118,7 @@ const Builder = struct {
     pub fn text(b: *Builder, kind: vellum.TextKind, s: []const u8, _: vellum.SourceSpan) !void {
         if (b.ignore_block) return;
         if (b.open == null and !b.in_cell and !b.in_callout_title) {
-            b.begin(.paragraph, 0);
+            try b.begin(.paragraph, 0);
             b.open.?.implicit = true;
         }
         const in_code_block = if (b.open) |o| o.kind == .code or o.kind == .math or o.kind == .raw else false;
@@ -1984,4 +2904,328 @@ test "YAML front matter extracts math-font, css, and header-includes" {
     try std.testing.expectEqualStrings("a.css", d2.meta.css[0]);
     try std.testing.expectEqualStrings("b.css", d2.meta.css[1]);
     try std.testing.expectEqualStrings("\\newcommand{\\N}{\\mathbb{N}}\n\\newcommand{\\Z}{\\mathbb{Z}}", d2.meta.header_includes);
+}
+
+fn copySliceUtf8(gpa: Allocator, d: *const Doc, sp: Span) ![]u8 {
+    var units: std.ArrayList(u16) = .empty;
+    defer units.deinit(gpa);
+    try d.copyText(gpa, sp.start, sp.start + sp.len, &units);
+    var out: std.ArrayList(u8) = .empty;
+    for (units.items) |u| {
+        if (u < 0x80) try out.append(gpa, @intCast(u)) else {
+            var buf: [4]u8 = undefined;
+            const len = std.unicode.utf8Encode(@intCast(u), &buf) catch continue;
+            try out.appendSlice(gpa, buf[0..len]);
+        }
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+test "caret navigation: graphemes, atomic math/icons, words, and blocks" {
+    const src =
+        \\Hi \u{1F600} [web](https://x.org) $x^2$!
+        \\
+        \\| c1 | c2 |
+        \\|---|---|
+        \\| a | b |
+        \\
+    ;
+    _ = src;
+    const real_src = "Hi \u{1F600} [web](https://x.org) $x^2$!\n\n| c1 | c2 |\n|---|---|\n| a | b |\n";
+    const d = try parse(std.testing.allocator, real_src, .github);
+    defer d.deinit();
+
+    const p0 = d.firstNavPos().?;
+    try std.testing.expectEqual(@as(u32, 0), p0);
+
+    // "Hi " (0..3), emoji surrogate pair (3..5), " " (5..6), "web" (6..9), icon "\u{202F}\u{2197}" (9..11), " " (11..12), "x^2" (12..15), "!" (15..16)
+    var p = p0;
+    p = d.stepRight(p); // 'H' -> 'i' (1)
+    p = d.stepRight(p); // 'i' -> ' ' (2)
+    p = d.stepRight(p); // ' ' -> emoji (3)
+    try std.testing.expectEqual(@as(u32, 3), p);
+    p = d.stepRight(p); // emoji (2 UTF-16 units) -> ' ' (5)
+    try std.testing.expectEqual(@as(u32, 5), p);
+    p = d.stepRight(p); // -> 'w' (6)
+    p = d.stepRight(p); // -> 'e' (7)
+    p = d.stepRight(p); // -> 'b' (8)
+    p = d.stepRight(p); // -> after "web", before icon (9)
+    try std.testing.expectEqual(@as(u32, 9), p);
+    p = d.stepRight(p); // skips 2-unit icon in 1 step -> ' ' (11)
+    try std.testing.expectEqual(@as(u32, 11), p);
+    p = d.stepRight(p); // -> start of inline math $x^2$ (12)
+    try std.testing.expectEqual(@as(u32, 12), p);
+    p = d.stepRight(p); // jumps over whole $x^2$ -> '!' (15)
+    try std.testing.expectEqual(@as(u32, 15), p);
+    p = d.stepRight(p); // -> end of block 0 (16)
+    try std.testing.expectEqual(@as(u32, 16), p);
+    p = d.stepRight(p); // -> start of table cell (0,0) "c1" (17)
+    try std.testing.expectEqual(@as(u32, 17), p);
+
+    // Step left reverses symmetrically.
+    try std.testing.expectEqual(@as(u32, 16), d.stepLeft(17));
+    try std.testing.expectEqual(@as(u32, 12), d.stepLeft(15));
+    try std.testing.expectEqual(@as(u32, 9), d.stepLeft(11));
+    try std.testing.expectEqual(@as(u32, 3), d.stepLeft(5));
+
+    // Word navigation.
+    try std.testing.expectEqual(@as(u32, 2), d.stepWordRight(0)); // end of "Hi"
+    try std.testing.expectEqual(@as(u32, 5), d.stepWordRight(2)); // end of emoji
+    try std.testing.expectEqual(@as(u32, 9), d.stepWordRight(5)); // end of "web"
+    try std.testing.expectEqual(@as(u32, 15), d.stepWordRight(9)); // end of $x^2$
+    try std.testing.expectEqual(@as(u32, 12), d.stepWordLeft(15)); // start of $x^2$
+    try std.testing.expectEqual(@as(u32, 6), d.stepWordLeft(12)); // start of "web" (skips icon)
+    try std.testing.expectEqual(@as(u32, 3), d.stepWordLeft(6)); // start of emoji
+    try std.testing.expectEqual(@as(u32, 0), d.stepWordLeft(3)); // start of "Hi"
+
+    // Block 1 (table) copy without leading CRLF.
+    const row1_cell0 = d.cells.items[2].text;
+    const row1_cell1 = d.cells.items[3].text;
+    const row1 = try copySliceUtf8(std.testing.allocator, d, .{ .start = row1_cell0.start, .len = row1_cell1.start + row1_cell1.len - row1_cell0.start });
+    defer std.testing.allocator.free(row1);
+    try std.testing.expectEqualStrings("a\tb", row1);
+}
+
+test "structural expand and shrink selection: inline, sentences, lists, tables, callouts, sections" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\# Top Section
+        \\
+        \\Intro paragraph.
+        \\
+        \\## Subsection
+        \\
+        \\Run `zig build` at v1.2.3 (e.g. fast)! Visit [the **great** docs](https://ziglang.org) or say "hello world" to Dr. Smith.
+        \\
+        \\```zig
+        \\const a = "alpha";
+        \\const b = 2;
+        \\```
+        \\
+        \\- item one
+        \\- item two
+        \\  - sub A
+        \\  - sub B
+        \\- item three
+        \\
+        \\| Col1 | Col2 |
+        \\|---|---|
+        \\| v1 | v2 |
+        \\| v3 | v4 |
+        \\
+        \\> [!NOTE] Box
+        \\> First line.
+        \\>
+        \\> Second line.
+        \\
+        \\## Next Section
+        \\
+        \\Tail.
+        \\
+    ;
+    const d = try parse(gpa, src, .github);
+    defer d.deinit();
+
+    // 1. Inside inline bold inside link: "great" -> "the great docs" -> sentence -> paragraph -> section -> top section -> doc
+    const p_sub = d.blocks.items[3].text;
+    const great_off = std.mem.indexOf(u16, d.slice(p_sub), std.unicode.utf8ToUtf16LeStringLiteral("great")).?;
+    var pos: u32 = p_sub.start + @as(u32, @intCast(great_off)) + 2;
+
+    var stack: ExpandStack = .{};
+    var cur: SelRange = .{ .a = pos, .b = pos, .caret = true };
+    var labels: std.ArrayList([]u8) = .empty;
+    defer {
+        for (labels.items) |s| gpa.free(s);
+        labels.deinit(gpa);
+    }
+
+    while (d.expandSelection(cur.lo(), cur.hi())) |next| {
+        stack.push(cur);
+        cur = .{ .a = next.start, .b = next.start + next.len, .caret = cur.caret };
+        try labels.append(gpa, try copySliceUtf8(gpa, d, next));
+    }
+
+    const expected = [_][]const u8{
+        "great",
+        "the great docs",
+        "Visit the great docs or say \"hello world\" to Dr. Smith.",
+        "Run zig build at v1.2.3 (e.g. fast)! Visit the great docs or say \"hello world\" to Dr. Smith.",
+        "Subsection\r\nRun zig build at v1.2.3 (e.g. fast)! Visit the great docs or say \"hello world\" to Dr. Smith.\r\nconst a = \"alpha\";\nconst b = 2;\r\nitem one\r\nitem two\r\nsub A\r\nsub B\r\nitem three\r\nCol1\tCol2\r\nv1\tv2\r\nv3\tv4\r\nFirst line.\r\nSecond line.",
+        "Top Section\r\nIntro paragraph.\r\nSubsection\r\nRun zig build at v1.2.3 (e.g. fast)! Visit the great docs or say \"hello world\" to Dr. Smith.\r\nconst a = \"alpha\";\nconst b = 2;\r\nitem one\r\nitem two\r\nsub A\r\nsub B\r\nitem three\r\nCol1\tCol2\r\nv1\tv2\r\nv3\tv4\r\nFirst line.\r\nSecond line.\r\nNext Section\r\nTail.",
+    };
+    try std.testing.expectEqual(expected.len, labels.items.len);
+    for (expected, labels.items) |want, got| {
+        try std.testing.expectEqualStrings(want, got);
+    }
+
+    // Shrink back step-by-step all the way to original caret.
+    var i: usize = expected.len;
+    while (i > 0) {
+        i -= 1;
+        const popped = stack.pop().?;
+        cur = popped;
+        if (i > 0) {
+            const txt = try copySliceUtf8(gpa, d, .{ .start = cur.lo(), .len = cur.hi() - cur.lo() });
+            defer gpa.free(txt);
+            try std.testing.expectEqualStrings(expected[i - 1], txt);
+        }
+    }
+    try std.testing.expectEqual(pos, cur.a);
+    try std.testing.expectEqual(pos, cur.b);
+    try std.testing.expect(cur.caret);
+    try std.testing.expect(stack.pop() == null);
+
+    // 2. Quoted text inside prose: "hello world" -> `"hello world"` -> sentence
+    const hello_off = std.mem.indexOf(u16, d.slice(p_sub), std.unicode.utf8ToUtf16LeStringLiteral("hello")).?;
+    pos = p_sub.start + @as(u32, @intCast(hello_off)) + 1;
+    const q1 = d.expandSelection(pos, pos).?;
+    const q2 = d.expandSelection(q1.start, q1.start + q1.len).?;
+    const q3 = d.expandSelection(q2.start, q2.start + q2.len).?;
+    const q4 = d.expandSelection(q3.start, q3.start + q3.len).?;
+    const s_q1 = try copySliceUtf8(gpa, d, q1);
+    defer gpa.free(s_q1);
+    const s_q2 = try copySliceUtf8(gpa, d, q2);
+    defer gpa.free(s_q2);
+    const s_q3 = try copySliceUtf8(gpa, d, q3);
+    defer gpa.free(s_q3);
+    const s_q4 = try copySliceUtf8(gpa, d, q4);
+    defer gpa.free(s_q4);
+    try std.testing.expectEqualStrings("hello", s_q1);
+    try std.testing.expectEqualStrings("hello world", s_q2);
+    try std.testing.expectEqualStrings("\"hello world\"", s_q3);
+    try std.testing.expectEqualStrings("Visit the great docs or say \"hello world\" to Dr. Smith.", s_q4);
+
+    // 3. Code block: word -> quoted string -> line -> code block
+    const code_blk = d.blocks.items[4];
+    const alpha_off = std.mem.indexOf(u16, d.slice(code_blk.text), std.unicode.utf8ToUtf16LeStringLiteral("alpha")).?;
+    pos = code_blk.text.start + @as(u32, @intCast(alpha_off)) + 1;
+    const c1 = d.expandSelection(pos, pos).?;
+    const c2 = d.expandSelection(c1.start, c1.start + c1.len).?;
+    const c3 = d.expandSelection(c2.start, c2.start + c2.len).?;
+    const c4 = d.expandSelection(c3.start, c3.start + c3.len).?;
+    const s_c1 = try copySliceUtf8(gpa, d, c1);
+    defer gpa.free(s_c1);
+    const s_c2 = try copySliceUtf8(gpa, d, c2);
+    defer gpa.free(s_c2);
+    const s_c3 = try copySliceUtf8(gpa, d, c3);
+    defer gpa.free(s_c3);
+    const s_c4 = try copySliceUtf8(gpa, d, c4);
+    defer gpa.free(s_c4);
+    try std.testing.expectEqualStrings("alpha", s_c1);
+    try std.testing.expectEqualStrings("\"alpha\"", s_c2);
+    try std.testing.expectEqualStrings("const a = \"alpha\";", s_c3);
+    try std.testing.expectEqualStrings("const a = \"alpha\";\nconst b = 2;", s_c4);
+
+    // 4. Nested list: "sub" -> "sub A" (block) -> sub-list ("sub A\r\nsub B") -> outer item ("item two\r\nsub A\r\nsub B") -> whole list
+    const sub_blk = d.blocks.items[7];
+    pos = sub_blk.text.start + 1;
+    const l1 = d.expandSelection(pos, pos).?;
+    const l2 = d.expandSelection(l1.start, l1.start + l1.len).?;
+    const l3 = d.expandSelection(l2.start, l2.start + l2.len).?;
+    const l4 = d.expandSelection(l3.start, l3.start + l3.len).?;
+    const l5 = d.expandSelection(l4.start, l4.start + l4.len).?;
+    const s_l2 = try copySliceUtf8(gpa, d, l2);
+    defer gpa.free(s_l2);
+    const s_l3 = try copySliceUtf8(gpa, d, l3);
+    defer gpa.free(s_l3);
+    const s_l4 = try copySliceUtf8(gpa, d, l4);
+    defer gpa.free(s_l4);
+    const s_l5 = try copySliceUtf8(gpa, d, l5);
+    defer gpa.free(s_l5);
+    try std.testing.expectEqualStrings("sub A", s_l2);
+    try std.testing.expectEqualStrings("sub A\r\nsub B", s_l3);
+    try std.testing.expectEqualStrings("item two\r\nsub A\r\nsub B", s_l4);
+    try std.testing.expectEqualStrings("item one\r\nitem two\r\nsub A\r\nsub B\r\nitem three", s_l5);
+
+    // 5. Table: cell "v1" -> row "v1\tv2" -> whole table
+    const tbl_blk = d.blocks.items[10];
+    const v1_cell = d.cellsOf(tbl_blk.cells)[2];
+    pos = v1_cell.text.start + 1;
+    const t1 = d.expandSelection(pos, pos).?; // "v1" (word == cell)
+    const t2 = d.expandSelection(t1.start, t1.start + t1.len).?; // row "v1\tv2"
+    const t3 = d.expandSelection(t2.start, t2.start + t2.len).?; // whole table
+    const s_t1 = try copySliceUtf8(gpa, d, t1);
+    defer gpa.free(s_t1);
+    const s_t2 = try copySliceUtf8(gpa, d, t2);
+    defer gpa.free(s_t2);
+    const s_t3 = try copySliceUtf8(gpa, d, t3);
+    defer gpa.free(s_t3);
+    try std.testing.expectEqualStrings("v1", s_t1);
+    try std.testing.expectEqualStrings("v1\tv2", s_t2);
+    try std.testing.expectEqualStrings("Col1\tCol2\r\nv1\tv2\r\nv3\tv4", s_t3);
+
+    // 6. Callout box container: "First" -> "First line." -> callout ("First line.\r\nSecond line.")
+    const callout_p = d.blocks.items[11];
+    pos = callout_p.text.start + 1;
+    const b1 = d.expandSelection(pos, pos).?;
+    const b2 = d.expandSelection(b1.start, b1.start + b1.len).?;
+    const b3 = d.expandSelection(b2.start, b2.start + b2.len).?;
+    const s_b2 = try copySliceUtf8(gpa, d, b2);
+    defer gpa.free(s_b2);
+    const s_b3 = try copySliceUtf8(gpa, d, b3);
+    defer gpa.free(s_b3);
+    try std.testing.expectEqualStrings("First line.", s_b2);
+    try std.testing.expectEqualStrings("First line.\r\nSecond line.", s_b3);
+}
+
+test "sentence splitting ignores dots inside inline code, decimals, and ellipses" {
+    const gpa = std.testing.allocator;
+    const src = "Run `a. b` now. Wait... really? Value is 3.14 today.";
+    const d = try parse(gpa, src, .github);
+    defer d.deinit();
+    const p = d.blocks.items[0].text;
+
+    // Inside `a. b` -> "a" -> "a. b" -> "Run a. b now."
+    const pos1 = p.start + 4; // 'a'
+    const s1 = d.expandSelection(pos1, pos1).?;
+    const s2 = d.expandSelection(s1.start, s1.start + s1.len).?;
+    const s3 = d.expandSelection(s2.start, s2.start + s2.len).?;
+    const t2 = try copySliceUtf8(gpa, d, s2);
+    defer gpa.free(t2);
+    const t3 = try copySliceUtf8(gpa, d, s3);
+    defer gpa.free(t3);
+    try std.testing.expectEqualStrings("a. b", t2);
+    try std.testing.expectEqualStrings("Run a. b now.", t3);
+
+    // Ellipsis followed by lowercase stays one sentence: "Wait... really?"
+    const r_off = std.mem.indexOf(u16, d.slice(p), std.unicode.utf8ToUtf16LeStringLiteral("really")).?;
+    const pos2 = p.start + @as(u32, @intCast(r_off)) + 1;
+    const e1 = d.expandSelection(pos2, pos2).?;
+    const e2 = d.expandSelection(e1.start, e1.start + e1.len).?;
+    const te2 = try copySliceUtf8(gpa, d, e2);
+    defer gpa.free(te2);
+    try std.testing.expectEqualStrings("Wait... really?", te2);
+}
+
+test "section to whole-document expansion when document has preamble before first heading" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\Preamble text.
+        \\
+        \\# Heading One
+        \\
+        \\Body one.
+        \\
+        \\# Heading Two
+        \\
+        \\Body two.
+        \\
+    ;
+    const d = try parse(gpa, src, .github);
+    defer d.deinit();
+
+    const b_body1 = d.blocks.items[2].text; // "Body one."
+    const pos = b_body1.start + 1;
+    const s1 = d.expandSelection(pos, pos).?; // "Body"
+    const s2 = d.expandSelection(s1.start, s1.start + s1.len).?; // "Body one."
+    const s3 = d.expandSelection(s2.start, s2.start + s2.len).?; // Heading One section
+    const s4 = d.expandSelection(s3.start, s3.start + s3.len).?; // Whole document
+    try std.testing.expect(d.expandSelection(s4.start, s4.start + s4.len) == null);
+
+    const sec_txt = try copySliceUtf8(gpa, d, s3);
+    defer gpa.free(sec_txt);
+    const doc_txt = try copySliceUtf8(gpa, d, s4);
+    defer gpa.free(doc_txt);
+    try std.testing.expectEqualStrings("Heading One\r\nBody one.", sec_txt);
+    try std.testing.expectEqualStrings("Preamble text.\r\nHeading One\r\nBody one.\r\nHeading Two\r\nBody two.", doc_txt);
 }

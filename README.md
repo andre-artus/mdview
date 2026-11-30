@@ -9,7 +9,7 @@ Design principles (source-first warnings, installed fonts, project styling): [do
 
 ```powershell
 zig build -Doptimize=ReleaseSmall      # zig-out\bin\mdview.exe
-zig build -j1 test                     # parser, image, math, style, warnings, path, and scrollbar tests
+zig build -j1 test                     # parser, image, math, style, warnings, path, scrollbar, and view tests
 zig build run -- samples\sample.md
 .\scripts\update-release.ps1           # build into zig-out\test, update zig-out\release (even while it's open)
 ```
@@ -34,18 +34,23 @@ mdview.exe --help          # or -h, /?: this list (in the console it was started
 
 | Key | Action |
 |---|---|
-| ↑ ↓ PgUp PgDn Space Home End, wheel | Scroll |
+| ↑ ↓ PgUp PgDn Space Home End, wheel | Scroll (when no caret or selection is active) |
 | Ctrl + wheel, Ctrl +/−/0 | Zoom |
 | Alt+← / Alt+→, Backspace, mouse back/forward | History |
 | F5 | Reload (also automatic when the file changes on disk) |
 | Ctrl+B, toolbar button | Sidebar: Contents or Files tab (remembered between runs) |
 | Alt+↑ | Files: up a folder |
-| Drag, double-click (word), triple-click (paragraph), Shift+click | Select text |
+| Click on text, drag, double-click (word), triple-click (paragraph), Shift+click | Place caret / select text |
+| F7 | Toggle persistent Caret Browsing |
+| ← → ↑ ↓, Ctrl+← / →, Home / End, Ctrl+Home / End (+ Shift) | Move caret / extend selection |
+| Ctrl+W / Ctrl+Shift+W | Expand / shrink selection (word → inline span → sentence or code line → block or table cell → container → section → document) |
 | Ctrl+A, Ctrl+C | Select all, copy (plain text; tables tab-separated, formulas as LaTeX) |
 | Ctrl+F, Enter / Shift+Enter, F3 / Shift+F3 | Find (all matches highlighted), next / previous |
 | Ctrl+1 / 2 / 3 | CommonMark / GFM / Obsidian (wiki links) |
-| Esc | Close the find box, else clear the selection, else close the window |
-| Ctrl+W | Close |
+| Esc | Close find box, else warnings drawer, else clear selection, else dismiss caret, else close window |
+| Ctrl+F4, Alt+F4 | Close |
+
+Caret & selection: clicking directly on text places a temporary caret (dismissed on `Esc`, ~8 s idle, or when scrolled out of view with the mouse wheel); clicking a blank margin focuses the window without placing a caret. `F7` toggles persistent Caret Browsing starting from the first visible text block. `Ctrl+W` expands the selection structurally from the active selection, caret, or text under the mouse pointer, and `Ctrl+Shift+W` shrinks back along the exact expansion history.
 
 Links: `#anchors` scroll to headings (GitHub slugs) and explicit HTML anchors (`<a id="..."></a>`, `<a id="..."/>`, `<a name="...">`, or `id="..."` on HTML tags, including inline inside tables). Relative `.md` links open in place (and scroll to any `#fragment`). Other local files
 open with their default app, and you're asked first for programs and scripts. http(s) and mailto links open in the browser.
@@ -142,7 +147,3 @@ also forwarded to SVG diagrams as host `var()` values.
   list of folders and files.
 - [ ] Checkable task-list checkboxes: clicking a GFM `- [ ]` / `- [x]` checkbox toggles it directly in the source
   `.md` file (using `vellum`'s exact UTF-8 byte spans) and updates the view cleanly.
-- [ ] Windows close shortcut convention: replace `Ctrl+W` (close) with `Ctrl+F4` (alongside Windows' built-in
-  `Alt+F4`).
-- [ ] Expand / shrink selection (`Ctrl+W` / `Ctrl+Shift+W`): progressively expand selection across word, sentence
-  or inline span, paragraph/block, section, and document, and shrink back through the history.

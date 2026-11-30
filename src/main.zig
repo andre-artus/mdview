@@ -22,6 +22,8 @@ const TIMER_RELOAD = 1;
 const TIMER_AUTOSCROLL = 2; // while drag-selecting past the window edge
 const TIMER_NOTICE = 3; // hides the notice
 const TIMER_VSCROLL = 4; // repeating page scroll while holding scrollbar track
+const TIMER_CARET_IDLE = 5; // auto-dismisses click-placed caret after ~8s idle
+const caret_idle_ms: u32 = 8000;
 
 const HistoryEntry = struct { path: []u16, scroll: f32 };
 const WatchedSheet = struct { path: [:0]u16, mtime: u64 };
@@ -57,6 +59,13 @@ const App = struct {
     dbl_time: i32 = 0, // last double-click, to detect a triple-click
     dbl_x: f32 = 0,
     dbl_y: f32 = 0,
+
+    // Caret (click-to-place + F7 Caret Browsing) and structural expand/shrink selection history.
+    caret_active: bool = false,
+    caret_browsing: bool = false,
+    caret_pos: u32 = 0,
+    caret_x: ?f32 = null,
+    expand_hist: dm.ExpandStack = .{},
 
     // Find box (Ctrl+F).
     find_open: bool = false,
@@ -348,6 +357,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             const px_h = w.hiword(lp);
             app.client_w = @as(f32, @floatFromInt(px_w)) * 96 / app.dpi;
             app.client_h = @as(f32, @floatFromInt(px_h)) * 96 / app.dpi;
+            app.caret_x = null;
             if (app.rt) |rt| rt.resize(px_w, px_h);
             positionFind();
             clampScroll();
@@ -385,6 +395,10 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 scrollWide(px, py, -delta / 120 * 3 * lineStep()); // wheel down: right
             } else {
                 scrollTo(app.scroll - delta / 120 * 3 * lineStep());
+                if (app.caret_active and !app.caret_browsing and !isCaretInView()) hideCaret();
+                app.mouse_x = px;
+                app.mouse_y = py;
+                app.hover_text = textPosAtClient(px, py) != null;
             }
             return 0;
         },
@@ -424,7 +438,17 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             }
             if (app.selecting) {
                 if (@abs(p.x - app.down_x) > 3 or @abs(p.y - app.down_y) > 3) app.sel_moved = true;
-                if (app.sel_moved) extendSelection(p.x, p.y);
+                if (app.sel_moved) {
+                    extendSelection(p.x, p.y);
+                    if (app.sel_a != app.sel_b) {
+                        if (app.caret_browsing) {
+                            app.caret_pos = app.sel_b;
+                            app.caret_active = true;
+                        } else {
+                            hideCaret();
+                        }
+                    }
+                }
                 // Past the top or bottom edge: keep scrolling while the button is held.
                 const outside = p.y < chromeH() or p.y > app.client_h;
                 if (outside) _ = w.SetTimer(hwnd, TIMER_AUTOSCROLL, 30, null) else _ = w.KillTimer(hwnd, TIMER_AUTOSCROLL);
@@ -440,7 +464,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 app.banner_hover = bn;
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
             }
-            app.hover_text = inContent(p.x, p.y);
+            app.hover_text = textPosAtClient(p.x, p.y) != null;
             setToolbarHover(toolbar.Toolbar.hit(p.x, p.y, toolbarEnabled()));
             const in_side = bn == null and p.x < tocW() and p.y >= sideTop();
             const th: ?usize = if (in_side and app.side == .contents) app.toc.hit(p.x, p.y - sideTop()) else null;
@@ -464,6 +488,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
         },
         w.WM_MOUSELEAVE => {
             app.tracking_mouse = false;
+            app.hover_text = false;
             if (app.hdrag == null) app.v.bar_hover = null;
             if (app.vscroll_active == .none and app.vscroll_hover != .none) {
                 app.vscroll_hover = .none;
@@ -519,21 +544,51 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             const pos = posAtClient(p.x, p.y);
             // Third click of a triple-click: the whole paragraph.
             if (@as(u32, @bitCast(w.GetMessageTime() -% app.dbl_time)) <= w.GetDoubleClickTime() and @abs(p.x - app.dbl_x) < 4 and @abs(p.y - app.dbl_y) < 4) {
-                if (app.doc) |d| if (d.spanAt(pos)) |sp| setSelection(sp.start, sp.start + sp.len);
+                app.expand_hist.clear();
+                app.caret_x = null;
+                if (app.doc) |d| if (d.spanAt(pos)) |sp| {
+                    setSelection(sp.start, sp.start + sp.len);
+                    if (app.caret_browsing) {
+                        app.caret_pos = app.sel_b;
+                        app.caret_active = true;
+                    } else {
+                        hideCaret();
+                    }
+                };
                 app.dbl_time = 0;
                 return 0;
             }
-            if (w.GetKeyState(w.VK_SHIFT) < 0) {
+            app.expand_hist.clear();
+            app.caret_x = null;
+            const text_pos = textPosAtClient(p.x, p.y);
+            const link = linkAtCursor(lp);
+            const shift = w.GetKeyState(w.VK_SHIFT) < 0;
+            if (shift) {
+                if (app.sel_a == app.sel_b and app.caret_active) app.sel_a = app.caret_pos;
                 app.sel_b = pos; // extend
+                if (text_pos != null or app.caret_browsing) {
+                    app.caret_pos = pos;
+                    app.caret_active = true;
+                    resetCaretIdleTimer();
+                }
             } else {
                 app.sel_a = pos;
                 app.sel_b = pos;
+                if (text_pos) |tp| {
+                    if (!linkWillNavigate(link)) {
+                        placeCaret(tp);
+                    } else if (!app.caret_browsing) {
+                        hideCaret();
+                    }
+                } else if (!app.caret_browsing) {
+                    hideCaret();
+                }
             }
             app.selecting = true;
-            app.sel_moved = w.GetKeyState(w.VK_SHIFT) < 0;
+            app.sel_moved = shift;
             app.down_x = p.x;
             app.down_y = p.y;
-            app.down_link = linkAtCursor(lp);
+            app.down_link = link;
             _ = w.SetCapture(hwnd);
             _ = w.InvalidateRect(hwnd, null, w.FALSE);
             return 0;
@@ -542,9 +597,17 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             const p = toDip(lp);
             if (bannerHit(p.x, p.y) == null and onVbarDown(hwnd, p.x, p.y)) return 0;
             if (!inContent(p.x, p.y)) return 0;
+            app.expand_hist.clear();
+            app.caret_x = null;
             if (app.doc) |d| {
                 const word = d.wordAt(posAtClient(p.x, p.y));
                 setSelection(word.start, word.start + word.len);
+                if (app.caret_browsing) {
+                    app.caret_pos = app.sel_b;
+                    app.caret_active = true;
+                } else {
+                    hideCaret();
+                }
             }
             app.dbl_time = w.GetMessageTime();
             app.dbl_x = p.x;
@@ -574,7 +637,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             const p = toDip(lp);
             if (app.vscroll_active != .none) {
                 _ = w.ReleaseCapture(); // ends the drag/track (WM_CAPTURECHANGED)
-                app.hover_text = inContent(p.x, p.y);
+                app.hover_text = textPosAtClient(p.x, p.y) != null;
                 setHoverLink(linkAtCursor(lp));
                 _ = w.SetCursor(w.LoadCursorW(null, cursorId()));
                 return 0;
@@ -609,7 +672,8 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 const moved = app.sel_moved;
                 _ = w.ReleaseCapture(); // ends the drag (WM_CAPTURECHANGED)
                 // A click without dragging follows a link (if it went down and up on the same one).
-                if (!moved) if (app.down_link) |dl| if (linkAtCursor(lp) == dl) followLink(dl);            }
+                if (!moved) if (app.down_link) |dl| if (linkAtCursor(lp) == dl and linkWillNavigate(dl)) followLink(dl);
+            }
             return 0;
         },
         w.WM_DROPFILES => {
@@ -657,6 +721,10 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             } else if (t != app.file_time or stylesheetsChanged()) {
                 _ = loadFile(app.path[0..app.path_len], true);
             }
+            return 0;
+        } else if (wp == TIMER_CARET_IDLE) {
+            _ = w.KillTimer(hwnd, TIMER_CARET_IDLE);
+            if (app.caret_active and !app.caret_browsing) hideCaret();
             return 0;
         } else if (wp == TIMER_VSCROLL) {
             if (app.vscroll_active == .track_up or app.vscroll_active == .track_down) {
@@ -725,43 +793,74 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
 
 fn onKey(vk: u32) bool {
     const ctrl = w.GetKeyState(w.VK_CONTROL) < 0;
+    const shift = w.GetKeyState(w.VK_SHIFT) < 0;
+    const alt = w.GetKeyState(w.VK_MENU) < 0;
+    if (alt) return false;
     const page = pageStep();
     if (ctrl) {
         switch (vk) {
+            w.VK_F4 => _ = w.DestroyWindow(app.hwnd.?),
+            'W' => if (shift) shrinkSelection() else expandSelection(),
             w.VK_OEM_PLUS, w.VK_ADD => zoom(1.1),
             w.VK_OEM_MINUS, w.VK_SUBTRACT => zoom(1.0 / 1.1),
             '0' => zoom(1 / app.res.zoom),
             '1' => setDialect(.commonmark),
             '2' => setDialect(.github),
             '3' => setDialect(.obsidian),
-            'W' => _ = w.DestroyWindow(app.hwnd.?),
             'B' => toggleToc(),
-            'A' => if (app.doc) |d| setSelection(0, @intCast(d.text.items.len)),
+            'A' => if (app.doc) |d| {
+                app.expand_hist.clear();
+                app.caret_x = null;
+                setSelection(0, @intCast(d.text.items.len));
+                if (app.caret_browsing) {
+                    app.caret_pos = @intCast(d.text.items.len);
+                    app.caret_active = true;
+                }
+            },
             'C' => copySelection(),
             'F' => openFind(),
+            w.VK_LEFT => if (hasCaretOrSelection()) moveCaret(.word_left, shift) else return false,
+            w.VK_RIGHT => if (hasCaretOrSelection()) moveCaret(.word_right, shift) else return false,
+            w.VK_HOME => if (hasCaretOrSelection()) moveCaret(.doc_start, shift) else scrollTo(0),
+            w.VK_END => if (hasCaretOrSelection()) moveCaret(.doc_end, shift) else scrollTo(app.v.height),
             else => return false,
         }
         return true;
     }
     switch (vk) {
-        w.VK_UP => scrollTo(app.scroll - lineStep()),
-        w.VK_DOWN => scrollTo(app.scroll + lineStep()),
+        w.VK_F7 => toggleCaretBrowsing(),
+        w.VK_LEFT => if (hasCaretOrSelection()) moveCaret(.char_left, shift) else return false,
+        w.VK_RIGHT => if (hasCaretOrSelection()) moveCaret(.char_right, shift) else return false,
+        w.VK_UP => if (hasCaretOrSelection()) moveCaret(.line_up, shift) else scrollTo(app.scroll - lineStep()),
+        w.VK_DOWN => if (hasCaretOrSelection()) moveCaret(.line_down, shift) else scrollTo(app.scroll + lineStep()),
         w.VK_PRIOR => scrollTo(app.scroll - page),
         w.VK_NEXT => scrollTo(app.scroll + page),
-        w.VK_SPACE => scrollTo(app.scroll + if (w.GetKeyState(w.VK_SHIFT) < 0) -page else page),
-        w.VK_HOME => scrollTo(0),
-        w.VK_END => scrollTo(app.v.height),
+        w.VK_SPACE => scrollTo(app.scroll + if (shift) -page else page),
+        w.VK_HOME => if (hasCaretOrSelection()) moveCaret(.line_home, shift) else scrollTo(0),
+        w.VK_END => if (hasCaretOrSelection()) moveCaret(.line_end, shift) else scrollTo(app.v.height),
         w.VK_BACK => _ = navigate(.back),
         w.VK_F5 => if (app.path_len > 0) {
             _ = loadFile(app.path[0..app.path_len], true);
         },
-        w.VK_F3 => if (app.find_open and app.find_len > 0) findStep(if (w.GetKeyState(w.VK_SHIFT) < 0) -1 else 1) else openFind(),
-        // Esc: close find box, else close warnings drawer, else clear selection, else close window.
+        w.VK_F3 => if (app.find_open and app.find_len > 0) findStep(if (shift) -1 else 1) else openFind(),
+        // Esc: close find box -> close warnings drawer -> clear selection -> dismiss caret -> close window.
         w.VK_ESCAPE => if (app.find_open) closeFind() else if (app.banner_open) {
             app.banner_open = false;
             app.banner_hover = null;
             _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
-        } else if (app.sel_a != app.sel_b) setSelection(0, 0) else {
+        } else if (app.sel_a != app.sel_b) {
+            app.expand_hist.clear();
+            app.caret_x = null;
+            if (app.caret_browsing) {
+                setSelection(app.caret_pos, app.caret_pos);
+            } else {
+                setSelection(0, 0);
+                hideCaret();
+            }
+        } else if (app.caret_active or app.caret_browsing) {
+            app.expand_hist.clear();
+            disableCaretBrowsing();
+        } else {
             _ = w.DestroyWindow(app.hwnd.?);
         },
         else => return false,
@@ -818,6 +917,8 @@ fn paint() void {
         app.v.paint(rt, &app.res, d, &app.imgs, .{
             .sel_a = @min(app.sel_a, app.sel_b),
             .sel_b = @max(app.sel_a, app.sel_b),
+            .caret = if (app.caret_active) app.caret_pos else null,
+            .dpi = app.dpi,
             .matches = if (app.find_open) app.matches.items else &.{},
             .current = if (app.find_open) app.match_current else null,
         }, tocW(), app.scroll, app.client_h);
@@ -1217,6 +1318,7 @@ fn syncView() void {
     _ = app.v.realize(&app.res, d, &app.imgs, &app.scroll, chromeH(), app.client_h);
     if (app.vscroll_active == .none and app.tracking_mouse) {
         app.vscroll_hover = vbarHit(app.mouse_x, app.mouse_y);
+        app.hover_text = textPosAtClient(app.mouse_x, app.mouse_y) != null;
     }
     refreshWarnings(false);
 }
@@ -1228,6 +1330,7 @@ fn scrollTo(y: f32) void {
     syncView();
     if (app.vscroll_active == .none and app.tracking_mouse) {
         app.vscroll_hover = vbarHit(app.mouse_x, app.mouse_y);
+        app.hover_text = textPosAtClient(app.mouse_x, app.mouse_y) != null;
     }
     setHoverLink(null);
     _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
@@ -1275,6 +1378,7 @@ fn paintScrollbar(rt: *d2d.HwndRenderTarget) void {
 fn zoom(factor: f32) void {
     app.res.zoom = std.math.clamp(app.res.zoom * factor, 0.5, 3);
     app.res.buildFormats();
+    app.caret_x = null;
     app.laid_w = -1;
     _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
 }
@@ -1310,6 +1414,23 @@ fn loadFile(path: []const u16, keep_scroll: bool) bool {
     app.error_msg = null;
     app.sel_a = 0;
     app.sel_b = 0;
+    app.caret_x = null;
+    app.expand_hist.clear();
+    if (app.caret_browsing) {
+        if (keep_scroll) {
+            if (d.clampNavPos(app.caret_pos)) |p| {
+                app.caret_pos = p;
+                app.caret_active = true;
+            } else app.caret_active = false;
+        } else if (d.firstNavPos()) |p| {
+            app.caret_pos = p;
+            app.caret_active = true;
+        } else {
+            app.caret_active = false;
+        }
+    } else {
+        hideCaret();
+    }
     app.bad_utf8 = dm.checkUtf8(src);
     if (!keep_scroll) {
         app.banner_open = false;
@@ -1530,6 +1651,7 @@ fn tocDocTop() f32 {
 fn toggleToc() void {
     app.toc_open = !app.toc_open;
     app.toc.hover = null;
+    app.caret_x = null;
     saveTocSetting();
     app.laid_w = -1;
     _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
@@ -1540,6 +1662,18 @@ fn jumpToBlock(block: u32) void {
     pushHistory();
     scrollTo(app.v.items[block].y - theme.margin / 2 - chromeH());
     app.toc.pinBlock(block, app.scroll);
+    app.expand_hist.clear();
+    app.caret_x = null;
+    if (app.caret_browsing) {
+        if (app.doc) |d| if (d.blockStartPos(block)) |p| {
+            app.caret_pos = p;
+            app.caret_active = true;
+            app.sel_a = p;
+            app.sel_b = p;
+        };
+    } else {
+        hideCaret();
+    }
 }
 
 const settings_key = L("Software\\mdview");
@@ -1628,6 +1762,16 @@ fn followLink(index: u32) void {
             }) |r| {
                 pushHistory(); // back to the reference
                 scrollTo(r.y - chromeH() - (app.client_h - chromeH()) / 3);
+                app.expand_hist.clear();
+                app.caret_x = null;
+                if (app.caret_browsing) {
+                    app.caret_pos = note.ref_pos;
+                    app.caret_active = true;
+                    app.sel_a = note.ref_pos;
+                    app.sel_b = note.ref_pos;
+                } else {
+                    hideCaret();
+                }
             }
         },
         .external => {
@@ -2040,6 +2184,271 @@ fn posAtClient(x: f32, y: f32) u32 {
     return app.v.posAt(d, x - tocW(), y + app.scroll);
 }
 
+/// Exact text position under a client-space point (null on blank margins, gaps, images, rules, or chrome).
+fn textPosAtClient(x: f32, y: f32) ?u32 {
+    const d = app.doc orelse return null;
+    if (app.laid_w != contentW() or !inContent(x, y)) return null;
+    return app.v.textPosAt(d, x - tocW(), y + app.scroll);
+}
+
+fn linkWillNavigate(maybe_link: ?u32) bool {
+    const idx = maybe_link orelse return false;
+    const d = app.doc orelse return false;
+    if (idx >= d.links.items.len) return false;
+    const link = d.links.items[idx];
+    if (link.broken) return false;
+    return switch (link.kind) {
+        .anchor => true,
+        .footnote => findFootnote(d, link.target) != null,
+        .external => blk: {
+            const scheme = dm.schemeOf(link.target) orelse break :blk false;
+            break :blk std.ascii.eqlIgnoreCase(scheme, "http") or std.ascii.eqlIgnoreCase(scheme, "https") or std.ascii.eqlIgnoreCase(scheme, "mailto");
+        },
+        .markdown, .file => true,
+    };
+}
+
+fn hasCaretOrSelection() bool {
+    return app.caret_active or app.sel_a != app.sel_b;
+}
+
+fn resetCaretIdleTimer() void {
+    if (app.caret_active and !app.caret_browsing) {
+        if (app.hwnd) |h| _ = w.SetTimer(h, TIMER_CARET_IDLE, caret_idle_ms, null);
+    }
+}
+
+fn placeCaret(pos: u32) void {
+    app.caret_active = true;
+    app.caret_pos = pos;
+    app.caret_x = null;
+    resetCaretIdleTimer();
+}
+
+fn hideCaret() void {
+    if (app.hwnd) |h| _ = w.KillTimer(h, TIMER_CARET_IDLE);
+    if (!app.caret_active and app.caret_x == null) return;
+    app.caret_active = false;
+    app.caret_x = null;
+    if (app.hwnd) |h| _ = w.InvalidateRect(h, null, w.FALSE);
+}
+
+fn disableCaretBrowsing() void {
+    app.caret_browsing = false;
+    hideCaret();
+}
+
+fn isPosInView(pos: u32) bool {
+    const d = app.doc orelse return false;
+    const cr = app.v.caretRect(d, pos) orelse return false;
+    const top = app.scroll + chromeH();
+    const bot = app.scroll + app.client_h;
+    return cr.y + cr.h > top and cr.y < bot;
+}
+
+fn isCaretInView() bool {
+    return app.caret_active and isPosInView(app.caret_pos);
+}
+
+fn toggleCaretBrowsing() void {
+    if (app.caret_browsing) {
+        disableCaretBrowsing();
+        return;
+    }
+    const d = app.doc orelse return;
+    if (app.laid_w != contentW()) relayout();
+    app.caret_browsing = true;
+    if (app.hwnd) |h| _ = w.KillTimer(h, TIMER_CARET_IDLE);
+    app.caret_x = null;
+    if (app.caret_active and isPosInView(app.caret_pos)) {
+        _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+        return;
+    }
+    if (app.sel_a != app.sel_b and (isPosInView(app.sel_b) or isPosInView(app.sel_a))) {
+        app.caret_active = true;
+        app.caret_pos = app.sel_b;
+        _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+        return;
+    }
+    const view_top = app.scroll + chromeH();
+    const view_bot = app.scroll + app.client_h;
+    const pos = app.v.firstVisibleLineStart(&app.res, d, &app.imgs, view_top, view_bot) orelse d.firstNavPos() orelse {
+        app.caret_browsing = false;
+        return;
+    };
+    app.caret_active = true;
+    app.caret_pos = pos;
+    app.sel_a = pos;
+    app.sel_b = pos;
+    app.expand_hist.clear();
+    if (!isPosInView(pos)) revealCaret(pos);
+    _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+}
+
+fn revealCaret(pos: u32) void {
+    const d = app.doc orelse return;
+    app.v.ensurePos(&app.res, d, &app.imgs, pos);
+    _ = app.v.revealCaretX(d, pos);
+    const cr = app.v.caretRect(d, pos) orelse return;
+    const view_top = app.scroll + chromeH();
+    const view_bot = app.scroll + app.client_h;
+    const pad: f32 = 8;
+    if (cr.y < view_top + pad) {
+        scrollTo(cr.y - chromeH() - pad);
+    } else if (cr.y + cr.h > view_bot - pad) {
+        scrollTo(cr.y + cr.h - app.client_h + pad);
+    }
+}
+
+fn revealSelectionRange(sp: dm.Span) void {
+    const d = app.doc orelse return;
+    if (sp.len == 0) {
+        revealCaret(sp.start);
+        return;
+    }
+    const rect = app.v.rangeSpanRect(&app.res, d, &app.imgs, sp) orelse return;
+    const view_top = app.scroll + chromeH();
+    const view_bot = app.scroll + app.client_h;
+    const avail_h = @max(1, view_bot - view_top);
+    const pad: f32 = 12;
+    if (rect.bot <= view_top or rect.top >= view_bot) {
+        // Completely off-screen: bring the start comfortably into view.
+        scrollTo(rect.top - chromeH() - @min(48, avail_h / 4));
+    } else if (rect.bot - rect.top <= avail_h - 2 * pad) {
+        if (rect.top < view_top + pad) {
+            scrollTo(rect.top - chromeH() - pad);
+        } else if (rect.bot > view_bot - pad) {
+            scrollTo(rect.bot - app.client_h + pad);
+        }
+    }
+}
+
+const CaretMove = enum { char_left, char_right, word_left, word_right, line_up, line_down, line_home, line_end, doc_start, doc_end };
+
+fn moveCaret(move: CaretMove, extend_sel: bool) void {
+    const d = app.doc orelse return;
+    if (app.laid_w != contentW()) relayout();
+    const raw_cur = if (app.sel_a != app.sel_b) app.sel_b else if (app.caret_active) app.caret_pos else return;
+    const cur = d.clampNavPos(raw_cur) orelse return;
+    app.expand_hist.clear();
+
+    var new_pos: u32 = cur;
+    if (!extend_sel and app.sel_a != app.sel_b and (move == .char_left or move == .char_right)) {
+        app.caret_x = null;
+        const target = if (move == .char_left) @min(app.sel_a, app.sel_b) else @max(app.sel_a, app.sel_b);
+        new_pos = d.clampNavPos(target) orelse cur;
+    } else {
+        switch (move) {
+            .line_up, .line_down => {
+                if (app.caret_x == null) {
+                    app.v.ensurePos(&app.res, d, &app.imgs, cur);
+                    app.caret_x = if (app.v.caretRect(d, cur)) |cr| cr.x else 0;
+                }
+                new_pos = app.v.moveLine(&app.res, d, &app.imgs, cur, if (move == .line_up) .up else .down, app.caret_x.?);
+            },
+            .char_left => {
+                app.caret_x = null;
+                new_pos = d.stepLeft(cur);
+            },
+            .char_right => {
+                app.caret_x = null;
+                new_pos = d.stepRight(cur);
+            },
+            .word_left => {
+                app.caret_x = null;
+                new_pos = d.stepWordLeft(cur);
+            },
+            .word_right => {
+                app.caret_x = null;
+                new_pos = d.stepWordRight(cur);
+            },
+            .line_home => {
+                app.caret_x = null;
+                new_pos = app.v.lineEdge(&app.res, d, &app.imgs, cur, .home);
+            },
+            .line_end => {
+                app.caret_x = null;
+                new_pos = app.v.lineEdge(&app.res, d, &app.imgs, cur, .end);
+            },
+            .doc_start => {
+                app.caret_x = null;
+                new_pos = d.firstNavPos() orelse 0;
+            },
+            .doc_end => {
+                app.caret_x = null;
+                new_pos = d.lastNavPos() orelse 0;
+            },
+        }
+    }
+
+    if (extend_sel) {
+        app.sel_a = if (app.sel_a != app.sel_b) app.sel_a else cur;
+        app.sel_b = new_pos;
+    } else {
+        app.sel_a = new_pos;
+        app.sel_b = new_pos;
+    }
+    app.caret_active = true;
+    app.caret_pos = new_pos;
+    resetCaretIdleTimer();
+    if (move == .doc_start) {
+        scrollTo(0);
+    } else if (move == .doc_end) {
+        scrollTo(maxScroll());
+    } else {
+        revealCaret(new_pos);
+    }
+    _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+}
+
+fn expandSelection() void {
+    const d = app.doc orelse return;
+    if (app.laid_w != contentW()) relayout();
+    const cur: dm.SelRange = if (app.sel_a != app.sel_b)
+        .{ .a = app.sel_a, .b = app.sel_b, .caret = app.caret_active }
+    else if (app.caret_active)
+        .{ .a = app.caret_pos, .b = app.caret_pos, .caret = true }
+    else if (app.tracking_mouse or app.hover_text) blk: {
+        const pos = textPosAtClient(app.mouse_x, app.mouse_y) orelse return;
+        break :blk .{ .a = pos, .b = pos, .caret = false };
+    } else return;
+
+    const next = d.expandSelection(cur.lo(), cur.hi()) orelse return;
+    app.expand_hist.push(cur);
+    app.sel_a = next.start;
+    app.sel_b = next.start + next.len;
+    app.caret_x = null;
+    if (app.caret_browsing or app.caret_active) {
+        app.caret_active = true;
+        app.caret_pos = app.sel_b;
+        resetCaretIdleTimer();
+    }
+    revealSelectionRange(next);
+    _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+}
+
+fn shrinkSelection() void {
+    if (app.doc == null) return;
+    const prev = app.expand_hist.pop() orelse return;
+    if (app.laid_w != contentW()) relayout();
+    app.sel_a = prev.a;
+    app.sel_b = prev.b;
+    app.caret_x = null;
+    if (app.caret_browsing or prev.caret) {
+        app.caret_active = true;
+        app.caret_pos = prev.b;
+        resetCaretIdleTimer();
+    } else {
+        hideCaret();
+    }
+    if (prev.lo() < prev.hi()) {
+        revealSelectionRange(.{ .start = prev.lo(), .len = prev.hi() - prev.lo() });
+    } else if (app.caret_active) {
+        revealCaret(app.caret_pos);
+    }
+    _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+}
+
 fn setSelection(a: u32, b: u32) void {
     app.sel_a = a;
     app.sel_b = b;
@@ -2065,6 +2474,7 @@ fn autoScroll() void {
 
 fn copySelection() void {
     const d = app.doc orelse return;
+    resetCaretIdleTimer();
     const a = @min(app.sel_a, app.sel_b);
     const b = @max(app.sel_a, app.sel_b);
     if (a == b) return;
@@ -2133,8 +2543,14 @@ fn closeFind() void {
     // Leave the current match selected (Ctrl+C copies it).
     if (app.match_current) |i| if (i < app.matches.items.len) {
         const m = app.matches.items[i];
+        app.expand_hist.clear();
+        app.caret_x = null;
         app.sel_a = m.start;
         app.sel_b = m.start + m.len;
+        if (app.caret_browsing) {
+            app.caret_pos = app.sel_b;
+            app.caret_active = true;
+        }
     };
     _ = w.SetFocus(app.hwnd);
     _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
@@ -2171,13 +2587,17 @@ fn findEditProc(h: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winap
                 closeFind();
                 return 0;
             },
+            w.VK_F4 => if (w.GetKeyState(w.VK_CONTROL) < 0 and w.GetKeyState(w.VK_MENU) >= 0) {
+                _ = w.DestroyWindow(app.hwnd.?);
+                return 0;
+            },
             'A' => if (w.GetKeyState(w.VK_CONTROL) < 0) {
                 _ = w.SendMessageW(h, w.EM_SETSEL, 0, -1);
                 return 0;
             },
             else => {},
         },
-        w.WM_CHAR => if (wp == '\r' or wp == 0x1B or wp == 1) return 0, // no beep for Enter/Esc/Ctrl+A
+        w.WM_CHAR => if (wp == '\r' or wp == 0x1B or wp == 1 or wp == 0x17) return 0, // no beep for Enter/Esc/Ctrl+A/Ctrl+W
         else => {},
     }
     return w.CallWindowProcW(app.find_old_proc, h, msg, wp, lp);
