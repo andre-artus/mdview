@@ -7,6 +7,7 @@ const theme = @import("theme.zig");
 const dm = @import("doc.zig");
 const view = @import("view.zig");
 const toolbar = @import("toolbar.zig");
+const findbar = @import("findbar.zig");
 const scrollbar = @import("scrollbar.zig");
 const tocm = @import("toc.zig");
 const filesm = @import("files.zig");
@@ -16,6 +17,8 @@ const warnings = @import("warnings.zig");
 const stylem = @import("style.zig");
 const shell = @import("shell.zig");
 const tasks = @import("tasks.zig");
+const searchm = @import("search.zig");
+const mrum = @import("mru.zig");
 const L = w.L;
 
 const gpa = std.heap.smp_allocator;
@@ -28,6 +31,17 @@ const caret_idle_ms: u32 = 8000;
 
 const HistoryEntry = struct { path: []u16, scroll: f32, place: ?view.Place = null };
 const WatchedSheet = struct { path: [:0]u16, mtime: u64 };
+
+const SearchJump = struct {
+    active: bool = false,
+    byte_offset: u32 = 0,
+    query: [256]u16 = undefined,
+    query_len: usize = 0,
+    ctx_before: [64]u16 = undefined,
+    ctx_before_len: usize = 0,
+    ctx_after: [64]u16 = undefined,
+    ctx_after_len: usize = 0,
+};
 
 const App = struct {
     hwnd: ?w.HWND = null,
@@ -68,22 +82,33 @@ const App = struct {
     caret_x: ?f32 = null,
     expand_hist: dm.ExpandStack = .{},
 
-    // Find box (Ctrl+F).
+    // Find box (Ctrl+F) & sidebar Edit controls (Files filter Ctrl+P, Search Ctrl+Shift+F).
     find_open: bool = false,
     find_edit: ?w.HWND = null,
     find_old_proc: isize = 0,
     find_font: ?w.HANDLE = null,
-    find_brush: ?w.HANDLE = null,
+    side_edit_font: ?w.HANDLE = null,
+    edit_brush: ?w.HANDLE = null,
+    files_filter_edit: ?w.HWND = null,
+    files_filter_old_proc: isize = 0,
+    search_edit: ?w.HWND = null,
+    search_old_proc: isize = 0,
     find_query: [256]u16 = undefined,
     find_len: usize = 0,
     matches: std.ArrayList(dm.Span) = .empty,
     match_current: ?usize = null,
+    fb: findbar.FindBar = .{},
     tb: toolbar.Toolbar = .{},
     toc: tocm.Toc = .{},
     files: filesm.Files = .{},
+    search: searchm.SearchPanel = .{},
+    search_jump: SearchJump = .{},
+    recent_folders: mrum.List = .{},
+    recent_files: mrum.List = .{},
+    mru_ui: mrum.Ui = .{},
     side: Side = .contents, // the sidebar's tab
     side_hover: ?Side = null, // tab under the mouse
-    tab_labels: [2]?*d2d.TextLayout = @splat(null),
+    tab_labels: [3]?*d2d.TextLayout = @splat(null),
     imgs: images.Store = .{},
     toc_open: bool = false,
     mouse_x: f32 = 0, // last cursor position (client DIPs)
@@ -152,7 +177,7 @@ fn mark(name: []const u8) void {
     nmarks += 1;
 }
 
-const Side = enum(u32) { contents, files };
+const Side = enum(u32) { contents, files, search };
 
 // ---------------------------------------------------------------- entry
 
@@ -246,10 +271,16 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
     app.res.buildFormats();
     math.setup(app.d2f, dw.?, app.res.mono); // qwire math starts on the first formula
     app.tb.init(dw.?);
+    app.fb.init(dw.?);
     app.toc.init(dw.?);
     app.files.init(gpa, dw.?);
+    app.search.init(dw.?);
+    app.mru_ui.init(dw.?);
     app.toc_open = loadTocSetting();
     app.side = loadSideSetting();
+    mrum.loadRegistry(gpa, settings_key, L("RecentFolders"), &app.recent_folders);
+    mrum.loadRegistry(gpa, settings_key, L("RecentFiles"), &app.recent_files);
+    refreshMruExists();
     app.pill_fmt = dw.?.createTextFormat(theme.body_font, d2d.FONT_WEIGHT_NORMAL, d2d.FONT_STYLE_NORMAL, 12.5);
     if (app.pill_fmt) |pf| pf.setWrapping(d2d.WORD_WRAPPING_NO_WRAP);
     app.dark = systemDark();
@@ -315,6 +346,10 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
         }
         if (files_slot != null and r == w.WAIT_OBJECT_0 + files_slot.?) {
             app.files.onChange();
+            if (app.side == .search and app.search.query_len > 0) {
+                app.files.ensureIndex(false);
+                triggerFolderSearch();
+            }
             _ = w.InvalidateRect(hwnd, null, w.FALSE);
         } else if (app.watch != null and r == w.WAIT_OBJECT_0) {
             _ = w.FindNextChangeNotification(app.watch.?);
@@ -366,7 +401,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             app.client_h = @as(f32, @floatFromInt(px_h)) * 96 / app.dpi;
             app.caret_x = null;
             if (app.rt) |rt| rt.resize(px_w, px_h);
-            positionFind();
+            syncChildEdits();
             clampScroll();
             _ = w.InvalidateRect(hwnd, null, w.FALSE);
             return 0;
@@ -376,6 +411,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             if (app.rt) |rt| rt.setDpi(app.dpi);
             const r: *const w.RECT = @ptrFromInt(@as(usize, @bitCast(lp)));
             _ = w.SetWindowPos(hwnd, null, r.left, r.top, r.right - r.left, r.bottom - r.top, w.SWP_NOZORDER | w.SWP_NOACTIVATE);
+            syncChildEdits();
             return 0;
         },
         w.WM_MOUSEWHEEL => {
@@ -384,17 +420,29 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             _ = w.ScreenToClient(hwnd, &pt);
             const px = @as(f32, @floatFromInt(pt.x)) * 96 / app.dpi;
             const py = @as(f32, @floatFromInt(pt.y)) * 96 / app.dpi;
-            if (app.banner_open and py >= chromeH() and py < chromeH() + bannerDrawerH()) {
+            if (app.mru_ui.open) {
+                app.mru_ui.scroll -= delta / 120 * 3 * 42;
+                if (recentPopoverRect()) |pr| app.mru_ui.clampScroll(pr, &app.recent_folders, &app.recent_files);
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            } else if (app.banner_open and py >= chromeH() and py < chromeH() + bannerDrawerH()) {
                 app.banner_scroll = std.math.clamp(app.banner_scroll - delta / 120 * 3 * banner_row_h, 0, @max(0, app.banner_content_h + 10 - bannerDrawerH()));
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
             } else if (px < tocW() and py >= sideTop()) {
-                if (app.side == .files) {
-                    app.files.scroll -= delta / 120 * 3 * 26;
-                    app.files.clampScroll(sideH());
-                } else {
-                    app.toc.scroll -= delta / 120 * 3 * 20;
-                    app.toc.clampScroll(sideH());
+                switch (app.side) {
+                    .files => app.files.scrollBy(-delta / 120 * 3 * 26, sideH()),
+                    .search => {
+                        app.search.scroll -= delta / 120 * 3 * 24;
+                        app.search.clampScroll(sideH());
+                    },
+                    .contents => {
+                        app.toc.scroll -= delta / 120 * 3 * 20;
+                        app.toc.clampScroll(sideH());
+                    },
                 }
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            } else if (app.doc == null and !app.files.hasRoot() and app.error_msg == null) {
+                app.mru_ui.welcome_scroll -= delta / 120 * 3 * 42;
+                app.mru_ui.clampWelcomeScroll(app.client_h, chromeH(), &app.recent_folders, &app.recent_files);
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
             } else if (w.loword(wp) & w.MK_CONTROL != 0) {
                 zoom(if (delta > 0) 1.1 else 1.0 / 1.1);
@@ -475,28 +523,49 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 return 0;
             }
             const prev_cursor = cursorId();
+            if (app.mru_ui.open) {
+                setToolbarHover(toolbar.Toolbar.hit(p.x, p.y, toolbarEnabled()));
+                const rh = if (recentPopoverRect()) |pr| app.mru_ui.hitPopover(pr, &app.recent_folders, &app.recent_files, p.x, p.y) else null;
+                if (!mrum.PopHit.eql(rh, app.mru_ui.hover)) {
+                    app.mru_ui.hover = rh;
+                    _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                }
+                const next_cursor = cursorId();
+                if (next_cursor != prev_cursor) _ = w.SetCursor(w.LoadCursorW(null, next_cursor));
+                return 0;
+            }
             const bn = bannerHit(p.x, p.y);
-            const vh: scrollbar.Hit = if (bn == null) vbarHit(p.x, p.y) else .none;
-            const bh = if (vh == .none) barAtClient(p.x, p.y) else null;
-            const ch = if (bn == null and vh == .none and bh == null) checkboxAtClient(p.x, p.y) else null;
-            if (vh != app.vscroll_hover or bh != app.v.bar_hover or ch != app.v.checkbox_hover or bn != app.banner_hover) {
+            const in_find = bn == null and app.find_open and findbar.FindBar.contains(findRect(), p.x, p.y);
+            const fbh: ?findbar.Button = if (in_find) findbar.FindBar.hitButton(findRect(), p.x, p.y, app.matches.items.len > 0) else null;
+            const vh: scrollbar.Hit = if (bn == null and !in_find) vbarHit(p.x, p.y) else .none;
+            const bh = if (vh == .none and !in_find) barAtClient(p.x, p.y) else null;
+            const ch = if (bn == null and !in_find and vh == .none and bh == null) checkboxAtClient(p.x, p.y) else null;
+            if (vh != app.vscroll_hover or bh != app.v.bar_hover or ch != app.v.checkbox_hover or bn != app.banner_hover or fbh != app.fb.hover) {
                 app.vscroll_hover = vh;
                 app.v.bar_hover = bh;
                 app.v.checkbox_hover = ch;
                 app.banner_hover = bn;
+                app.fb.hover = fbh;
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
             }
-            app.hover_text = ch == null and textPosAtClient(p.x, p.y) != null;
             setToolbarHover(toolbar.Toolbar.hit(p.x, p.y, toolbarEnabled()));
             const in_side = bn == null and p.x < tocW() and p.y >= sideTop();
             const th: ?usize = if (in_side and app.side == .contents) app.toc.hit(p.x, p.y - sideTop()) else null;
-            const fh: ?filesm.Hit = if (in_side and app.side == .files) app.files.hit(p.x, p.y - sideTop()) else null;
-            const sh: ?Side = if (p.x < tocW() and p.y >= chromeH() and p.y < sideTop()) tabAt(p.x) else null;
+            const fh: ?filesm.Hit = if (in_side and app.side == .files) app.files.hit(p.x, p.y - sideTop(), tocm.width) else null;
+            const srh: ?searchm.PanelHit = if (in_side and app.side == .search) app.search.hit(p.x, p.y - sideTop(), tocm.width) else null;
+            const sh: ?Side = if (bn == null and p.x < tocW() and p.y >= chromeH() and p.y < sideTop()) tabAt(p.x) else null;
+            const wh: ?mrum.ItemRef = if (bn == null and p.x >= tocW() and p.y >= chromeH() and app.doc == null and !app.files.hasRoot() and app.error_msg == null)
+                app.mru_ui.hitWelcome(app.client_w, app.client_h, chromeH(), &app.recent_folders, &app.recent_files, p.x, p.y)
+            else
+                null;
+            app.hover_text = (ch == null and textPosAtClient(p.x, p.y) != null) or (fh != null and fh.? == .filter_input) or (srh != null and srh.? == .input);
             const link = if (ch == null) linkAtCursor(lp) else null;
-            if (th != app.toc.hover or !filesm.Hit.eql(fh, app.files.hover) or sh != app.side_hover) {
+            if (th != app.toc.hover or !filesm.Hit.eql(fh, app.files.hover) or !searchm.PanelHit.eql(srh, app.search.hover) or sh != app.side_hover or !mrum.ItemRef.eql(wh, app.mru_ui.welcome_hover)) {
                 app.toc.hover = th;
                 app.files.hover = fh;
+                app.search.hover = srh;
                 app.side_hover = sh;
+                app.mru_ui.welcome_hover = wh;
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
             }
             if (link != app.hover_link) setHoverLink(link);
@@ -521,14 +590,22 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
             }
             setHoverLink(null);
-            if (app.toc.hover != null or app.files.hover != null or app.side_hover != null) {
+            if (app.toc.hover != null or app.files.hover != null or app.search.hover != null or app.side_hover != null or app.mru_ui.hover != null or app.mru_ui.welcome_hover != null) {
                 app.toc.hover = null;
                 app.files.hover = null;
+                app.search.hover = null;
                 app.side_hover = null;
+                app.mru_ui.hover = null;
+                app.mru_ui.welcome_hover = null;
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
             }
             app.tb.pressed = null;
             setToolbarHover(null);
+            if (app.fb.hover != null or app.fb.pressed != null) {
+                app.fb.hover = null;
+                app.fb.pressed = null;
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            }
             if (app.banner_hover != null) {
                 app.banner_hover = null;
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
@@ -542,6 +619,21 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
                 return 0;
             }
+            if (app.mru_ui.open) {
+                if (recentPopoverRect()) |pr| {
+                    if (p.x >= pr.left and p.x < pr.right and p.y >= pr.top and p.y < pr.bottom) {
+                        if (app.mru_ui.hitPopover(pr, &app.recent_folders, &app.recent_files, p.x, p.y)) |hit| {
+                            switch (hit) {
+                                .clear => clearRecent(),
+                                .item => |ref| activateRecentItem(ref, false),
+                            }
+                        }
+                        return 0;
+                    }
+                }
+                closeRecent();
+                return 0;
+            }
             if (bannerHit(p.x, p.y)) |hit| {
                 onBannerClick(hit);
                 return 0;
@@ -549,7 +641,37 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             if (app.banner_open) {
                 app.banner_open = false;
                 app.banner_hover = null;
+                syncChildEdits();
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            }
+            if (app.find_open) {
+                const fr = findRect();
+                if (findbar.FindBar.contains(fr, p.x, p.y)) {
+                    if (findbar.FindBar.hitButton(fr, p.x, p.y, app.matches.items.len > 0)) |b| {
+                        app.fb.pressed = b;
+                        _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                    } else if (app.find_edit) |e| {
+                        _ = w.SetFocus(e);
+                    }
+                    return 0;
+                }
+            }
+            if (p.x < tocW() and p.y >= sideTop()) {
+                if (app.side == .files) {
+                    if (app.files.hit(p.x, p.y - sideTop(), tocm.width)) |h| {
+                        if (h == .filter_input) {
+                            focusFilesFilter(false);
+                            return 0;
+                        }
+                    }
+                } else if (app.side == .search) {
+                    if (app.search.hit(p.x, p.y - sideTop(), tocm.width)) |h| {
+                        if (h == .input) {
+                            focusSearchInput(false);
+                            return 0;
+                        }
+                    }
+                }
             }
             if (onVbarDown(hwnd, p.x, p.y)) return 0;
             if (barAtClient(p.x, p.y)) |i| {
@@ -626,6 +748,16 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
         },
         w.WM_LBUTTONDBLCLK => {
             const p = toDip(lp);
+            if (app.find_open) {
+                const fr = findRect();
+                if (findbar.FindBar.contains(fr, p.x, p.y)) {
+                    if (findbar.FindBar.hitButton(fr, p.x, p.y, app.matches.items.len > 0)) |b| {
+                        app.fb.pressed = b;
+                        _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                    }
+                    return 0;
+                }
+            }
             if (bannerHit(p.x, p.y) == null and onVbarDown(hwnd, p.x, p.y)) return 0;
             if (!inContent(p.x, p.y)) return 0;
             if (checkboxAtClient(p.x, p.y)) |cb| {
@@ -687,23 +819,50 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 app.tb.pressed = null;
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
                 if (toolbar.Toolbar.hit(p.x, p.y, toolbarEnabled()) == pressed) {
+                    if (pressed != .recent and app.mru_ui.open) closeRecent();
                     switch (pressed) {
                         .toc => toggleToc(),
                         .back => _ = navigate(.back),
                         .forward => _ = navigate(.forward),
+                        .recent => toggleRecent(),
                     }
                     // The enabled state may have changed under the cursor.
                     setToolbarHover(toolbar.Toolbar.hit(p.x, p.y, toolbarEnabled()));
                 }
                 return 0;
             }
+            if (app.fb.pressed) |pressed| {
+                app.fb.pressed = null;
+                const fr = findRect();
+                if (app.find_open and findbar.FindBar.hitButton(fr, p.x, p.y, app.matches.items.len > 0) == pressed) {
+                    switch (pressed) {
+                        .prev => findStep(-1),
+                        .next => findStep(1),
+                        .close => closeFind(),
+                    }
+                }
+                app.fb.hover = if (app.find_open) findbar.FindBar.hitButton(findRect(), p.x, p.y, app.matches.items.len > 0) else null;
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                return 0;
+            }
             if (p.x < tocW() and p.y >= chromeH()) {
                 if (p.y < sideTop()) {
                     if (tabAt(p.x)) |t| setSide(t);
                 } else if (app.side == .files) {
-                    if (app.files.hit(p.x, p.y - sideTop())) |h| filesClick(h);
-                } else if (app.toc.hit(p.x, p.y - sideTop())) |i| jumpToBlock(app.toc.entries.items[i].block);
+                    if (app.files.hit(p.x, p.y - sideTop(), tocm.width)) |h| filesClick(h);
+                } else if (app.side == .search) {
+                    if (app.search.hit(p.x, p.y - sideTop(), tocm.width)) |h| searchClick(h);
+                } else if (app.toc.hit(p.x, p.y - sideTop())) |i| {
+                    _ = w.SetFocus(hwnd);
+                    jumpToBlock(app.toc.entries.items[i].block);
+                }
                 return 0;
+            }
+            if (app.doc == null and !app.files.hasRoot() and app.error_msg == null) {
+                if (app.mru_ui.hitWelcome(app.client_w, app.client_h, chromeH(), &app.recent_folders, &app.recent_files, p.x, p.y)) |ref| {
+                    activateRecentItem(ref, true);
+                    return 0;
+                }
             }
             if (app.down_checkbox) |down_cb| {
                 app.down_checkbox = null;
@@ -799,24 +958,56 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                     app.imgs.setThemeVars(app.dark, palette().get(.text), app.doc_style.computed.svg_vars);
                     refreshWarnings(true);
                     applyDarkTitle();
-                    if (app.find_brush) |br| _ = w.DeleteObject(br);
-                    app.find_brush = null;
-                    if (app.find_edit) |e| _ = w.InvalidateRect(e, null, w.TRUE);
+                    invalidateEditBrush();
                     _ = w.InvalidateRect(hwnd, null, w.FALSE);
                 }
             }
         },
-        w.WM_COMMAND => if (app.find_edit != null and lp == @as(isize, @bitCast(@intFromPtr(app.find_edit.?))) and w.hiword(wp) == w.EN_CHANGE) {
-            runFind();
-            return 0;
+        w.WM_COMMAND => {
+            const code = w.hiword(wp);
+            if (editControlFor(lp)) |kind| {
+                switch (code) {
+                    w.EN_CHANGE => switch (kind) {
+                        .find => runFind(),
+                        .files_filter => onFilesFilterChange(),
+                        .search => onSearchQueryChange(),
+                    },
+                    w.EN_SETFOCUS => switch (kind) {
+                        .files_filter => {
+                            app.files.filter_focused = true;
+                            _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                        },
+                        .search => {
+                            app.search.focused = true;
+                            _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                        },
+                        .find => {},
+                    },
+                    w.EN_KILLFOCUS => switch (kind) {
+                        .files_filter => {
+                            app.files.filter_focused = false;
+                            syncChildEdits();
+                            _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                        },
+                        .search => {
+                            app.search.focused = false;
+                            syncChildEdits();
+                            _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                        },
+                        .find => {},
+                    },
+                    else => {},
+                }
+                return 0;
+            }
         },
         w.WM_CTLCOLOREDIT => {
-            // The find box in the theme's colours.
+            // The find, filter, and search edit boxes in the theme's colours.
             const dc: w.HANDLE = @ptrFromInt(wp);
             _ = w.SetTextColor(dc, colorRef(palette().get(.text)));
             _ = w.SetBkColor(dc, colorRef(palette().get(.code_bg)));
-            if (app.find_brush == null) app.find_brush = w.CreateSolidBrush(colorRef(palette().get(.code_bg)));
-            return @bitCast(@intFromPtr(app.find_brush));
+            if (app.edit_brush == null) app.edit_brush = w.CreateSolidBrush(colorRef(palette().get(.code_bg)));
+            return @bitCast(@intFromPtr(app.edit_brush));
         },
         images.WM_IMAGE => {
             if (app.imgs.onDecoded(lp)) {
@@ -825,7 +1016,14 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             }
             return 0;
         },
+        searchm.WM_SEARCH => {
+            if (app.search.onResult(lp)) {
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            }
+            return 0;
+        },
         w.WM_DESTROY => {
+            app.search.cancelSearch();
             w.PostQuitMessage(0);
             return 0;
         },
@@ -861,7 +1059,9 @@ fn onKey(vk: u32) bool {
                 }
             },
             'C' => copySelection(),
-            'F' => openFind(),
+            'F' => if (shift) openFolderSearch() else openFind(),
+            'P' => openFilesFilter(),
+            'R' => toggleRecent(),
             'Z' => stepHistory(shift),
             'Y' => stepHistory(true),
             w.VK_LEFT => if (hasCaretOrSelection()) moveCaret(.word_left, shift) else return false,
@@ -871,6 +1071,50 @@ fn onKey(vk: u32) bool {
             else => return false,
         }
         return true;
+    }
+    if (app.mru_ui.open) {
+        switch (vk) {
+            w.VK_UP => {
+                app.mru_ui.moveSelection(&app.recent_folders, &app.recent_files, -1, recentPopoverRect(), false);
+                _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+                return true;
+            },
+            w.VK_DOWN => {
+                app.mru_ui.moveSelection(&app.recent_folders, &app.recent_files, 1, recentPopoverRect(), false);
+                _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+                return true;
+            },
+            w.VK_RETURN => {
+                if (app.mru_ui.sel) |ref| activateRecentItem(ref, false);
+                return true;
+            },
+            w.VK_ESCAPE => {
+                closeRecent();
+                return true;
+            },
+            else => {},
+        }
+    }
+    if (app.doc == null and !app.files.hasRoot() and app.error_msg == null) {
+        switch (vk) {
+            w.VK_UP => {
+                app.mru_ui.moveSelection(&app.recent_folders, &app.recent_files, -1, null, true);
+                _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+                return true;
+            },
+            w.VK_DOWN => {
+                app.mru_ui.moveSelection(&app.recent_folders, &app.recent_files, 1, null, true);
+                _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+                return true;
+            },
+            w.VK_RETURN => {
+                if (app.mru_ui.welcome_sel) |ref| {
+                    activateRecentItem(ref, true);
+                    return true;
+                }
+            },
+            else => {},
+        }
     }
     switch (vk) {
         w.VK_F7 => toggleCaretBrowsing(),
@@ -913,10 +1157,11 @@ fn onKey(vk: u32) bool {
             _ = loadFile(app.path[0..app.path_len], true);
         },
         w.VK_F3 => if (app.find_open and app.find_len > 0) findStep(if (shift) -1 else 1) else openFind(),
-        // Esc: close find box -> close warnings drawer -> clear selection -> dismiss caret -> close window.
-        w.VK_ESCAPE => if (app.find_open) closeFind() else if (app.banner_open) {
+        // Esc: close recent popover -> close find box -> close warnings drawer -> clear selection -> dismiss caret -> close window.
+        w.VK_ESCAPE => if (app.mru_ui.open) closeRecent() else if (app.find_open) closeFind() else if (app.banner_open) {
             app.banner_open = false;
             app.banner_hover = null;
+            syncChildEdits();
             _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
         } else if (app.sel_a != app.sel_b) {
             app.expand_hist.clear();
@@ -964,6 +1209,7 @@ fn ensureTarget() bool {
 
 fn discardTarget() void {
     app.v.release();
+    app.search.releaseLayouts();
     releaseBanner();
     app.imgs.releaseBitmaps();
     app.res.releaseBrushes();
@@ -994,14 +1240,22 @@ fn paint() void {
         }, tocW(), app.scroll, app.client_h);
         paintScrollbar(rt);
     } else if (app.files.hasRoot() and app.error_msg == null) {
-        paintMessage(rt, "Pick a Markdown file from the list.");
+        paintMessage(rt, "Pick a Markdown file from the list — or press Ctrl+P to filter, Ctrl+Shift+F to search.");
+    } else if (app.error_msg) |msg| {
+        paintMessage(rt, msg);
     } else {
-        paintMessage(rt, app.error_msg orelse "Drop a Markdown file or a folder here.\n\nRun  mdview.exe --register  to add mdview to Explorer's \"Open with\" menus.");
+        app.mru_ui.paintWelcome(rt, &app.res, app.client_w, app.client_h, chromeH(), &app.recent_folders, &app.recent_files);
     }
     if (tocW() > 0) paintSidebar(rt);
     if (app.doc != null) paintBanner(rt);
     paintFind(rt);
-    app.tb.paint(rt, &app.res, app.client_w, toolbarEnabled(), .init(.{ .toc = app.toc_open and tocW() > 0, .back = false, .forward = false }));
+    if (recentPopoverRect()) |pr| app.mru_ui.paintPopover(rt, &app.res, pr, &app.recent_folders, &app.recent_files);
+    app.tb.paint(rt, &app.res, app.client_w, toolbarEnabled(), .init(.{
+        .toc = app.toc_open and tocW() > 0,
+        .back = false,
+        .forward = false,
+        .recent = app.mru_ui.open,
+    }));
     paintPill(rt);
     const hr_end = rt.endDraw();
     paint_ms = msSince(t_paint);
@@ -1042,40 +1296,51 @@ fn sideH() f32 {
 
 fn tabAt(x: f32) ?Side {
     if (x < 0 or x >= tocm.width) return null;
-    return if (x < tocm.width / 2) .contents else .files;
+    const third = tocm.width / 3.0;
+    return if (x < third) .contents else if (x < 2.0 * third) .files else .search;
 }
 
 fn handCursor() bool {
+    if (app.mru_ui.open) return app.mru_ui.hover != null;
     const banner_hand = if (app.banner_hover) |h|
         (h == -1 and (app.warns.items.items.len > 1 or (app.warns.items.items.len == 1 and app.warns.items.items[0].block != null))) or
             (h >= 0 and @as(usize, @intCast(h)) < app.warns.items.items.len and app.warns.items.items[@intCast(h)].block != null)
     else
         false;
-    return banner_hand or app.hover_link != null or app.v.checkbox_hover != null or app.toc.hover != null or app.files.hover != null or app.side_hover != null;
+    const files_hand = if (app.files.hover) |fh| fh != .filter_input else false;
+    const search_hand = if (app.search.hover) |sh| sh != .input else false;
+    const welcome_hand = app.doc == null and !app.files.hasRoot() and app.error_msg == null and app.mru_ui.welcome_hover != null;
+    const find_hand = app.find_open and if (app.fb.hover) |b| findbar.FindBar.isEnabled(b, app.matches.items.len > 0) else false;
+    return banner_hand or find_hand or app.hover_link != null or app.v.checkbox_hover != null or app.toc.hover != null or files_hand or search_hand or app.side_hover != null or welcome_hand;
 }
 
 fn setSide(t: Side) void {
     if (app.side == t) return;
     app.side = t;
     saveSideSetting();
+    if (t == .search and app.files.hasRoot()) app.files.ensureIndex(false);
+    syncChildEdits();
     _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
 }
 
-/// Tabs ("Contents | Files") and the current tab's panel.
+/// Tabs ("Contents | Files | Search") and the current tab's panel.
 fn paintSidebar(rt: *d2d.HwndRenderTarget) void {
     const res = &app.res;
     const top = chromeH();
     const wd = tocm.width;
+    const tab_w = wd / 3.0;
     rt.fillRect(.{ .left = 0, .top = top, .right = wd, .bottom = top + tab_h }, res.brush(.table_head));
     rt.fillRect(.{ .left = wd - 1, .top = top, .right = wd, .bottom = top + tab_h }, res.brush(.rule));
     rt.fillRect(.{ .left = 0, .top = top + tab_h - 1, .right = wd - 1, .bottom = top + tab_h }, res.brush(.rule));
-    for ([_]Side{ .contents, .files }, [_]*?*d2d.TextLayout{ &app.tab_labels[0], &app.tab_labels[1] }) |t, lab| {
-        const x0: f32 = if (t == .contents) 0 else wd / 2;
+    const tabs = [_]Side{ .contents, .files, .search };
+    const names = [_][]const u16{ L("Contents"), L("Files"), L("Search") };
+    for (tabs, names, &app.tab_labels, 0..) |t, label, *lab, idx| {
+        const x0 = @as(f32, @floatFromInt(idx)) * tab_w;
         const active = app.side == t;
-        if (app.side_hover == t and !active) rt.fillRoundedRect(.{ .left = x0 + 4, .top = top + 4, .right = x0 + wd / 2 - 4, .bottom = top + tab_h - 5 }, 4, res.brush(.inline_bg));
-        if (active) rt.fillRect(.{ .left = x0 + 12, .top = top + tab_h - 3, .right = x0 + wd / 2 - 12, .bottom = top + tab_h - 1 }, res.brush(.link));
+        if (app.side_hover == t and !active) rt.fillRoundedRect(.{ .left = x0 + 4, .top = top + 4, .right = x0 + tab_w - 4, .bottom = top + tab_h - 5 }, 4, res.brush(.inline_bg));
+        if (active) rt.fillRect(.{ .left = x0 + 10, .top = top + tab_h - 3, .right = x0 + tab_w - 10, .bottom = top + tab_h - 1 }, res.brush(.link));
         if (lab.* == null) if (app.toc.fmt) |f| {
-            lab.* = res.dw.createTextLayout(if (t == .contents) L("Contents") else L("Files"), f, wd / 2);
+            lab.* = res.dw.createTextLayout(label, f, tab_w);
             if (lab.*) |l| l.setAlignment(d2d.TEXT_ALIGNMENT_CENTER);
         };
         if (lab.*) |l| rt.drawText(x0, top + (tab_h - l.metrics().height) / 2 - 1, l, res.brush(if (active) .text else .muted));
@@ -1090,14 +1355,22 @@ fn paintSidebar(rt: *d2d.HwndRenderTarget) void {
             rt.fillRect(.{ .left = 0, .top = sideTop(), .right = wd, .bottom = app.client_h }, res.brush(.table_head));
             rt.fillRect(.{ .left = wd - 1, .top = sideTop(), .right = wd, .bottom = app.client_h }, res.brush(.rule));
         },
-        .files => app.files.paint(rt, res, sideTop(), wd, sideH(), app.path[0..app.path_len]),
+        .files => app.files.paint(rt, res, sideTop(), wd, sideH(), app.path[0..app.path_len], isChildVisible(app.files_filter_edit)),
+        .search => app.search.paint(rt, res, sideTop(), wd, sideH(), isChildVisible(app.search_edit)),
     }
 }
 
-/// A click in the Files tab: up a folder, into one, or open a file.
+/// A click in the Files tab: up a folder, filter box, into a subfolder, or open a file.
 fn filesClick(h: filesm.Hit) void {
     switch (h) {
         .up => app.files.up(),
+        .filter_input => focusFilesFilter(false),
+        .filter_clear => {
+            if (app.files_filter_edit) |e| {
+                _ = w.SetWindowTextW(e, L(""));
+                _ = w.SetFocus(e);
+            }
+        },
         .entry => |i| if (app.files.isDir(i)) app.files.enter(i) else {
             var buf: [w.MAX_PATH_W]u16 = undefined;
             const path = app.files.pathOf(i, &buf) orelse return;
@@ -1105,10 +1378,38 @@ fn filesClick(h: filesm.Hit) void {
                 pushHistory();
                 _ = loadFile(path, false);
             }
+            if (app.hwnd) |hwnd| _ = w.SetFocus(hwnd);
+        },
+        .filter_entry => |i| {
+            const path = app.files.filterPathOf(i) orelse return;
+            app.files.filter_sel = i;
+            if (!std.mem.eql(u16, path, app.path[0..app.path_len])) {
+                pushHistory();
+                _ = loadFile(path, false);
+            }
+            if (app.hwnd) |hwnd| _ = w.SetFocus(hwnd);
         },
     }
     app.files.hover = null;
     _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+}
+
+fn searchClick(h: searchm.PanelHit) void {
+    switch (h) {
+        .input => focusSearchInput(false),
+        .clear => {
+            if (app.search_edit) |e| {
+                _ = w.SetWindowTextW(e, L(""));
+                _ = w.SetFocus(e);
+            }
+        },
+        .row => |row_idx| {
+            if (app.search.rows.items[row_idx] == .hit) app.search.selected = row_idx;
+            openSearchRow(row_idx);
+        },
+    }
+    app.search.hover = null;
+    if (app.hwnd) |hwnd| _ = w.InvalidateRect(hwnd, null, w.FALSE);
 }
 
 /// Opens a folder in the Files tab, and its README.md (or index.md) if it has one.
@@ -1118,6 +1419,14 @@ fn openFolder(path: []const u16) void {
     app.side = .files;
     app.toc_open = true;
     saveLastFolder(app.files.rootPath());
+    if (app.recent_folders.record(gpa, app.files.rootPath())) {
+        mrum.saveRegistry(gpa, settings_key, L("RecentFolders"), &app.recent_folders);
+    }
+    refreshMruExists();
+    app.search.cancelSearch();
+    app.search.clearResults();
+    if (app.files_filter_edit) |e| _ = w.SetWindowTextW(e, L(""));
+    app.files.setFilter(&.{});
     if (app.files.readme()) |i| {
         var buf: [w.MAX_PATH_W]u16 = undefined;
         if (app.files.pathOf(i, &buf)) |p| {
@@ -1126,6 +1435,7 @@ fn openFolder(path: []const u16) void {
         }
     }
     app.laid_w = -1;
+    syncChildEdits();
     updateTitle();
     if (app.hwnd) |h| _ = w.InvalidateRect(h, null, w.FALSE);
 }
@@ -1177,6 +1487,7 @@ fn onBannerClick(hit: i32) void {
             app.banner_open = !app.banner_open;
             app.banner_scroll = 0;
             app.banner_hover = null;
+            syncChildEdits();
             _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
         } else if (app.warns.items.items.len == 1) {
             if (app.warns.items.items[0].block) |b| jumpToBlock(b);
@@ -1187,6 +1498,7 @@ fn onBannerClick(hit: i32) void {
             if (app.warns.items.items[idx].block) |b| {
                 app.banner_open = false;
                 app.banner_hover = null;
+                syncChildEdits();
                 jumpToBlock(b);
                 _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
             }
@@ -1348,6 +1660,7 @@ fn relayout() void {
         if (anchored) |i| app.scroll = app.v.items[i].y - theme.margin / 2 - chromeH();
         app.anchor_len = 0;
     }
+    if (app.search_jump.active) applySearchJump(d);
     clampScroll();
     syncView();
     // If layout/realize discovered math warnings that changed banner height, reposition once.
@@ -1358,14 +1671,16 @@ fn relayout() void {
             app.scroll = app.v.items[pl.block].y - pl.off - chromeH();
         };
         if (anchored) |i| app.scroll = app.v.items[i].y - theme.margin / 2 - chromeH();
+        if (app.search_jump.active) applySearchJump(d);
         clampScroll();
         syncView();
     }
+    app.search_jump.active = false;
     app.layout_ms = msSince(t0);
     app.last_commit = qpc();
     if (anchored) |i| app.toc.pinBlock(@intCast(i), app.scroll);
     if (app.find_open) refreshMatches();
-    positionFind();
+    syncChildEdits();
     updateTitle();
 }
 
@@ -1530,6 +1845,12 @@ fn loadFile(path: []const u16, keep_scroll: bool) bool {
     app.file_size = if (stats) |st| st.size else src.len;
     app.file_utf16 = file_is_utf16;
     app.files.showFileFolder(app.path[0..app.path_len]);
+    if (!keep_scroll) {
+        if (app.recent_files.record(gpa, app.path[0..app.path_len])) {
+            mrum.saveRegistry(gpa, settings_key, L("RecentFiles"), &app.recent_files);
+        }
+        refreshMruExists();
+    }
     loadStylesheets(d);
     checkLinks(d);
     app.imgs.sync(d, resolveImage);
@@ -1541,6 +1862,7 @@ fn loadFile(path: []const u16, keep_scroll: bool) bool {
     setHoverLink(null);
     watchDirectory();
     if (app.hwnd) |h| {
+        syncChildEdits();
         updateTitle();
         _ = w.InvalidateRect(h, null, w.FALSE);
     }
@@ -1606,6 +1928,7 @@ fn loadStylesheets(d: *const dm.Doc) void {
     app.doc_style.load(sheets.items, missing.items, app.dark);
     app.res.setStyle(app.doc_style.computed);
     if (app.rt != null) app.res.setPalette(palette());
+    invalidateEditBrush();
     app.imgs.setThemeVars(app.dark, palette().get(.text), app.doc_style.computed.svg_vars);
 }
 
@@ -1713,7 +2036,7 @@ fn chromeH() f32 {
 }
 
 fn toolbarEnabled() toolbar.Enabled {
-    return .init(.{ .toc = true, .back = app.back.items.len > 0, .forward = app.forward.items.len > 0 });
+    return .init(.{ .toc = true, .back = app.back.items.len > 0, .forward = app.forward.items.len > 0, .recent = true });
 }
 
 // ---------------------------------------------------------------- table of contents
@@ -1744,6 +2067,7 @@ fn toggleToc() void {
     app.caret_x = null;
     saveTocSetting();
     app.laid_w = -1;
+    syncChildEdits();
     _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
 }
 
@@ -1778,7 +2102,11 @@ fn loadSideSetting() Side {
     var v: u32 = 0;
     var size: u32 = 4;
     if (w.RegGetValueW(w.HKEY_CURRENT_USER, settings_key, L("Sidebar"), w.RRF_RT_REG_DWORD, null, &v, &size) != 0) return .contents;
-    return if (v == 1) .files else .contents;
+    return switch (v) {
+        1 => .files,
+        2 => .search,
+        else => .contents,
+    };
 }
 
 fn saveSideSetting() void {
@@ -1827,6 +2155,7 @@ fn linkAtCursor(lp: w.LPARAM) ?u32 {
     const p = toDip(lp);
     const x = p.x - tocW();
     if (p.y < chromeH() or x < 0 or vbarHit(p.x, p.y) != .none) return null; // over chrome, TOC, or vertical scrollbar
+    if (app.find_open and findbar.FindBar.contains(findRect(), p.x, p.y)) return null;
     return app.v.linkAt(d, &app.imgs, x, p.y + app.scroll);
 }
 
@@ -2715,16 +3044,13 @@ fn copySelection() void {
     _ = w.CloseClipboard();
 }
 
-// ---------------------------------------------------------------- find box
+// ---------------------------------------------------------------- find, filter, search & MRU UI
 
-const find_w: f32 = 360;
-const find_h: f32 = 40;
+const EditKind = enum { find, files_filter, search };
 
 /// The find box: top-right of the document area, below the toolbar.
 fn findRect() d2d.RectF {
-    const right = app.client_w - 20;
-    const top = chromeH() + 10;
-    return .{ .left = right - find_w, .top = top, .right = right, .bottom = top + find_h };
+    return findbar.FindBar.barRect(app.client_w, chromeH());
 }
 
 fn colorRef(c: d2d.ColorF) u32 {
@@ -2734,28 +3060,148 @@ fn colorRef(c: d2d.ColorF) u32 {
     return r | (g << 8) | (b << 16);
 }
 
-fn openFind() void {
-    const hwnd = app.hwnd orelse return;
-    if (app.doc == null) return;
-    if (app.find_edit == null) {
-        const e = w.CreateWindowExW(0, L("EDIT"), L(""), w.WS_CHILD | w.ES_AUTOHSCROLL, 0, 0, 10, 10, hwnd, null, w.GetModuleHandleW(null), null) orelse return;
-        app.find_edit = e;
-        app.find_old_proc = w.SetWindowLongPtrW(e, w.GWLP_WNDPROC, @bitCast(@intFromPtr(&findEditProc)));
+fn invalidateEditBrush() void {
+    if (app.edit_brush) |br| _ = w.DeleteObject(br);
+    app.edit_brush = null;
+    inline for (.{ app.find_edit, app.files_filter_edit, app.search_edit }) |maybe_e| {
+        if (maybe_e) |e| _ = w.InvalidateRect(e, null, w.TRUE);
     }
-    app.find_open = true;
-    positionFind();
-    const e = app.find_edit.?;
+}
+
+fn editControlFor(lp: w.LPARAM) ?EditKind {
+    if (app.find_edit) |e| if (lp == @as(isize, @bitCast(@intFromPtr(e)))) return .find;
+    if (app.files_filter_edit) |e| if (lp == @as(isize, @bitCast(@intFromPtr(e)))) return .files_filter;
+    if (app.search_edit) |e| if (lp == @as(isize, @bitCast(@intFromPtr(e)))) return .search;
+    return null;
+}
+
+fn ensureEditControl(slot: *?w.HWND, old_proc: *isize, proc: w.WNDPROC) ?w.HWND {
+    if (slot.*) |e| return e;
+    const hwnd = app.hwnd orelse return null;
+    const e = w.CreateWindowExW(0, L("EDIT"), L(""), w.WS_CHILD | w.ES_AUTOHSCROLL, 0, 0, 10, 10, hwnd, null, w.GetModuleHandleW(null), null) orelse return null;
+    slot.* = e;
+    old_proc.* = w.SetWindowLongPtrW(e, w.GWLP_WNDPROC, @bitCast(@intFromPtr(proc)));
+    return e;
+}
+
+fn recentPopoverRect() ?d2d.RectF {
+    if (!app.mru_ui.open) return null;
+    const anchor = toolbar.Toolbar.rect(.recent).left;
+    return mrum.Ui.popoverRect(app.client_w, app.client_h, anchor, toolbar.height + 4, &app.recent_folders, &app.recent_files);
+}
+
+fn bannerDrawerRect() ?d2d.RectF {
+    const dh = bannerDrawerH();
+    if (dh <= 0) return null;
+    return .{ .left = 0, .top = chromeH(), .right = app.client_w, .bottom = chromeH() + dh };
+}
+
+fn rectsOverlap(a: d2d.RectF, b: d2d.RectF) bool {
+    return a.left < b.right and a.right > b.left and a.top < b.bottom and a.bottom > b.top;
+}
+
+fn occludedByOverlay(r: d2d.RectF) bool {
+    if (recentPopoverRect()) |pr| if (rectsOverlap(r, pr)) return true;
+    if (bannerDrawerRect()) |br| if (rectsOverlap(r, br)) return true;
+    return false;
+}
+
+fn wantFindEditRect() ?d2d.RectF {
+    if (!app.find_open) return null;
+    const r = findRect();
+    if (occludedByOverlay(r)) return null;
+    return findbar.FindBar.editRect(r);
+}
+
+fn wantFilesFilterEditRect() ?d2d.RectF {
+    if (tocW() <= 0 or app.side != .files) return null;
+    if (!app.files.filter_focused and app.files.filter_len == 0) return null;
+    const fb = filesm.Files.filterBoxRect(tocm.width);
+    const abs_box: d2d.RectF = .{ .left = fb.left, .top = sideTop() + fb.top, .right = fb.right, .bottom = sideTop() + fb.bottom };
+    if (occludedByOverlay(abs_box)) return null;
+    const right_edge = if (app.files.filter_len > 0) abs_box.right - 26 else abs_box.right - 6;
+    return .{ .left = abs_box.left + 24, .top = abs_box.top, .right = @max(abs_box.left + 40, right_edge), .bottom = abs_box.bottom };
+}
+
+fn wantSearchEditRect() ?d2d.RectF {
+    if (tocW() <= 0 or app.side != .search) return null;
+    if (!app.search.focused and app.search.query_len == 0) return null;
+    const ib = searchm.SearchPanel.inputBoxRect(tocm.width);
+    const abs_box: d2d.RectF = .{ .left = ib.left, .top = sideTop() + ib.top, .right = ib.right, .bottom = sideTop() + ib.bottom };
+    if (occludedByOverlay(abs_box)) return null;
+    const right_edge = if (app.search.query_len > 0) abs_box.right - 26 else abs_box.right - 6;
+    return .{ .left = abs_box.left + 24, .top = abs_box.top, .right = @max(abs_box.left + 40, right_edge), .bottom = abs_box.bottom };
+}
+
+fn isChildVisible(maybe_e: ?w.HWND) bool {
+    const e = maybe_e orelse return false;
+    if (app.files_filter_edit != null and e == app.files_filter_edit.?) return wantFilesFilterEditRect() != null;
+    if (app.search_edit != null and e == app.search_edit.?) return wantSearchEditRect() != null;
+    if (app.find_edit != null and e == app.find_edit.?) return wantFindEditRect() != null;
+    return false;
+}
+
+/// Synchronizes positions, DPI fonts, and visibility of all child EDIT controls.
+fn syncChildEdits() void {
+    const k = app.dpi / 96;
+    const px = struct {
+        fn f(v: f32) i32 {
+            return @intFromFloat(@round(v));
+        }
+    }.f;
+
+    const find_font_px = px(15 * k);
+    if (app.find_font) |old| _ = w.DeleteObject(old);
+    app.find_font = w.CreateFontW(-find_font_px, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, L("Segoe UI"));
+
+    const side_font_px = px(13.5 * k);
+    if (app.side_edit_font) |old| _ = w.DeleteObject(old);
+    app.side_edit_font = w.CreateFontW(-side_font_px, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, L("Segoe UI"));
+
+    syncOneEdit(app.find_edit, wantFindEditRect(), app.find_font, find_font_px + px(8 * k), px(6 * k));
+    syncOneEdit(app.files_filter_edit, wantFilesFilterEditRect(), app.side_edit_font, side_font_px + px(6 * k), px(2 * k));
+    syncOneEdit(app.search_edit, wantSearchEditRect(), app.side_edit_font, side_font_px + px(6 * k), px(2 * k));
+}
+
+fn syncOneEdit(maybe_e: ?w.HWND, rect_dip: ?d2d.RectF, font: ?w.HANDLE, h_px: i32, margin_px: i32) void {
+    const e = maybe_e orelse return;
+    const r = rect_dip orelse {
+        if (w.GetFocus() == e) _ = w.SetFocus(app.hwnd);
+        _ = w.ShowWindow(e, w.SW_HIDE);
+        return;
+    };
+    const k = app.dpi / 96;
+    const px = struct {
+        fn f(v: f32) i32 {
+            return @intFromFloat(@round(v));
+        }
+    }.f;
+    if (font) |fn_h| _ = w.SendMessageW(e, w.WM_SETFONT, @intFromPtr(fn_h), 1);
+    _ = w.SendMessageW(e, w.EM_SETMARGINS, w.EC_LEFTMARGIN | w.EC_RIGHTMARGIN, @as(isize, margin_px) | (@as(isize, margin_px) << 16));
+    const cy_px = px(((r.top + r.bottom) * 0.5) * k);
+    const w_px = @max(16, px((r.right - r.left) * k));
+    _ = w.SetWindowPos(e, null, px(r.left * k), cy_px - @divTrunc(h_px, 2), w_px, h_px, w.SWP_NOZORDER | w.SWP_NOACTIVATE);
     _ = w.ShowWindow(e, w.SW_SHOW);
+}
+
+fn openFind() void {
+    if (app.doc == null) return;
+    if (app.mru_ui.open) closeRecent();
+    const e = ensureEditControl(&app.find_edit, &app.find_old_proc, findEditProc) orelse return;
+    app.find_open = true;
+    syncChildEdits();
     _ = w.SetFocus(e);
     _ = w.SendMessageW(e, w.EM_SETSEL, 0, -1);
     if (app.find_len > 0) runFind();
-    _ = w.InvalidateRect(hwnd, null, w.FALSE);
+    _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
 }
 
 fn closeFind() void {
     if (!app.find_open) return;
     app.find_open = false;
-    if (app.find_edit) |e| _ = w.ShowWindow(e, w.SW_HIDE);
+    app.fb.hover = null;
+    app.fb.pressed = null;
+    syncChildEdits();
     // Leave the current match selected (Ctrl+C copies it).
     if (app.match_current) |i| if (i < app.matches.items.len) {
         const m = app.matches.items[i];
@@ -2772,51 +3218,436 @@ fn closeFind() void {
     _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
 }
 
-/// Places the EDIT control inside the find box (pixels) and sizes its font for the DPI.
-fn positionFind() void {
-    const e = app.find_edit orelse return;
-    if (!app.find_open) return;
-    const k = app.dpi / 96;
-    const r = findRect();
-    const px = struct {
-        fn f(v: f32) i32 {
-            return @intFromFloat(@round(v));
+fn openFilesFilter() void {
+    if (!app.files.hasRoot() and app.doc == null) return;
+    if (app.mru_ui.open) closeRecent();
+    if (!app.toc_open) {
+        app.toc_open = true;
+        saveTocSetting();
+        app.laid_w = -1;
+    }
+    if (app.side != .files) {
+        app.side = .files;
+        saveSideSetting();
+    }
+    app.files.ensureIndex(true);
+    focusFilesFilter(true);
+}
+
+fn focusFilesFilter(select_all: bool) void {
+    const e = ensureEditControl(&app.files_filter_edit, &app.files_filter_old_proc, filesFilterEditProc) orelse return;
+    app.files.filter_focused = true;
+    syncChildEdits();
+    _ = w.SetFocus(e);
+    if (select_all) _ = w.SendMessageW(e, w.EM_SETSEL, 0, -1);
+    _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+}
+
+fn onFilesFilterChange() void {
+    const e = app.files_filter_edit orelse return;
+    var buf: [256]u16 = undefined;
+    const n = w.GetWindowTextW(e, &buf, buf.len);
+    const len: usize = @intCast(@max(0, n));
+    app.files.setFilter(buf[0..len]);
+    syncChildEdits();
+    if (app.hwnd) |h| _ = w.InvalidateRect(h, null, w.FALSE);
+}
+
+fn activateFilesSelection() void {
+    if (app.files.filterActive()) {
+        const sel = app.files.filter_sel orelse return;
+        const path = app.files.filterPathOf(sel) orelse return;
+        if (!std.mem.eql(u16, path, app.path[0..app.path_len])) {
+            pushHistory();
+            _ = loadFile(path, false);
         }
-    }.f;
-    const font_px = px(15 * k);
-    if (app.find_font) |old| _ = w.DeleteObject(old);
-    app.find_font = w.CreateFontW(-font_px, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, L("Segoe UI"));
-    _ = w.SendMessageW(e, w.WM_SETFONT, @intFromPtr(app.find_font), 1);
-    _ = w.SendMessageW(e, w.EM_SETMARGINS, w.EC_LEFTMARGIN | w.EC_RIGHTMARGIN, @as(isize, px(6 * k)) | (@as(isize, px(6 * k)) << 16));
-    const h = font_px + px(8 * k);
-    _ = w.SetWindowPos(e, null, px((r.left + 10) * k), px((r.top + find_h / 2) * k) - @divTrunc(h, 2), px(220 * k), h, w.SWP_NOZORDER | w.SWP_NOACTIVATE);
+        if (app.hwnd) |h| _ = w.SetFocus(h);
+    } else if (app.files.key_sel) |sel| {
+        if (sel >= app.files.entries.items.len) return;
+        if (app.files.isDir(sel)) {
+            app.files.enter(sel);
+        } else {
+            var buf: [w.MAX_PATH_W]u16 = undefined;
+            const path = app.files.pathOf(sel, &buf) orelse return;
+            if (!std.mem.eql(u16, path, app.path[0..app.path_len])) {
+                pushHistory();
+                _ = loadFile(path, false);
+            }
+            if (app.hwnd) |h| _ = w.SetFocus(h);
+        }
+    }
+    if (app.hwnd) |h| _ = w.InvalidateRect(h, null, w.FALSE);
+}
+
+fn openFolderSearch() void {
+    if (!app.files.hasRoot() and app.doc == null) return;
+    if (app.mru_ui.open) closeRecent();
+    if (!app.toc_open) {
+        app.toc_open = true;
+        saveTocSetting();
+        app.laid_w = -1;
+    }
+    if (app.side != .search) {
+        app.side = .search;
+        saveSideSetting();
+    }
+    app.files.ensureIndex(true);
+    focusSearchInput(true);
+}
+
+fn focusSearchInput(pre_fill_from_selection: bool) void {
+    const e = ensureEditControl(&app.search_edit, &app.search_old_proc, searchEditProc) orelse return;
+    if (pre_fill_from_selection and w.GetFocus() != e) {
+        if (extractShortSingleLineSelection()) |sel_z| {
+            defer gpa.free(sel_z);
+            _ = w.SetWindowTextW(e, sel_z.ptr);
+        }
+    }
+    app.search.focused = true;
+    syncChildEdits();
+    _ = w.SetFocus(e);
+    if (pre_fill_from_selection) _ = w.SendMessageW(e, w.EM_SETSEL, 0, -1);
+    _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+}
+
+fn extractShortSingleLineSelection() ?[:0]u16 {
+    const d = app.doc orelse return null;
+    const a = @min(app.sel_a, app.sel_b);
+    const b = @max(app.sel_a, app.sel_b);
+    if (a == b or b - a > 200) return null;
+    var text: std.ArrayList(u16) = .empty;
+    defer text.deinit(gpa);
+    d.copyText(gpa, a, b, &text) catch return null;
+    const trimmed = std.mem.trim(u16, text.items, &.{ ' ', '\t' });
+    if (trimmed.len == 0 or trimmed.len > 120) return null;
+    if (std.mem.indexOfAny(u16, trimmed, &.{ '\r', '\n', 0x2028, '\t' }) != null) return null;
+    return gpa.dupeSentinel(u16, trimmed, 0) catch null;
+}
+
+fn onSearchQueryChange() void {
+    const e = app.search_edit orelse return;
+    var buf: [256]u16 = undefined;
+    const n = w.GetWindowTextW(e, &buf, buf.len);
+    const len: usize = @intCast(@max(0, n));
+    const take = @min(len, app.search.query.len);
+    @memcpy(app.search.query[0..take], buf[0..take]);
+    app.search.query_len = take;
+    triggerFolderSearch();
+    syncChildEdits();
+    if (app.hwnd) |h| _ = w.InvalidateRect(h, null, w.FALSE);
+}
+
+fn triggerFolderSearch() void {
+    const hwnd = app.hwnd orelse return;
+    if (!app.files.hasRoot()) {
+        app.search.cancelSearch();
+        app.search.clearResults();
+        return;
+    }
+    app.files.ensureIndex(false);
+    const targets = gpa.alloc(searchm.Target, app.files.index.items.len) catch return;
+    defer gpa.free(targets);
+    for (app.files.index.items, 0..) |idx_e, i| {
+        targets[i] = .{ .path = idx_e.path, .rel = idx_e.rel };
+    }
+    app.search.startSearch(hwnd, targets, app.search.query[0..app.search.query_len]);
+}
+
+fn activateSearchSelection() void {
+    const row_idx = app.search.selected orelse blk: {
+        for (app.search.rows.items, 0..) |r, idx| if (r == .hit) break :blk idx;
+        return;
+    };
+    openSearchRow(row_idx);
+}
+
+fn openSearchRow(row_idx: usize) void {
+    const tgt = app.search.targetForRow(row_idx) orelse return;
+    const before_len = @min(tgt.hl_start, app.search_jump.ctx_before.len);
+    const before_start = tgt.hl_start - before_len;
+    @memcpy(app.search_jump.ctx_before[0..before_len], tgt.snippet[before_start..][0..before_len]);
+    app.search_jump.ctx_before_len = before_len;
+
+    const after_start = @min(tgt.snippet.len, tgt.hl_start + tgt.hl_len);
+    const after_len = @min(tgt.snippet.len - after_start, app.search_jump.ctx_after.len);
+    @memcpy(app.search_jump.ctx_after[0..after_len], tgt.snippet[after_start..][0..after_len]);
+    app.search_jump.ctx_after_len = after_len;
+
+    const trimmed_q = std.mem.trim(u16, app.search.query[0..app.search.query_len], &.{ ' ', '\t', '\r', '\n' });
+    const q_len = @min(trimmed_q.len, app.search_jump.query.len);
+    @memcpy(app.search_jump.query[0..q_len], trimmed_q[0..q_len]);
+    app.search_jump.query_len = q_len;
+    app.search_jump.byte_offset = tgt.byte_offset;
+    app.search_jump.active = true;
+
+    const same_file = std.mem.eql(u16, tgt.path, app.path[0..app.path_len]);
+    if (same_file and app.doc != null) {
+        pushHistory();
+        if (app.laid_w != contentW()) {
+            relayout();
+        } else {
+            applySearchJump(app.doc.?);
+            app.search_jump.active = false;
+            clampScroll();
+            syncView();
+        }
+    } else {
+        pushHistory();
+        if (!loadFile(tgt.path, false)) {
+            app.search_jump.active = false;
+            return;
+        }
+    }
+    if (app.hwnd) |hwnd| {
+        _ = w.SetFocus(hwnd);
+        _ = w.InvalidateRect(hwnd, null, w.FALSE);
+    }
+}
+
+fn applySearchJump(d: *const dm.Doc) void {
+    const jmp = app.search_jump;
+    const res = d.resolveMatchAtSourceOffset(
+        gpa,
+        jmp.byte_offset,
+        jmp.query[0..jmp.query_len],
+        jmp.ctx_before[0..jmp.ctx_before_len],
+        jmp.ctx_after[0..jmp.ctx_after_len],
+    );
+    app.expand_hist.clear();
+    app.caret_x = null;
+    if (res.span) |m| {
+        app.sel_a = m.start;
+        app.sel_b = m.start + m.len;
+        if (app.caret_browsing) {
+            app.caret_pos = app.sel_b;
+            app.caret_active = true;
+        } else {
+            hideCaret();
+        }
+        app.v.ensurePos(&app.res, d, &app.imgs, m.start);
+        _ = app.v.revealX(d, m);
+        if (app.v.rangeTop(d, m)) |r| {
+            app.scroll = r.y - chromeH() - (app.client_h - chromeH()) / 3;
+        } else if (res.block) |bi| {
+            if (bi < app.v.items.len) app.scroll = app.v.items[bi].y - theme.margin / 2 - chromeH();
+        }
+    } else if (res.block) |bi| {
+        if (bi < app.v.items.len) app.scroll = app.v.items[bi].y - theme.margin / 2 - chromeH();
+        if (app.caret_browsing) {
+            if (d.blockStartPos(bi)) |p| {
+                app.caret_pos = p;
+                app.caret_active = true;
+                app.sel_a = p;
+                app.sel_b = p;
+            }
+        } else {
+            app.sel_a = 0;
+            app.sel_b = 0;
+            hideCaret();
+        }
+    }
+    if (res.block) |bi| app.toc.pinBlock(@intCast(bi), app.scroll);
+}
+
+fn refreshMruExists() void {
+    mrum.refreshExists(&app.recent_folders, true);
+    mrum.refreshExists(&app.recent_files, false);
+}
+
+fn toggleRecent() void {
+    if (app.mru_ui.open) {
+        closeRecent();
+    } else {
+        openRecent();
+    }
+}
+
+fn openRecent() void {
+    refreshMruExists();
+    app.mru_ui.open = true;
+    app.mru_ui.scroll = 0;
+    app.mru_ui.hover = null;
+    app.mru_ui.sel = null;
+    if (app.hwnd) |hwnd| _ = w.SetFocus(hwnd);
+    syncChildEdits();
+    if (app.hwnd) |hwnd| _ = w.InvalidateRect(hwnd, null, w.FALSE);
+}
+
+fn closeRecent() void {
+    if (!app.mru_ui.open) return;
+    app.mru_ui.open = false;
+    app.mru_ui.hover = null;
+    app.mru_ui.sel = null;
+    syncChildEdits();
+    if (app.hwnd) |hwnd| _ = w.InvalidateRect(hwnd, null, w.FALSE);
+}
+
+fn clearRecent() void {
+    app.recent_folders.clear(gpa);
+    app.recent_files.clear(gpa);
+    mrum.saveRegistry(gpa, settings_key, L("RecentFolders"), &app.recent_folders);
+    mrum.saveRegistry(gpa, settings_key, L("RecentFiles"), &app.recent_files);
+    app.mru_ui.sel = null;
+    app.mru_ui.hover = null;
+    app.mru_ui.welcome_sel = null;
+    app.mru_ui.welcome_hover = null;
+    app.mru_ui.scroll = 0;
+    if (app.hwnd) |hwnd| _ = w.InvalidateRect(hwnd, null, w.FALSE);
+}
+
+fn activateRecentItem(ref: mrum.ItemRef, from_welcome: bool) void {
+    const list = switch (ref.kind) {
+        .folder => &app.recent_folders,
+        .file => &app.recent_files,
+    };
+    if (ref.index >= list.items.items.len) return;
+    var path_buf: [w.MAX_PATH_W]u16 = undefined;
+    const raw_path = list.items.items[ref.index].path;
+    if (raw_path.len >= path_buf.len) return;
+    @memcpy(path_buf[0 .. raw_path.len + 1], raw_path[0 .. raw_path.len + 1]);
+    const path = path_buf[0..raw_path.len :0];
+    if (!from_welcome) closeRecent();
+
+    switch (ref.kind) {
+        .folder => {
+            if (!isFolder(path)) {
+                refreshMruExists();
+                showNotice("Folder no longer exists on disk");
+                if (app.hwnd) |h| _ = w.InvalidateRect(h, null, w.FALSE);
+                return;
+            }
+            openFolder(path);
+        },
+        .file => {
+            if (w.GetFileAttributesW(path) == w.INVALID_FILE_ATTRIBUTES) {
+                refreshMruExists();
+                showNotice("File no longer exists on disk");
+                if (app.hwnd) |h| _ = w.InvalidateRect(h, null, w.FALSE);
+                return;
+            }
+            if (!std.mem.eql(u16, path, app.path[0..app.path_len])) {
+                pushHistory();
+                _ = loadFile(path, false);
+            }
+        },
+    }
+    if (app.hwnd) |h| _ = w.SetFocus(h);
 }
 
 fn findEditProc(h: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi) w.LRESULT {
+    return sideOrFindEditProc(h, msg, wp, lp, .find, app.find_old_proc);
+}
+
+fn filesFilterEditProc(h: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi) w.LRESULT {
+    return sideOrFindEditProc(h, msg, wp, lp, .files_filter, app.files_filter_old_proc);
+}
+
+fn searchEditProc(h: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi) w.LRESULT {
+    return sideOrFindEditProc(h, msg, wp, lp, .search, app.search_old_proc);
+}
+
+fn sideOrFindEditProc(h: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM, kind: EditKind, old_proc: isize) w.LRESULT {
     switch (msg) {
-        w.WM_KEYDOWN => switch (wp) {
-            w.VK_RETURN, w.VK_F3 => {
-                findStep(if (w.GetKeyState(w.VK_SHIFT) < 0) -1 else 1);
+        w.WM_SYSKEYDOWN => {
+            if (wp == w.VK_LEFT) return navigate(.back);
+            if (wp == w.VK_RIGHT) return navigate(.forward);
+            if (wp == w.VK_UP and kind == .files_filter and app.files.hasRoot()) {
+                filesClick(.up);
                 return 0;
-            },
-            w.VK_ESCAPE => {
-                closeFind();
-                return 0;
-            },
-            w.VK_F4 => if (w.GetKeyState(w.VK_CONTROL) < 0 and w.GetKeyState(w.VK_MENU) >= 0) {
-                _ = w.DestroyWindow(app.hwnd.?);
-                return 0;
-            },
-            'A' => if (w.GetKeyState(w.VK_CONTROL) < 0) {
-                _ = w.SendMessageW(h, w.EM_SETSEL, 0, -1);
-                return 0;
-            },
-            else => {},
+            }
         },
-        w.WM_CHAR => if (wp == '\r' or wp == 0x1B or wp == 1 or wp == 0x17) return 0, // no beep for Enter/Esc/Ctrl+A/Ctrl+W
+        w.WM_KEYDOWN => {
+            const ctrl = w.GetKeyState(w.VK_CONTROL) < 0;
+            const shift = w.GetKeyState(w.VK_SHIFT) < 0;
+            const alt = w.GetKeyState(w.VK_MENU) < 0;
+            if (!alt and ctrl) {
+                switch (wp) {
+                    w.VK_F4 => {
+                        _ = w.DestroyWindow(app.hwnd.?);
+                        return 0;
+                    },
+                    'A' => {
+                        _ = w.SendMessageW(h, w.EM_SETSEL, 0, -1);
+                        return 0;
+                    },
+                    'B' => {
+                        toggleToc();
+                        return 0;
+                    },
+                    'F' => {
+                        if (shift) openFolderSearch() else openFind();
+                        return 0;
+                    },
+                    'P' => {
+                        openFilesFilter();
+                        return 0;
+                    },
+                    'R' => {
+                        toggleRecent();
+                        return 0;
+                    },
+                    else => {},
+                }
+            } else if (!ctrl and !alt) {
+                switch (kind) {
+                    .find => switch (wp) {
+                        w.VK_RETURN, w.VK_F3 => {
+                            findStep(if (shift) -1 else 1);
+                            return 0;
+                        },
+                        w.VK_ESCAPE => {
+                            closeFind();
+                            return 0;
+                        },
+                        else => {},
+                    },
+                    .files_filter => switch (wp) {
+                        w.VK_UP, w.VK_DOWN => {
+                            app.files.moveSelection(if (wp == w.VK_UP) -1 else 1, sideH());
+                            _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+                            return 0;
+                        },
+                        w.VK_RETURN => {
+                            activateFilesSelection();
+                            return 0;
+                        },
+                        w.VK_ESCAPE => {
+                            if (app.files.filter_len > 0) {
+                                _ = w.SetWindowTextW(h, L(""));
+                            } else {
+                                _ = w.SetFocus(app.hwnd);
+                            }
+                            return 0;
+                        },
+                        else => {},
+                    },
+                    .search => switch (wp) {
+                        w.VK_UP, w.VK_DOWN => {
+                            app.search.moveSelection(if (wp == w.VK_UP) -1 else 1, sideH());
+                            _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+                            return 0;
+                        },
+                        w.VK_RETURN => {
+                            activateSearchSelection();
+                            return 0;
+                        },
+                        w.VK_ESCAPE => {
+                            if (app.search.query_len > 0) {
+                                _ = w.SetWindowTextW(h, L(""));
+                            } else {
+                                _ = w.SetFocus(app.hwnd);
+                            }
+                            return 0;
+                        },
+                        else => {},
+                    },
+                }
+            }
+        },
+        w.WM_CHAR => if (wp == '\r' or wp == 0x1B or wp == 1 or wp == 2 or wp == 6 or wp == 16 or wp == 18 or wp == 0x17) return 0,
         else => {},
     }
-    return w.CallWindowProcW(app.find_old_proc, h, msg, wp, lp);
+    return w.CallWindowProcW(old_proc, h, msg, wp, lp);
 }
 
 /// New query typed: search, and jump to the first match at or after the top of the view.
@@ -2860,28 +3691,12 @@ fn scrollToMatch() void {
     app.v.ensurePos(&app.res, d, &app.imgs, app.matches.items[i].start);
     app.v.revealX(d, app.matches.items[i]);
     const r = app.v.rangeTop(d, app.matches.items[i]) orelse return;
-    const view_top = app.scroll + chromeH() + find_h + 20;
+    const view_top = app.scroll + chromeH() + findbar.height + 20;
     const view_bottom = app.scroll + app.client_h - 20;
     if (r.y < view_top or r.y + r.h > view_bottom) scrollTo(r.y - chromeH() - (app.client_h - chromeH()) / 3);
 }
 
 fn paintFind(rt: *d2d.HwndRenderTarget) void {
     if (!app.find_open) return;
-    const r = findRect();
-    rt.fillRoundedRect(r, 6, app.res.brush(.code_bg));
-    rt.drawRoundedRect(r, 6, app.res.brush(.rule), 1);
-    var buf: [64]u8 = undefined;
-    const s = if (app.find_len == 0)
-        "Enter / Shift+Enter"
-    else if (app.matches.items.len == 0)
-        "No results"
-    else
-        std.fmt.bufPrint(&buf, "{d} of {d}{s}", .{ (app.match_current orelse 0) + 1, app.matches.items.len, if (app.matches.items.len >= 10000) "+" else "" }) catch return;
-    var wbuf: [64]u16 = undefined;
-    for (s, 0..) |c, k| wbuf[k] = c;
-    const f = app.pill_fmt orelse return;
-    const lay = app.res.dw.createTextLayout(wbuf[0..s.len], f, find_w - 240) orelse return;
-    defer d2d.release(lay);
-    const m = lay.metrics();
-    rt.drawText(r.left + 240, r.top + (find_h - m.height) / 2, lay, app.res.brush(.muted));
+    app.fb.paint(rt, &app.res, app.pill_fmt, findRect(), app.find_len, app.matches.items.len, app.match_current);
 }

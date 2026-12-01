@@ -101,13 +101,51 @@ pub fn build(b: *std.Build) void {
     const style_tests = b.addTest(.{ .root_module = style_mod });
     test_step.dependOn(&b.addRunArtifact(style_tests).step);
 
-    // Path helpers in files.zig.
+    // Path and filter matching helpers in files.zig.
     const files_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/files.zig"),
         .target = target,
         .optimize = optimize,
     }) });
     test_step.dependOn(&b.addRunArtifact(files_tests).step);
+
+    // Full-text folder search and snippet engine tests in search.zig.
+    const search_mod = b.createModule(.{
+        .root_source_file = b.path("src/search.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    for ([_][]const u8{ "user32", "kernel32", "d2d1", "dwrite" }) |lib| search_mod.linkSystemLibrary(lib, .{});
+    const search_tests = b.addTest(.{ .root_module = search_mod });
+    test_step.dependOn(&b.addRunArtifact(search_tests).step);
+
+    // MRU deduplication, serialization, and path display tests in mru.zig.
+    const mru_mod = b.createModule(.{
+        .root_source_file = b.path("src/mru.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    for ([_][]const u8{ "user32", "kernel32", "advapi32", "d2d1", "dwrite" }) |lib| mru_mod.linkSystemLibrary(lib, .{});
+    const mru_tests = b.addTest(.{ .root_module = mru_mod });
+    test_step.dependOn(&b.addRunArtifact(mru_tests).step);
+
+    // Toolbar layout and hit-testing tests in toolbar.zig.
+    const tb_mod = b.createModule(.{
+        .root_source_file = b.path("src/toolbar.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const tb_tests = b.addTest(.{ .root_module = tb_mod });
+    test_step.dependOn(&b.addRunArtifact(tb_tests).step);
+
+    // Floating Find bar layout and icon button hit-testing tests in findbar.zig.
+    const fb_mod = b.createModule(.{
+        .root_source_file = b.path("src/findbar.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const fb_tests = b.addTest(.{ .root_module = fb_mod });
+    test_step.dependOn(&b.addRunArtifact(fb_tests).step);
 
     // Task checkbox single-byte persistence and undo history tests.
     const tasks_mod = b.createModule(.{
