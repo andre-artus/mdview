@@ -9,7 +9,7 @@ Design principles (source-first warnings, installed fonts, project styling): [do
 
 ```powershell
 zig build -Doptimize=ReleaseSmall      # zig-out\bin\mdview.exe
-zig build -j1 test                     # parser, image, math, style, warnings, path, scrollbar, task, and view tests
+zig build -j1 test                     # parser, image, math, style, warnings, path/filter, search, MRU, scrollbar, task, and view tests
 zig build run -- samples\sample.md
 .\scripts\update-release.ps1           # build into zig-out\test, update zig-out\release (even while it's open)
 ```
@@ -38,8 +38,11 @@ mdview.exe --help          # or -h, /?: this list (in the console it was started
 | Ctrl + wheel, Ctrl +/−/0 | Zoom |
 | Alt+← / Alt+→, Backspace, mouse back/forward | History |
 | F5 | Reload (also automatic when the file changes on disk) |
-| Ctrl+B, toolbar button | Sidebar: Contents or Files tab (remembered between runs) |
+| Ctrl+B, toolbar button | Sidebar: Contents, Files, or Search tab (remembered between runs) |
 | Alt+↑ | Files: up a folder |
+| Ctrl+P | Files: focus recursive type-to-filter box (`Up`/`Down`/`Enter`, `Esc` to clear) |
+| Ctrl+Shift+F | Search: full-text search across the opened folder (`Up`/`Down`/`Enter` to jump to match) |
+| Ctrl+R, toolbar button | Recent: toggle recent folders and files popover |
 | Click on text, drag, double-click (word), triple-click (paragraph), Shift+click | Place caret / select text |
 | F7 | Toggle persistent Caret Browsing |
 | ← → ↑ ↓, Ctrl+← / →, Home / End, Ctrl+Home / End (+ Shift) | Move caret / extend selection |
@@ -49,7 +52,7 @@ mdview.exe --help          # or -h, /?: this list (in the console it was started
 | Ctrl+A, Ctrl+C | Select all, copy (plain text; tables tab-separated, formulas as LaTeX) |
 | Ctrl+F, Enter / Shift+Enter, F3 / Shift+F3 | Find (all matches highlighted), next / previous |
 | Ctrl+1 / 2 / 3 | CommonMark / GFM / Obsidian (wiki links) |
-| Esc | Close find box, else warnings drawer, else clear selection, else dismiss caret, else close window |
+| Esc | Close recent popover, else find box, else warnings drawer, else clear selection, else dismiss caret, else close window |
 | Ctrl+F4, Alt+F4 | Close |
 
 Caret & selection: clicking directly on text places a temporary caret (dismissed on `Esc`, ~8 s idle, or when scrolled out of view with the mouse wheel); clicking a blank margin focuses the window without placing a caret. `F7` toggles persistent Caret Browsing starting from the first visible text block. `Ctrl+W` expands the selection structurally from the active selection, caret, or text under the mouse pointer, and `Ctrl+Shift+W` shrinks back along the exact expansion history.
@@ -91,10 +94,11 @@ thumb to page). Find scrolls a match into view sideways too.
 
 Folders: `mdview <folder>`, a dropped folder, or "Open in mdview" on a folder in Explorer opens it in the sidebar's
 Files tab, along with its `README.md` (or `index.md`) if it has one. The tab shows one folder at a time: an Up button
-and the path from the opened folder, then subfolders, then Markdown files, in Explorer's order (hidden and dot
-entries skipped), updating as files come and go. Going up past the opened folder opens its parent. A single file
-shows its own folder. Wiki links that aren't next to the document are found by name anywhere under the opened
-folder (like an Obsidian vault). Started without arguments, mdview reopens the last folder.
+and the path from the opened folder, a live recursive type-to-filter box (`Ctrl+P`), then subfolders, then Markdown files,
+in Explorer's order (hidden and dot entries skipped), updating as files come and go. Typing in the filter box searches all
+indexed Markdown files under the opened folder root with filename/path ranking and subfolder hints (`Up`/`Down`/`Enter` to open, `Esc` to clear). Going up past the opened folder opens its parent. A single file shows its own folder. Wiki links that aren't next to the document are found by name anywhere under the opened folder (like an Obsidian vault).
+
+Folder search & Recent items: the **Search** sidebar tab (`Ctrl+Shift+F`, pre-filled from a short single-line selection) runs an asynchronous, cancellable full-text search across all Markdown files under the opened folder, grouping matches by file with compact 1-line highlighted snippets; clicking a result (or `Up`/`Down` + `Enter`) opens the file and jumps directly to the matched occurrence. Recently opened folders and Markdown files (up to 12 each) are remembered in `HKCU\Software\mdview` and accessible anytime from the **Recent** toolbar button (`Ctrl+R`) or the welcome screen when `mdview` starts without an open file or folder. Started without arguments, mdview reopens the last folder if still present, or shows Recent Folders and Recent Files.
 
 Footnotes (parsed natively by `vellum`): references (`text[^1]`, `[^note]`, Pandoc's inline
 `^[text]`) become small superscript numbers, numbered in order of first use. Definitions (`[^note]: text`, with
@@ -121,8 +125,10 @@ also forwarded to SVG diagrams as host `var()` values.
 | `src/warnings.zig` | Deduplicated document warnings (UTF-8, Markdown, math, SVG, CSS) |
 | `src/callout.zig` | Callout boxes: colours (incl. xcolor expressions), drawing |
 | `src/toc.zig` | Contents tab: headings, current-section highlight |
-| `src/files.zig` | Files tab: folder listing, navigation, live updates; wiki-link index |
-| `src/toolbar.zig` | Back/forward toolbar drawn with Direct2D (Segoe MDL2 icons) |
+| `src/files.zig` | Files tab: folder listing, navigation, live updates, recursive type-to-filter; wiki-link index |
+| `src/search.zig` | Search tab: asynchronous full-text folder search, 1-line snippets, and match jumping |
+| `src/mru.zig` | Recent folders and files: MRU persistence in `HKCU`, Direct2D popover, and welcome list |
+| `src/toolbar.zig` | Back/forward/recent toolbar drawn with Direct2D (Segoe MDL2 icons) |
 | `src/scrollbar.zig` | Custom Direct2D vertical scrollbar (geometry, hit-testing, painting) |
 | `src/tasks.zig` | Safe single-byte task checkbox persistence and per-document undo/redo |
 | `src/theme.zig` | Colours (light/dark follows Windows) and typography |
@@ -145,8 +151,3 @@ also forwarded to SVG diagrams as host `var()` values.
 - The remaining startup time is mostly Windows itself (the process loader and `ShowWindow`, plus graphics
   driver initialization in GPU mode); the vertical scrollbar is drawn directly with Direct2D rather than
   relying on the themed Win32 system scrollbar (`WS_VSCROLL` / `Common-Controls` v6).
-
-## Next
-
-- [ ] Folder view extras: type-to-filter in the Files tab, full-text search across the folder, a most-recently-used
-  list of folders and files.

@@ -8,7 +8,7 @@ const dm = @import("doc.zig");
 const view = @import("view.zig");
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
-pub const width: f32 = 260;
+pub const width: f32 = 276;
 const pad_x: f32 = 12;
 const pad_top: f32 = 10;
 const entry_pad_y: f32 = 4;

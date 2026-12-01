@@ -61,10 +61,32 @@ pub const Block = struct {
     raw: RawKind = .none, // for .raw blocks
     callout: u16 = 0, // innermost callout box this block is in (index + 1), 0 = none
     cols: u16 = 0,
+    src_start: u32 = 0, // half-open UTF-8 byte range in source
+    src_end: u32 = 0,
 };
 
 pub const Align = enum(u8) { default, left, center, right };
-pub const Cell = struct { text: Span, runs: Span, row: u32, col: u32, header: bool, alignment: Align };
+pub const Cell = struct {
+    text: Span,
+    runs: Span,
+    row: u32,
+    col: u32,
+    header: bool,
+    alignment: Align,
+    src_start: u32 = 0,
+    src_end: u32 = 0,
+
+    fn extendSource(o: *Open, sp: vellum.SourceSpan) void {
+        if (sp.end == 0 and sp.start == 0) return;
+        if (o.src_start == 0 and o.src_end == 0) {
+            o.src_start = sp.start;
+            o.src_end = sp.end;
+        } else {
+            o.src_start = @min(o.src_start, sp.start);
+            o.src_end = @max(o.src_end, sp.end);
+        }
+    }
+};
 pub const LinkKind = enum {
     anchor, // #heading in this document
     markdown, // local Markdown file: opens in mdview
@@ -1010,6 +1032,145 @@ pub const Doc = struct {
         }
     }
 
+    pub const SourceJump = struct {
+        block: ?usize = null,
+        span: ?Span = null,
+    };
+
+    /// Finds the block whose source UTF-8 byte span contains `byte_offset` (or the nearest preceding block).
+    pub fn blockAtSourceOffset(self: *const Doc, byte_offset: u32) ?usize {
+        var best_before: ?usize = null;
+        for (self.blocks.items, 0..) |b, i| {
+            if (b.src_end > b.src_start) {
+                if (byte_offset >= b.src_start and byte_offset < b.src_end) return i;
+                if (b.src_start <= byte_offset) best_before = i;
+            }
+        }
+        if (best_before) |bi| return bi;
+        return if (self.blocks.items.len > 0) 0 else null;
+    }
+
+    /// Maps a raw UTF-8 file search match (`byte_offset`, `query`, surrounding snippet context)
+    /// to the exact parsed block and matching `doc.text` span.
+    pub fn resolveMatchAtSourceOffset(
+        self: *const Doc,
+        gpa: Allocator,
+        byte_offset: u32,
+        query: []const u16,
+        ctx_before: []const u16,
+        ctx_after: []const u16,
+    ) SourceJump {
+        const bi = self.blockAtSourceOffset(byte_offset);
+        if (query.len == 0) return .{ .block = bi };
+
+        var matches: std.ArrayList(Span) = .empty;
+        defer matches.deinit(gpa);
+        self.findAll(gpa, query, &matches) catch return .{ .block = bi };
+
+        const block_idx = bi orelse {
+            return .{ .block = null, .span = if (matches.items.len > 0) matches.items[0] else null };
+        };
+        const b = self.blocks.items[block_idx];
+        var range_lo: u32 = b.text.start;
+        var range_hi: u32 = b.text.start + b.text.len;
+        var src_lo: u32 = b.src_start;
+        var src_hi: u32 = b.src_end;
+
+        if (b.kind == .table) {
+            const cells = self.cellsOf(b.cells);
+            if (cells.len == 0) return .{ .block = block_idx };
+            range_lo = cells[0].text.start;
+            range_hi = cells[cells.len - 1].text.start + cells[cells.len - 1].text.len;
+            for (cells) |c| {
+                if (c.src_end > c.src_start and byte_offset >= c.src_start and byte_offset < c.src_end) {
+                    range_lo = c.text.start;
+                    range_hi = c.text.start + c.text.len;
+                    src_lo = c.src_start;
+                    src_hi = c.src_end;
+                    break;
+                }
+            }
+        }
+
+        var best: ?Span = null;
+        var best_score: i64 = std.math.minInt(i64);
+        const src_span: f64 = @floatFromInt(@max(@as(u32, 1), src_hi -| src_lo));
+        const src_rel: f64 = @as(f64, @floatFromInt(byte_offset -| src_lo)) / src_span;
+        const doc_span: f64 = @floatFromInt(@max(@as(u32, 1), range_hi -| range_lo));
+
+        for (matches.items) |m| {
+            if (m.start < range_lo or m.start + m.len > range_hi) continue;
+            const ctx_s = contextMatchScore(self.text.items, m, ctx_before, ctx_after);
+            const doc_rel: f64 = @as(f64, @floatFromInt(m.start -| range_lo)) / doc_span;
+            const dist_pen: i64 = @intFromFloat(@abs(doc_rel - src_rel) * 100.0);
+            const score = ctx_s * 1000 - dist_pen;
+            if (best == null or score > best_score) {
+                best = m;
+                best_score = score;
+            }
+        }
+        return .{ .block = block_idx, .span = best };
+    }
+
+    fn contextMatchScore(doc_text: []const u16, m: Span, ctx_before: []const u16, ctx_after: []const u16) i64 {
+        var score: i64 = 0;
+        var di: usize = m.start;
+        var ci: usize = ctx_before.len;
+        var steps: usize = 0;
+        while (di > 0 and ci > 0 and steps < 32) {
+            const cc = ctx_before[ci - 1];
+            if (isMarkdownSyntaxChar(cc)) {
+                ci -= 1;
+                continue;
+            }
+            const dc = doc_text[di - 1];
+            if (dc == 0) break;
+            if (fold(dc) == fold(cc)) {
+                score += 1;
+                di -= 1;
+                ci -= 1;
+                steps += 1;
+            } else if (dc == ' ' and (cc == '\t' or cc == '\n')) {
+                score += 1;
+                di -= 1;
+                ci -= 1;
+                steps += 1;
+            } else break;
+        }
+
+        di = m.start + m.len;
+        ci = 0;
+        steps = 0;
+        while (di < doc_text.len and ci < ctx_after.len and steps < 32) {
+            const cc = ctx_after[ci];
+            if (isMarkdownSyntaxChar(cc)) {
+                ci += 1;
+                continue;
+            }
+            const dc = doc_text[di];
+            if (dc == 0) break;
+            if (fold(dc) == fold(cc)) {
+                score += 1;
+                di += 1;
+                ci += 1;
+                steps += 1;
+            } else if (dc == ' ' and (cc == '\t' or cc == '\n')) {
+                score += 1;
+                di += 1;
+                ci += 1;
+                steps += 1;
+            } else break;
+        }
+        return score;
+    }
+
+    fn isMarkdownSyntaxChar(c: u16) bool {
+        return switch (c) {
+            '*', '_', '`', '~', '[', ']', '\\' => true,
+            else => false,
+        };
+    }
+
     fn findIn(self: *const Doc, gpa: Allocator, span: Span, query: []const u16, out: *std.ArrayList(Span)) !void {
         if (span.len < query.len) return;
         const t = self.text.items[span.start..][0..span.len];
@@ -1570,6 +1731,19 @@ const Open = struct {
     html: bool = false,
     img_start: u32 = 0,
     img_only: bool = true, // nothing but images (and whitespace) so far
+    src_start: u32 = 0,
+    src_end: u32 = 0,
+
+    fn extendSource(o: *Open, sp: vellum.SourceSpan) void {
+        if (sp.end == 0 and sp.start == 0) return;
+        if (o.src_start == 0 and o.src_end == 0) {
+            o.src_start = sp.start;
+            o.src_end = sp.end;
+        } else {
+            o.src_start = @min(o.src_start, sp.start);
+            o.src_end = @max(o.src_end, sp.end);
+        }
+    }
 };
 
 const Builder = struct {
@@ -1593,8 +1767,11 @@ const Builder = struct {
     cell_sep: u32 = 0,
     cell_text: u32 = 0,
     cell_align: Align = .default,
+    cell_src_start: u32 = 0,
+    cell_src_end: u32 = 0,
     table_cells: u32 = 0,
     table_cols: u16 = 0,
+    table_src_start: u32 = 0,
     row: u32 = 0,
     col: u32 = 0,
 
@@ -1673,7 +1850,7 @@ const Builder = struct {
 
     // --- vellum push-event callbacks
 
-    pub fn enterBlock(b: *Builder, block: vellum.Block, _: vellum.SourceSpan) !void {
+    pub fn enterBlock(b: *Builder, block: vellum.Block, span: vellum.SourceSpan) !void {
         switch (block) {
             .document, .table_head, .table_body, .front_matter => {},
             else => try b.closeImplicit(),
@@ -1743,10 +1920,10 @@ const Builder = struct {
                 }
             },
             .thematic_break => {
-                b.open = .{ .kind = .hr, .sep_pos = b.textLen(), .text_start = b.textLen(), .run_start = @intCast(b.doc.runs.items.len) };
+                b.open = .{ .kind = .hr, .sep_pos = b.textLen(), .text_start = b.textLen(), .run_start = @intCast(b.doc.runs.items.len), .src_start = span.start, .src_end = span.end };
                 try b.finish();
             },
-            .heading => |h| try b.begin(.heading, @intCast(@min(h.level, 6))),
+            .heading => |h| try b.begin(.heading, @intCast(@min(h.level, 6)), span),
             .code_block => |cb| {
                 const kind: Kind = if (std.ascii.eqlIgnoreCase(cb.lang, "math"))
                     .math
@@ -1754,30 +1931,31 @@ const Builder = struct {
                     .raw
                 else
                     .code;
-                try b.begin(kind, 0);
+                try b.begin(kind, 0, span);
             },
-            .math_block => try b.begin(.math, 0),
+            .math_block => try b.begin(.math, 0, span),
             .raw_latex => |rl| switch (rl.kind) {
                 .page_break => b.ignore_block = true,
-                .math_env => try b.begin(.math, 0),
+                .math_env => try b.begin(.math, 0, span),
                 .tikz => {
-                    try b.begin(.raw, 0);
+                    try b.begin(.raw, 0, span);
                     b.open.?.raw = .tikz;
                 },
                 .tcolorbox, .other => {
-                    try b.begin(.raw, 0);
+                    try b.begin(.raw, 0, span);
                     b.open.?.raw = .other;
                 },
             },
             .html_block => {
-                try b.begin(.paragraph, 0);
+                try b.begin(.paragraph, 0, span);
                 b.open.?.html = true;
                 b.in_tag = false;
             },
-            .paragraph => try b.begin(.paragraph, 0),
+            .paragraph => try b.begin(.paragraph, 0, span),
             .table => |t| {
                 b.table_cells = @intCast(b.doc.cells.items.len);
                 b.table_cols = @intCast(@min(t.alignments.len, 1024));
+                b.table_src_start = span.start;
                 b.row = 0;
             },
             .table_row => b.col = 0,
@@ -1787,6 +1965,8 @@ const Builder = struct {
                 b.in_cell = true;
                 b.cell_text = b.textLen();
                 b.run_floor = @intCast(b.doc.runs.items.len);
+                b.cell_src_start = span.start;
+                b.cell_src_end = span.end;
                 b.cell_align = switch (cell.alignment) {
                     .left => .left,
                     .center => .center,
@@ -1815,7 +1995,7 @@ const Builder = struct {
         }
     }
 
-    pub fn leaveBlock(b: *Builder, block: vellum.Block, _: vellum.SourceSpan) !void {
+    pub fn leaveBlock(b: *Builder, block: vellum.Block, span: vellum.SourceSpan) !void {
         switch (block) {
             .document, .front_matter, .thematic_break, .table_head, .table_body => {},
             .block_quote, .callout => {
@@ -1841,16 +2021,20 @@ const Builder = struct {
             .list_item => {
                 try b.closeImplicit();
                 if (b.pending != .none) { // empty item: still show its marker
-                    try b.begin(.paragraph, 0);
+                    try b.begin(.paragraph, 0, span);
                     try b.finish();
                 }
                 try b.popContainer(.list_item);
             },
-            .heading, .code_block, .math_block, .html_block, .paragraph => try b.finish(),
+            .heading, .code_block, .math_block, .html_block, .paragraph => {
+                if (b.open) |*o| o.extendSource(span);
+                try b.finish();
+            },
             .raw_latex => {
                 if (b.ignore_block) {
                     b.ignore_block = false;
                 } else {
+                    if (b.open) |*o| o.extendSource(span);
                     try b.finish();
                 }
             },
@@ -1863,6 +2047,8 @@ const Builder = struct {
                     .col = b.col,
                     .header = cell.header,
                     .alignment = b.cell_align,
+                    .src_start = b.cell_src_start,
+                    .src_end = @max(b.cell_src_end, span.end),
                 });
                 b.in_cell = false;
                 b.col += 1;
@@ -1873,6 +2059,8 @@ const Builder = struct {
                 var blk = b.newBlock(.table);
                 blk.cells = .{ .start = b.table_cells, .len = n };
                 blk.cols = b.table_cols;
+                blk.src_start = b.table_src_start;
+                blk.src_end = span.end;
                 try b.doc.blocks.append(b.gpa, blk);
             },
             .footnote_def => |fd| {
@@ -1893,7 +2081,7 @@ const Builder = struct {
                     last.text.len = b.textLen() - last.text.start;
                     last.runs.len = @as(u32, @intCast(b.doc.runs.items.len)) - last.runs.start;
                 } else {
-                    try b.begin(.paragraph, 0);
+                    try b.begin(.paragraph, 0, span);
                     try b.pushLink(target, false, false);
                     try b.appendUnits(&.{0x21A9});
                     b.popLink();
@@ -1924,7 +2112,7 @@ const Builder = struct {
         b.open = null;
     }
 
-    fn begin(b: *Builder, kind: Kind, level: u8) !void {
+    fn begin(b: *Builder, kind: Kind, level: u8, span: vellum.SourceSpan) !void {
         const sep = b.textLen();
         if (sep > 0) try b.doc.text.append(b.gpa, 0);
         b.open = .{
@@ -1934,6 +2122,8 @@ const Builder = struct {
             .text_start = b.textLen(),
             .run_start = @intCast(b.doc.runs.items.len),
             .img_start = @intCast(b.doc.images.items.len),
+            .src_start = span.start,
+            .src_end = span.end,
         };
         b.run_floor = b.open.?.run_start;
     }
@@ -2006,6 +2196,8 @@ const Builder = struct {
         if (images_only) blk.images = .{ .start = o.img_start, .len = nimg };
         blk.raw = o.raw;
         blk.level = o.level;
+        blk.src_start = o.src_start;
+        blk.src_end = o.src_end;
         blk.text = .{ .start = text_start, .len = end - text_start };
         blk.runs = .{ .start = o.run_start, .len = @as(u32, @intCast(b.doc.runs.items.len)) - o.run_start };
         try b.doc.blocks.append(b.gpa, blk);
@@ -2029,7 +2221,7 @@ const Builder = struct {
         b.link = if (b.nlink < b.link_stack.len) b.link_stack[b.nlink] else no_link;
     }
 
-    pub fn enterSpan(b: *Builder, span: vellum.Span, _: vellum.SourceSpan) !void {
+    pub fn enterSpan(b: *Builder, span: vellum.Span, src_span: vellum.SourceSpan) !void {
         if (b.ignore_block) return;
         switch (span) {
             .emphasis => b.italic += 1,
@@ -2042,7 +2234,7 @@ const Builder = struct {
                 // it shares a paragraph with text. Split the paragraph around it.
                 if (b.open) |o| if (o.kind == .paragraph and !o.html) {
                     try b.endParagraphPart();
-                    try b.begin(.math, 0);
+                    try b.begin(.math, 0, src_span);
                     b.split_display = true;
                 };
                 b.math += 1;
@@ -2052,7 +2244,7 @@ const Builder = struct {
             .wikilink => |wl| try b.pushLink(wl.target, true, false),
             .footnote_ref => |fr| {
                 if (b.open == null and !b.in_cell and !b.in_callout_title) {
-                    try b.begin(.paragraph, 0);
+                    try b.begin(.paragraph, 0, src_span);
                     b.open.?.implicit = true;
                 }
                 const slot = try b.ensureFootnote(fr.index, fr.label);
@@ -2067,7 +2259,7 @@ const Builder = struct {
             },
             .image => |im| {
                 if (b.open == null and !b.in_cell and !b.in_callout_title) {
-                    try b.begin(.paragraph, 0);
+                    try b.begin(.paragraph, 0, src_span);
                     b.open.?.implicit = true;
                 }
                 const outer = b.link;
@@ -2088,9 +2280,10 @@ const Builder = struct {
                 });
             },
         }
+        if (b.open) |*o| o.extendSource(src_span);
     }
 
-    pub fn leaveSpan(b: *Builder, span: vellum.Span, _: vellum.SourceSpan) !void {
+    pub fn leaveSpan(b: *Builder, span: vellum.Span, src_span: vellum.SourceSpan) !void {
         if (b.ignore_block) return;
         switch (span) {
             .emphasis => b.italic -|= 1,
@@ -2103,6 +2296,7 @@ const Builder = struct {
                 b.display -|= 1;
                 if (b.split_display) {
                     b.split_display = false;
+                    if (b.open) |*o| o.extendSource(src_span);
                     try b.finish();
                 }
             },
@@ -2138,11 +2332,21 @@ const Builder = struct {
 
     // --- text events
 
-    pub fn text(b: *Builder, kind: vellum.TextKind, s: []const u8, _: vellum.SourceSpan) !void {
+    pub fn text(b: *Builder, kind: vellum.TextKind, s: []const u8, span: vellum.SourceSpan) !void {
         if (b.ignore_block) return;
         if (b.open == null and !b.in_cell and !b.in_callout_title) {
-            try b.begin(.paragraph, 0);
+            try b.begin(.paragraph, 0, span);
             b.open.?.implicit = true;
+        }
+        if (b.open) |*o| o.extendSource(span);
+        if (b.in_cell and span.end > 0) {
+            if (b.cell_src_start == 0 and b.cell_src_end == 0) {
+                b.cell_src_start = span.start;
+                b.cell_src_end = span.end;
+            } else {
+                b.cell_src_start = @min(b.cell_src_start, span.start);
+                b.cell_src_end = @max(b.cell_src_end, span.end);
+            }
         }
         const in_code_block = if (b.open) |o| o.kind == .code or o.kind == .math or o.kind == .raw else false;
         switch (kind) {
@@ -3298,4 +3502,33 @@ test "task list markers store exact UTF-8 mark_offset and taskBlockAt resolves i
     try std.testing.expect(m5.checked);
     try std.testing.expectEqualStrings("[x]", src[m5.mark_offset - 1 .. m5.mark_offset + 2]);
     try std.testing.expectEqual(@as(?usize, 5), d.taskBlockAt(d.blocks.items[5].text.start));
+}
+
+test "resolveMatchAtSourceOffset jumps to the exact occurrence in repeated blocks" {
+    const gpa = std.testing.allocator;
+    const src =
+        "# Title\n\n" ++
+        "First **target** alpha.\n\n" ++
+        "Second paragraph with **target** beta and another target gamma.\n\n" ++
+        "| Col |\n|---|\n| cell target delta |\n";
+    const d = try parse(gpa, src, .github);
+    defer d.deinit();
+
+    const q = std.unicode.utf8ToUtf16LeStringLiteral("target");
+    const off_second_first = std.mem.indexOf(u8, src, "target** beta").?;
+    const off_second_second = std.mem.indexOf(u8, src, "target gamma").?;
+    const off_cell = std.mem.indexOf(u8, src, "target delta").?;
+
+    const j1 = d.resolveMatchAtSourceOffset(gpa, @intCast(off_second_first), q, std.unicode.utf8ToUtf16LeStringLiteral("paragraph with **"), std.unicode.utf8ToUtf16LeStringLiteral("** beta"));
+    try std.testing.expectEqual(@as(?usize, 2), j1.block);
+    const s1 = d.slice(j1.span.?);
+    try std.testing.expectEqual(@as(usize, 6), s1.len);
+
+    const j2 = d.resolveMatchAtSourceOffset(gpa, @intCast(off_second_second), q, std.unicode.utf8ToUtf16LeStringLiteral("and another "), std.unicode.utf8ToUtf16LeStringLiteral(" gamma."));
+    try std.testing.expectEqual(@as(?usize, 2), j2.block);
+    try std.testing.expect(j2.span.?.start > j1.span.?.start);
+
+    const j3 = d.resolveMatchAtSourceOffset(gpa, @intCast(off_cell), q, std.unicode.utf8ToUtf16LeStringLiteral("cell "), std.unicode.utf8ToUtf16LeStringLiteral(" delta"));
+    try std.testing.expectEqual(@as(?usize, 3), j3.block);
+    try std.testing.expect(j3.span.?.start > j2.span.?.start);
 }
