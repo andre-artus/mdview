@@ -41,7 +41,8 @@ A unified problem list for the open document below the toolbar:
 |---|---|---|
 | File isn't valid UTF-8 | Warning bar with first bad line; bad bytes shown as U+FFFD | ✓ the model |
 | Malformed Markdown extension (unclosed front matter or LaTeX env, undefined footnote ref) | Rendered as literal text + `vellum` diagnostic in warning bar with line/col | ✓ |
-| Broken link (missing local file, heading, or HTML anchor) | Red and underlined, disabled on click, reason in hover pill | ✓ visible (could also list in warnings) |
+| Broken link (missing local file, heading, `{#id}`, or HTML anchor) | Red and underlined, disabled on click, reason in hover pill | ✓ visible (could also list in warnings) |
+| Task-checkbox toggle on read-only or externally modified file | Refuses unsafe write (reloads on external edit) + warning bar notice | ✓ |
 | Missing or remote image | Alt text in a box | ✓ visible (could also list in warnings) |
 | Formula `qwire` can't typeset | Source shown in red + warning bar with cause & click-to-jump | ✓ |
 | Unsupported raw LaTeX environment, `tikzpicture` | Source shown / "not shown" placeholder | ✓ visible (could also add a warning) |
