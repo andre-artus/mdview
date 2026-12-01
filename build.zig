@@ -63,6 +63,8 @@ pub fn build(b: *std.Build) void {
     img_mod.addImport("qdiag", qwire.module("diag"));
     img_mod.addImport("qcss", qwire.module("css"));
     img_mod.addImport("qwin", qwire.module("win"));
+    img_mod.addAnonymousImport("sample_mdview.css", .{ .root_source_file = b.path("samples/project/mdview.css") });
+    img_mod.addAnonymousImport("sample_extra.css", .{ .root_source_file = b.path("samples/project/extra.css") });
     for ([_][]const u8{ "user32", "kernel32", "ole32", "d2d1", "dwrite" }) |lib| img_mod.linkSystemLibrary(lib, .{});
     const img_tests = b.addTest(.{ .root_module = img_mod });
     test_step.dependOn(&b.addRunArtifact(img_tests).step);
@@ -77,6 +79,8 @@ pub fn build(b: *std.Build) void {
     math_mod.addImport("qdraw", qwire.module("draw"));
     math_mod.addImport("qdiag", qwire.module("diag"));
     math_mod.addImport("qwin", qwire.module("win"));
+    math_mod.addAnonymousImport("sample_macros.tex", .{ .root_source_file = b.path("samples/project/macros.tex") });
+    math_mod.addAnonymousImport("sample_extra_macros.tex", .{ .root_source_file = b.path("samples/project/extra-macros.tex") });
     for ([_][]const u8{ "user32", "kernel32", "d2d1", "dwrite" }) |lib| math_mod.linkSystemLibrary(lib, .{});
     const math_tests = b.addTest(.{ .root_module = math_mod });
     test_step.dependOn(&b.addRunArtifact(math_tests).step);
@@ -99,6 +103,8 @@ pub fn build(b: *std.Build) void {
     });
     style_mod.addImport("qcss", qwire.module("css"));
     style_mod.addImport("qdiag", qwire.module("diag"));
+    style_mod.addAnonymousImport("sample_mdview.css", .{ .root_source_file = b.path("samples/project/mdview.css") });
+    style_mod.addAnonymousImport("sample_extra.css", .{ .root_source_file = b.path("samples/project/extra.css") });
     const style_tests = b.addTest(.{ .root_module = style_mod });
     test_step.dependOn(&b.addRunArtifact(style_tests).step);
 
@@ -176,6 +182,10 @@ pub fn build(b: *std.Build) void {
     });
     view_mod.addImport("vellum", vellum.module("vellum"));
     view_mod.addAnonymousImport("handbook.md", .{ .root_source_file = b.path("samples/handbook.md") });
+    view_mod.addAnonymousImport("sample_mdview.css", .{ .root_source_file = b.path("samples/project/mdview.css") });
+    view_mod.addAnonymousImport("sample_extra.css", .{ .root_source_file = b.path("samples/project/extra.css") });
+    view_mod.addAnonymousImport("sample_macros.tex", .{ .root_source_file = b.path("samples/project/macros.tex") });
+    view_mod.addAnonymousImport("sample_extra_macros.tex", .{ .root_source_file = b.path("samples/project/extra-macros.tex") });
     view_mod.addImport("qmath", qwire.module("math"));
     view_mod.addImport("qsvg", qwire.module("svg"));
     view_mod.addImport("qdraw", qwire.module("draw"));
@@ -194,6 +204,10 @@ pub fn build(b: *std.Build) void {
     });
     lb_mod.addImport("vellum", vellum.module("vellum"));
     lb_mod.addAnonymousImport("handbook.md", .{ .root_source_file = b.path("samples/handbook.md") });
+    lb_mod.addAnonymousImport("sample_mdview.css", .{ .root_source_file = b.path("samples/project/mdview.css") });
+    lb_mod.addAnonymousImport("sample_extra.css", .{ .root_source_file = b.path("samples/project/extra.css") });
+    lb_mod.addAnonymousImport("sample_macros.tex", .{ .root_source_file = b.path("samples/project/macros.tex") });
+    lb_mod.addAnonymousImport("sample_extra_macros.tex", .{ .root_source_file = b.path("samples/project/extra-macros.tex") });
     lb_mod.addImport("qmath", qwire.module("math"));
     lb_mod.addImport("qsvg", qwire.module("svg"));
     lb_mod.addImport("qdraw", qwire.module("draw"));

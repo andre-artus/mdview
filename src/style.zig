@@ -603,3 +603,32 @@ test "reports missing stylesheet and unsupported CSS property" {
     ds.collectWarnings(&wl);
     try std.testing.expect(wl.items.items.len >= 3);
 }
+
+test "samples/project/mdview.css and extra.css evaluate cleanly in light and dark mode" {
+    var ds: DocumentStyle = .init(std.testing.allocator);
+    defer ds.deinit();
+
+    const base_css = @embedFile("sample_mdview.css");
+    const extra_css = @embedFile("sample_extra.css");
+
+    ds.load(&.{.{ .name = "mdview.css", .bytes = base_css }}, &.{}, false);
+    try std.testing.expectEqual(@as(usize, 0), ds.diags.items.len);
+    try std.testing.expectEqualStrings("Cambria", ds.computed.body_fonts[0]);
+    try std.testing.expectEqualStrings("Cambria Math", ds.computed.math_font.?);
+    try std.testing.expectEqual(@as(f32, 780), ds.computed.max_width);
+    const blue_accent = ds.computed.palette.get(.link);
+    try std.testing.expect(blue_accent.b > blue_accent.r);
+
+    // Layering extra.css overrides --accent to purple with zero warnings.
+    ds.load(&.{
+        .{ .name = "mdview.css", .bytes = base_css },
+        .{ .name = "../extra.css", .bytes = extra_css },
+    }, &.{}, false);
+    try std.testing.expectEqual(@as(usize, 0), ds.diags.items.len);
+    const purple_accent = ds.computed.palette.get(.link);
+    try std.testing.expect(purple_accent.r > blue_accent.r);
+
+    ds.setDark(true);
+    try std.testing.expectEqual(@as(usize, 0), ds.diags.items.len);
+    try std.testing.expect(ds.computed.svg_vars.len >= 3);
+}

@@ -71,15 +71,16 @@ sync.
 ### Sources, lowest to highest precedence
 
 1. **Built-in theme** (light and dark, following Windows unless overridden with `--light`/`--dark`).
-2. **Project stylesheet:** nearest `mdview.css` walking up from the document's folder to the folder opened in
-   the Files tab.
+2. **Project files:** nearest `mdview.css` and `macros.tex` walking up from the document's folder to the folder
+   opened in the Files tab (both live-reloaded on change).
 3. **Document front matter** (Pandoc-compatible keys):
 
 ```yaml
 ---
 css: [../styles/textbook.css]   # one or more stylesheets, relative to the document
+macros: [../extra-macros.tex]   # one or more LaTeX macro files, relative to the document
 math-font: Latin Modern Math
-header-includes: |              # LaTeX macros for formulas
+header-includes: |              # LaTeX macros for formulas (overrides macros.tex)
   \newcommand{\R}{\mathbb{R}}
 ---
 ```

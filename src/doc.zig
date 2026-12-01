@@ -237,6 +237,7 @@ pub const Dialect = enum {
 pub const FrontMatter = struct {
     math_font: ?[]const u8 = null,
     css: []const []const u8 = &.{},
+    macros: []const []const u8 = &.{},
     header_includes: []const u8 = "",
 };
 
@@ -1622,9 +1623,34 @@ fn lineIndent(line: []const u8) usize {
     return n;
 }
 
+fn parseYamlStringList(a: Allocator, val: []const u8, lines: []const []const u8, i: *usize, out: *std.ArrayList([]const u8)) !void {
+    if (val.len >= 2 and val[0] == '[' and val[val.len - 1] == ']') {
+        var it = std.mem.splitScalar(u8, val[1 .. val.len - 1], ',');
+        while (it.next()) |item| {
+            const v = try unquoteYaml(a, item);
+            if (v.len > 0) try out.append(a, v);
+        }
+    } else if (val.len > 0) {
+        const v = try unquoteYaml(a, val);
+        if (v.len > 0) try out.append(a, v);
+    } else {
+        while (i.* < lines.len) : (i.* += 1) {
+            const sub = lines[i.*];
+            const st = std.mem.trim(u8, sub, " \t");
+            if (st.len == 0 or st[0] == '#') continue;
+            if (lineIndent(sub) == 0 and !std.mem.startsWith(u8, st, "- ")) break;
+            if (std.mem.startsWith(u8, st, "- ")) {
+                const v = try unquoteYaml(a, st[2..]);
+                if (v.len > 0) try out.append(a, v);
+            } else break;
+        }
+    }
+}
+
 fn parseYamlFrontMatter(a: Allocator, yaml: []const u8) !FrontMatter {
     var meta: FrontMatter = .{};
     var css_list: std.ArrayList([]const u8) = .empty;
+    var macros_list: std.ArrayList([]const u8) = .empty;
     var header_buf: std.ArrayList(u8) = .empty;
 
     var lines: std.ArrayList([]const u8) = .empty;
@@ -1655,27 +1681,9 @@ fn parseYamlFrontMatter(a: Allocator, yaml: []const u8) !FrontMatter {
             const v = try unquoteYaml(a, val);
             if (v.len > 0) meta.math_font = v;
         } else if (std.mem.eql(u8, key, "css")) {
-            if (val.len >= 2 and val[0] == '[' and val[val.len - 1] == ']') {
-                var it = std.mem.splitScalar(u8, val[1 .. val.len - 1], ',');
-                while (it.next()) |item| {
-                    const v = try unquoteYaml(a, item);
-                    if (v.len > 0) try css_list.append(a, v);
-                }
-            } else if (val.len > 0) {
-                const v = try unquoteYaml(a, val);
-                if (v.len > 0) try css_list.append(a, v);
-            } else {
-                while (i < lines.items.len) : (i += 1) {
-                    const sub = lines.items[i];
-                    const st = std.mem.trim(u8, sub, " \t");
-                    if (st.len == 0 or st[0] == '#') continue;
-                    if (lineIndent(sub) == 0 and !std.mem.startsWith(u8, st, "- ")) break;
-                    if (std.mem.startsWith(u8, st, "- ")) {
-                        const v = try unquoteYaml(a, st[2..]);
-                        if (v.len > 0) try css_list.append(a, v);
-                    } else break;
-                }
-            }
+            try parseYamlStringList(a, val, lines.items, &i, &css_list);
+        } else if (std.mem.eql(u8, key, "macros")) {
+            try parseYamlStringList(a, val, lines.items, &i, &macros_list);
         } else if (std.mem.eql(u8, key, "header-includes")) {
             const is_block = val.len > 0 and (val[0] == '|' or val[0] == '>');
             if (is_block) {
@@ -1721,6 +1729,7 @@ fn parseYamlFrontMatter(a: Allocator, yaml: []const u8) !FrontMatter {
     }
 
     if (css_list.items.len > 0) meta.css = try css_list.toOwnedSlice(a);
+    if (macros_list.items.len > 0) meta.macros = try macros_list.toOwnedSlice(a);
     if (header_buf.items.len > 0) meta.header_includes = try header_buf.toOwnedSlice(a);
     return meta;
 }
@@ -3242,12 +3251,13 @@ test "footnotes: labels outlive the source buffer" {
     try std.testing.expectEqualStrings("label", d.footnotes.items[0].label);
 }
 
-test "YAML front matter extracts math-font, css, and header-includes" {
+test "YAML front matter extracts math-font, css, macros, and header-includes" {
     const src =
         \\---
         \\title: Geometry Notes
         \\math-font: Latin Modern Math
         \\css: [../styles/textbook.css, "extra.css"]
+        \\macros: [../macros.tex, "chapter.tex"]
         \\header-includes: |
         \\  \newcommand{\R}{\mathbb{R}}
         \\  \DeclareMathOperator{\Tr}{Tr}
@@ -3262,6 +3272,9 @@ test "YAML front matter extracts math-font, css, and header-includes" {
     try std.testing.expectEqual(@as(usize, 2), d.meta.css.len);
     try std.testing.expectEqualStrings("../styles/textbook.css", d.meta.css[0]);
     try std.testing.expectEqualStrings("extra.css", d.meta.css[1]);
+    try std.testing.expectEqual(@as(usize, 2), d.meta.macros.len);
+    try std.testing.expectEqualStrings("../macros.tex", d.meta.macros[0]);
+    try std.testing.expectEqualStrings("chapter.tex", d.meta.macros[1]);
     try std.testing.expectEqualStrings("\\newcommand{\\R}{\\mathbb{R}}\n\\DeclareMathOperator{\\Tr}{Tr}", d.meta.header_includes);
     try std.testing.expectEqual(@as(usize, 2), d.blocks.items.len);
 
@@ -3270,6 +3283,7 @@ test "YAML front matter extracts math-font, css, and header-includes" {
         \\css:
         \\  - a.css
         \\  - 'b.css'
+        \\macros: local-macros.tex
         \\header-includes:
         \\  - '\newcommand{\N}{\mathbb{N}}'
         \\  - '\newcommand{\Z}{\mathbb{Z}}'
@@ -3281,6 +3295,8 @@ test "YAML front matter extracts math-font, css, and header-includes" {
     try std.testing.expectEqual(@as(usize, 2), d2.meta.css.len);
     try std.testing.expectEqualStrings("a.css", d2.meta.css[0]);
     try std.testing.expectEqualStrings("b.css", d2.meta.css[1]);
+    try std.testing.expectEqual(@as(usize, 1), d2.meta.macros.len);
+    try std.testing.expectEqualStrings("local-macros.tex", d2.meta.macros[0]);
     try std.testing.expectEqualStrings("\\newcommand{\\N}{\\mathbb{N}}\n\\newcommand{\\Z}{\\mathbb{Z}}", d2.meta.header_includes);
 }
 

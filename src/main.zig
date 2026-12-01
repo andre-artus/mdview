@@ -349,6 +349,7 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
         }
         if (files_slot != null and r == w.WAIT_OBJECT_0 + files_slot.?) {
             app.files.onChange();
+            if (stylesheetsChanged()) _ = w.SetTimer(hwnd, TIMER_RELOAD, 120, null);
             if (app.side == .search and app.search.query_len > 0) {
                 app.files.ensureIndex(false);
                 triggerFolderSearch();
@@ -1920,7 +1921,7 @@ fn loadFile(path: []const u16, keep_scroll: bool) bool {
     checkLinks(d);
     app.imgs.sync(d, resolveImage);
     if (keep_scroll) app.lb.syncDocument(d, &app.imgs, app.client_w, app.client_h) else app.lb.close();
-    math.setDocumentConfig(d.meta.math_font orelse app.doc_style.computed.math_font, d.meta.header_includes);
+    loadMathMacros(d);
     app.toc.build(gpa, d);
     if (!keep_scroll) app.toc.scroll = 0;
     if (!keep_scroll) app.scroll = 0;
@@ -1962,7 +1963,7 @@ fn loadStylesheets(d: *const dm.Doc) void {
     defer missing.deinit(gpa);
 
     // 1. Project stylesheet: nearest `mdview.css` from doc folder up to Files root.
-    if (findProjectCss()) |proj_path| {
+    if (findProjectFile(L("\\mdview.css"))) |proj_path| {
         defer gpa.free(proj_path);
         if (readFileUtf8(proj_path, null)) |bytes| {
             const mt = lastWriteTime(proj_path);
@@ -1998,7 +1999,71 @@ fn loadStylesheets(d: *const dm.Doc) void {
     app.imgs.setThemeVars(app.dark, palette().get(.text), app.doc_style.computed.svg_vars);
 }
 
-fn findProjectCss() ?[:0]u16 {
+/// Discovers the nearest `macros.tex` (walking up from the document's folder up to the
+/// opened project folder root, if any), plus any front-matter `macros:` files and
+/// `header-includes`, watching loaded files for live reload and configuring `qwire` math.
+fn loadMathMacros(d: *const dm.Doc) void {
+    var sources: std.ArrayList(math.MacroSource) = .empty;
+    var owned_bufs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned_bufs.items) |b| gpa.free(b);
+        owned_bufs.deinit(gpa);
+        sources.deinit(gpa);
+    }
+    var missing: std.ArrayList([]const u8) = .empty;
+    defer missing.deinit(gpa);
+
+    // 1. Project macros: nearest `macros.tex` from doc folder up to Files root.
+    if (findProjectFile(L("\\macros.tex"))) |proj_path| {
+        defer gpa.free(proj_path);
+        if (readFileUtf8(proj_path, null)) |bytes| {
+            const mt = lastWriteTime(proj_path);
+            if (gpa.dupeSentinel(u16, proj_path, 0)) |pdup| {
+                app.css_watch.append(gpa, .{ .path = pdup, .mtime = mt }) catch gpa.free(pdup);
+            } else |_| {}
+            owned_bufs.append(gpa, bytes) catch {
+                gpa.free(bytes);
+                return;
+            };
+            sources.append(gpa, .{ .name = "macros.tex", .bytes = bytes }) catch {};
+        }
+    }
+
+    // 2. Document front-matter `macros:` list (resolved relative to the document's folder).
+    for (d.meta.macros) |rel| {
+        var buf: [w.MAX_PATH_W]u16 = undefined;
+        const resolved = resolveImage(rel, &buf) orelse {
+            missing.append(gpa, rel) catch {};
+            continue;
+        };
+        const bytes = readFileUtf8(resolved, null) orelse {
+            missing.append(gpa, rel) catch {};
+            continue;
+        };
+        const mt = lastWriteTime(resolved);
+        if (gpa.dupeSentinel(u16, resolved, 0)) |pdup| {
+            app.css_watch.append(gpa, .{ .path = pdup, .mtime = mt }) catch gpa.free(pdup);
+        } else |_| {}
+        owned_bufs.append(gpa, bytes) catch {
+            gpa.free(bytes);
+            continue;
+        };
+        sources.append(gpa, .{ .name = rel, .bytes = bytes }) catch {};
+    }
+
+    // 3. Document front-matter `header-includes` (highest precedence).
+    if (d.meta.header_includes.len > 0) {
+        sources.append(gpa, .{ .name = "header-includes", .bytes = d.meta.header_includes }) catch {};
+    }
+
+    math.setDocumentConfig(
+        d.meta.math_font orelse app.doc_style.computed.math_font,
+        sources.items,
+        missing.items,
+    );
+}
+
+fn findProjectFile(suffix: []const u16) ?[:0]u16 {
     const doc_path = app.path[0..app.path_len];
     var dir_end = std.mem.lastIndexOfScalar(u16, doc_path, '\\') orelse return null;
     const stop_len: usize = if (app.files.hasRoot()) blk: {
@@ -2018,7 +2083,6 @@ fn findProjectCss() ?[:0]u16 {
         break :blk dir_end;
     } else dir_end;
 
-    const suffix = L("\\mdview.css");
     var cand: [w.MAX_PATH_W]u16 = undefined;
     while (true) {
         if (dir_end + suffix.len < cand.len) {

@@ -33,7 +33,14 @@ var font_pairs: [1]qmath.FontPair = undefined;
 var ctx: ?qmath.Context = null;
 var ctx_failed: bool = false;
 
+pub const MacroSource = struct {
+    /// Display name for diagnostics (e.g. "macros.tex", "../shared.tex", or "header-includes").
+    name: []const u8,
+    bytes: []const u8,
+};
+
 const DiagRecord = struct {
+    origin: []const u8 = "",
     kind: qdiag.Kind,
     location: qdiag.Location,
     message: []const u8,
@@ -141,14 +148,30 @@ pub fn endBuild() void {
     for (stale.items) |k| if (cache.fetchRemove(k)) |kv| kv.value.deinit();
 }
 
-/// Configures document-level math settings (from YAML front matter `math-font` and
-/// `header-includes`). Clears cached formulas only when the font or preamble changed.
-pub fn setDocumentConfig(font_name: ?[]const u8, preamble: []const u8) void {
+const LineOrigin = struct {
+    name: []const u8,
+    orig_line: u32,
+};
+
+/// Configures document-level math settings (from YAML front matter `math-font`, project
+/// `macros.tex`, front-matter `macros:` files, and `header-includes`, in ascending precedence).
+/// Clears cached formulas only when the font, macro sources, or missing files changed.
+pub fn setDocumentConfig(font_name: ?[]const u8, sources: []const MacroSource, missing_files: []const []const u8) void {
     const want_font = if (font_name) |f| (if (f.len > 0) f else "Cambria Math") else "Cambria Math";
     var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
     h.update(want_font);
     h.update(&.{0});
-    h.update(preamble);
+    for (sources) |s| {
+        h.update(s.name);
+        h.update(&.{1});
+        h.update(s.bytes);
+        h.update(&.{0});
+    }
+    h.update(&.{2});
+    for (missing_files) |m| {
+        h.update(m);
+        h.update(&.{0});
+    }
     const sig = h.final();
     if (sig == config_sig) return;
     config_sig = sig;
@@ -163,22 +186,88 @@ pub fn setDocumentConfig(font_name: ?[]const u8, preamble: []const u8) void {
     @memcpy(active_font_buf[0..n], want_font[0..n]);
     active_font = active_font_buf[0..n];
 
-    if (preamble.len == 0) return;
-    // Extract macro definition lines so Pandoc preamble boilerplate (\usepackage, \pagestyle,
-    // etc.) doesn't stop \newcommand / \DeclareMathOperator definitions from loading.
+    var out_diags: std.ArrayList(DiagRecord) = .empty;
+    for (missing_files) |path| {
+        const orig = gpa.dupe(u8, path) catch continue;
+        const msg = gpa.dupe(u8, "macros file not found") catch {
+            gpa.free(orig);
+            continue;
+        };
+        const fb = gpa.dupe(u8, "ignored") catch {
+            gpa.free(orig);
+            gpa.free(msg);
+            continue;
+        };
+        out_diags.append(gpa, .{
+            .origin = orig,
+            .kind = .reference,
+            .location = .unknown,
+            .message = msg,
+            .fallback = fb,
+        }) catch {
+            gpa.free(orig);
+            gpa.free(msg);
+            gpa.free(fb);
+        };
+    }
+
+    // Extract macro definitions from each source in precedence order so Pandoc preamble
+    // boilerplate (\usepackage, \pagestyle, etc.) doesn't stop \newcommand / \DeclareMathOperator
+    // definitions from loading, while preserving original filenames & line numbers for diagnostics.
     var filtered: std.ArrayList(u8) = .empty;
     defer filtered.deinit(gpa);
-    extractMacroLines(preamble, &filtered);
-    if (filtered.items.len == 0) return;
-
-    var diags: qdiag.Diagnostics = .init(gpa);
-    defer diags.deinit();
-    if (qmath.Macros.parse(gpa, filtered.items, &diags)) |m| {
-        active_macros = m;
-    } else |err| {
-        if (diags.count() == 0) diags.add(.syntax, .unknown, "failed to parse math macros ({s})", .{@errorName(err)});
+    var line_map: std.ArrayList(LineOrigin) = .empty;
+    defer line_map.deinit(gpa);
+    for (sources) |s| {
+        if (s.bytes.len == 0) continue;
+        extractMacroLines(s.name, s.bytes, &filtered, &line_map);
     }
-    preamble_diags = copyDiags(&diags);
+
+    if (filtered.items.len > 0) {
+        var diags: qdiag.Diagnostics = .init(gpa);
+        defer diags.deinit();
+        if (qmath.Macros.parse(gpa, filtered.items, &diags)) |m| {
+            active_macros = m;
+        } else |err| {
+            if (diags.count() == 0) diags.add(.syntax, .unknown, "failed to parse math macros ({s})", .{@errorName(err)});
+        }
+        for (diags.items.items) |d| {
+            var loc = d.location;
+            var src_name: []const u8 = if (sources.len > 0) sources[0].name else "header-includes";
+            if (loc.line > 0 and loc.line <= line_map.items.len) {
+                const mapped = line_map.items[loc.line - 1];
+                src_name = mapped.name;
+                loc.line = mapped.orig_line;
+            }
+            const orig = gpa.dupe(u8, src_name) catch continue;
+            const msg = gpa.dupe(u8, d.message) catch {
+                gpa.free(orig);
+                continue;
+            };
+            const fb = if (d.fallback.len > 0) (gpa.dupe(u8, d.fallback) catch &.{}) else &.{};
+            out_diags.append(gpa, .{
+                .origin = orig,
+                .kind = d.kind,
+                .location = loc,
+                .message = msg,
+                .fallback = fb,
+            }) catch {
+                gpa.free(orig);
+                gpa.free(msg);
+                if (fb.len > 0) gpa.free(fb);
+            };
+        }
+    }
+
+    preamble_diags = out_diags.toOwnedSlice(gpa) catch blk: {
+        for (out_diags.items) |d| {
+            if (d.origin.len > 0) gpa.free(d.origin);
+            gpa.free(d.message);
+            if (d.fallback.len > 0) gpa.free(d.fallback);
+        }
+        out_diags.deinit(gpa);
+        break :blk &.{};
+    };
 }
 
 fn clearCache() void {
@@ -187,14 +276,45 @@ fn clearCache() void {
     cache.clearRetainingCapacity();
 }
 
+/// Net unescaped `{` minus `}` change on one LaTeX line (stopping at an unescaped `%` comment).
+fn lineBraceDelta(line: []const u8) i32 {
+    var delta: i32 = 0;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        if (line[i] == '\\') {
+            i += 1;
+            continue;
+        }
+        if (line[i] == '%') break;
+        if (line[i] == '{') delta += 1 else if (line[i] == '}') delta -= 1;
+    }
+    return delta;
+}
+
 /// Copies macro-definition chunks from a LaTeX preamble (skipping `%` comments and
-/// non-math document commands such as `\usepackage` or `\setmainfont`).
-fn extractMacroLines(preamble: []const u8, out: *std.ArrayList(u8)) void {
+/// non-math document commands such as `\usepackage` or `\setmainfont`), supporting
+/// multi-line balanced-brace definitions and recording original line numbers.
+fn extractMacroLines(source_name: []const u8, preamble: []const u8, out: *std.ArrayList(u8), line_map: *std.ArrayList(LineOrigin)) void {
     var pos: usize = 0;
+    var src_line: u32 = 0;
+    var in_def = false;
+    var brace_depth: i32 = 0;
     while (pos < preamble.len) {
+        src_line += 1;
         const nl = std.mem.indexOfScalarPos(u8, preamble, pos, '\n') orelse preamble.len;
         const line = std.mem.trim(u8, preamble[pos..nl], " \t\r");
         pos = @min(nl + 1, preamble.len);
+        if (in_def) {
+            out.appendSlice(gpa, line) catch return;
+            out.append(gpa, '\n') catch return;
+            line_map.append(gpa, .{ .name = source_name, .orig_line = src_line }) catch return;
+            brace_depth += lineBraceDelta(line);
+            if (brace_depth <= 0) {
+                in_def = false;
+                brace_depth = 0;
+            }
+            continue;
+        }
         if (line.len == 0 or line[0] == '%') continue;
         if (line[0] == '\\') {
             var end: usize = 1;
@@ -203,6 +323,12 @@ fn extractMacroLines(preamble: []const u8, out: *std.ArrayList(u8)) void {
             if (qmath.macros.isDefinitionCmd(cmd)) {
                 out.appendSlice(gpa, line) catch return;
                 out.append(gpa, '\n') catch return;
+                line_map.append(gpa, .{ .name = source_name, .orig_line = src_line }) catch return;
+                const d = lineBraceDelta(line);
+                if (d > 0) {
+                    in_def = true;
+                    brace_depth = d;
+                }
             }
         }
     }
@@ -214,7 +340,7 @@ pub fn collectWarnings(out: *warnings.List) void {
         out.add(.{
             .source = .math,
             .kind = d.kind,
-            .origin = "header-includes",
+            .origin = if (d.origin.len > 0) d.origin else "header-includes",
             .location = d.location,
             .message = d.message,
             .fallback = d.fallback,
@@ -303,6 +429,7 @@ fn copyDiags(diags: *const qdiag.Diagnostics) []DiagRecord {
 
 fn freeDiags(diags: []DiagRecord) void {
     for (diags) |d| {
+        if (d.origin.len > 0) gpa.free(d.origin);
         gpa.free(d.message);
         if (d.fallback.len > 0) gpa.free(d.fallback);
     }
@@ -575,24 +702,60 @@ test "qwire math typesets, collects diagnostics, recolours default fg, and draws
     }
     try std.testing.expect(saw_red and saw_fg);
 
-    // Document config: header-includes macros + missing math-font diagnostic fallback.
+    // Document config: layered macros.tex + header-includes + missing file + missing math-font fallback.
     setDocumentConfig(
         "NonExistent Math Font",
-        "\\usepackage{amsmath}\n\\newcommand{\\R}{\\mathbb{R}}\n\\DeclareMathOperator{\\Tr}{Tr}",
+        &.{
+            .{
+                .name = "macros.tex",
+                .bytes = "% Project macros\n\\usepackage{amsmath}\n\\newcommand{\\R}{\\mathbb{R}}\n\\newcommand{\\ip}[2]{\n  \\langle #1, #2 \\rangle\n}\n\\DeclareMathOperator{\\Tr}{Tr}",
+            },
+            .{
+                .name = "header-includes",
+                .bytes = "\\renewcommand{\\R}{\\mathbf{R}}\n\\newcommand{\\norm}[1]{\\left\\|#1\\right\\|}",
+            },
+        },
+        &.{"missing-macros.tex"},
     );
     beginBuild();
     setBlock(20);
-    const f_macro = get(w.L("\\Tr(A) \\in \\R^n"), 17.6, false) orelse return error.TestUnexpectedResult;
+    const f_macro = get(w.L("\\Tr(A) + \\ip{u}{v} + \\norm{x} \\in \\R^n"), 17.6, false) orelse return error.TestUnexpectedResult;
     try std.testing.expect(f_macro.width > 10);
     setBlock(null);
     wlist.clear();
     collectWarnings(&wlist);
     var saw_missing_font = false;
-    for (wlist.items.items) |it| if (it.kind == .missing_font) {
-        saw_missing_font = true;
-    };
+    var saw_missing_macros = false;
+    for (wlist.items.items) |it| {
+        if (it.kind == .missing_font) saw_missing_font = true;
+        if (it.kind == .reference and std.mem.eql(u8, it.origin, "missing-macros.tex")) saw_missing_macros = true;
+    }
     try std.testing.expect(saw_missing_font);
-    setDocumentConfig(null, "");
+    try std.testing.expect(saw_missing_macros);
+
+    // Sample project macros.tex + extra-macros.tex + header-includes override parse with zero warnings.
+    setDocumentConfig(
+        null,
+        &.{
+            .{ .name = "macros.tex", .bytes = @embedFile("sample_macros.tex") },
+            .{ .name = "../extra-macros.tex", .bytes = @embedFile("sample_extra_macros.tex") },
+            .{ .name = "header-includes", .bytes = "\\renewcommand{\\vecb}[1]{\\vec{#1}}\n\\newcommand{\\F}{\\mathbb{F}}" },
+        },
+        &.{},
+    );
+    beginBuild();
+    setBlock(25);
+    const f_sample = get(
+        w.L("\\proj_{\\vecb{v}}(\\vecb{u}) = \\frac{\\ip{\\vecb{u}}{\\vecb{v}}}{\\norm{\\vecb{v}}^2}\\vecb{v} + \\dv[2]{f}{x} + \\pdv{u}{t} + \\Tr(\\diag(\\lambda_1)) \\in \\Mat{n}{n} \\subset \\F"),
+        17.6,
+        true,
+    ) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(f_sample.width > 50);
+    setBlock(null);
+    wlist.clear();
+    collectWarnings(&wlist);
+    try std.testing.expectEqual(@as(usize, 0), wlist.items.items.len);
+    setDocumentConfig(null, &.{}, &.{});
 
     beginBuild();
     endBuild();
