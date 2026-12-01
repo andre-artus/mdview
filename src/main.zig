@@ -26,7 +26,7 @@ const TIMER_VSCROLL = 4; // repeating page scroll while holding scrollbar track
 const TIMER_CARET_IDLE = 5; // auto-dismisses click-placed caret after ~8s idle
 const caret_idle_ms: u32 = 8000;
 
-const HistoryEntry = struct { path: []u16, scroll: f32 };
+const HistoryEntry = struct { path: []u16, scroll: f32, place: ?view.Place = null };
 const WatchedSheet = struct { path: [:0]u16, mtime: u64 };
 
 const App = struct {
@@ -1354,6 +1354,10 @@ fn relayout() void {
     if (app.banner_h != h_before) {
         app.v.build(&app.res, d, &app.imgs, contentW(), chromeH());
         app.laid_w = contentW();
+        if (place) |pl| if (pl.block < app.v.items.len) {
+            app.scroll = app.v.items[pl.block].y - pl.off - chromeH();
+        };
+        if (anchored) |i| app.scroll = app.v.items[i].y - theme.margin / 2 - chromeH();
         clampScroll();
         syncView();
     }
@@ -2087,10 +2091,15 @@ fn shellOpen(target: [:0]const u16) void {
     _ = w.ShellExecuteW(app.hwnd, L("open"), target, null, null, w.SW_SHOWNORMAL);
 }
 
+fn currentPlace() ?view.Place {
+    if (app.laid_w == contentW()) return app.v.placeAt(app.scroll + chromeH());
+    return app.keep_place;
+}
+
 fn pushHistory() void {
     if (app.path_len == 0) return;
     const p = gpa.dupe(u16, app.path[0..app.path_len]) catch return;
-    app.back.append(gpa, .{ .path = p, .scroll = app.scroll }) catch return gpa.free(p);
+    app.back.append(gpa, .{ .path = p, .scroll = app.scroll, .place = currentPlace() }) catch return gpa.free(p);
     for (app.forward.items) |e| gpa.free(e.path);
     app.forward.clearRetainingCapacity();
 }
@@ -2102,13 +2111,29 @@ fn navigate(dir: enum { back, forward }) w.LRESULT {
     defer gpa.free(e.path);
     if (app.path_len > 0) {
         if (gpa.dupe(u16, app.path[0..app.path_len])) |p| {
-            to.append(gpa, .{ .path = p, .scroll = app.scroll }) catch gpa.free(p);
+            to.append(gpa, .{ .path = p, .scroll = app.scroll, .place = currentPlace() }) catch gpa.free(p);
         } else |_| {}
     }
+    app.anchor_len = 0;
     const same = std.mem.eql(u16, e.path, app.path[0..app.path_len]);
-    if (same or loadFile(e.path, true)) {
+    if (same) {
+        if (app.laid_w == contentW()) {
+            app.scroll = if (e.place) |pl|
+                (if (pl.block < app.v.items.len) app.v.items[pl.block].y - pl.off - chromeH() else e.scroll)
+            else
+                e.scroll;
+            clampScroll();
+            syncView();
+        } else {
+            app.keep_place = e.place;
+            app.scroll = e.scroll;
+        }
+        _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+    } else if (loadFile(e.path, false)) {
+        // Restore after relayout() builds the loaded document's view; clamping before
+        // relayout() would zero app.scroll against the empty view height.
+        app.keep_place = e.place;
         app.scroll = e.scroll;
-        clampScroll();
         _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
     }
     return 0;
