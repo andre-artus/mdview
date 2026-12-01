@@ -205,8 +205,16 @@ pub const Dialect = enum {
     pub fn extensions(d: Dialect) vellum.Extensions {
         return switch (d) {
             .commonmark => .commonmark,
-            .github => .github_mdview,
-            .obsidian => .obsidian,
+            .github => blk: {
+                var ext = vellum.Extensions.github_mdview;
+                ext.anchor_attributes = true;
+                break :blk ext;
+            },
+            .obsidian => blk: {
+                var ext = vellum.Extensions.obsidian;
+                ext.anchor_attributes = true;
+                break :blk ext;
+            },
         };
     }
     pub fn name(d: Dialect) []const u8 {
@@ -1923,7 +1931,10 @@ const Builder = struct {
                 b.open = .{ .kind = .hr, .sep_pos = b.textLen(), .text_start = b.textLen(), .run_start = @intCast(b.doc.runs.items.len), .src_start = span.start, .src_end = span.end };
                 try b.finish();
             },
-            .heading => |h| try b.begin(.heading, @intCast(@min(h.level, 6)), span),
+            .heading => |h| {
+                try b.begin(.heading, @intCast(@min(h.level, 6)), span);
+                if (h.id.len > 0) try b.registerAnchor(h.id, @intCast(b.doc.blocks.items.len));
+            },
             .code_block => |cb| {
                 const kind: Kind = if (std.ascii.eqlIgnoreCase(cb.lang, "math"))
                     .math
@@ -1992,12 +2003,19 @@ const Builder = struct {
                 b.pending = .{ .number = fd.index };
                 b.item_start = true;
             },
+            .anchor => |an| {
+                const target_idx: u32 = if (an.attach_prev and b.doc.blocks.items.len > 0)
+                    @intCast(b.doc.blocks.items.len - 1)
+                else
+                    @intCast(b.doc.blocks.items.len);
+                try b.registerAnchor(an.id, target_idx);
+            },
         }
     }
 
     pub fn leaveBlock(b: *Builder, block: vellum.Block, span: vellum.SourceSpan) !void {
         switch (block) {
-            .document, .front_matter, .thematic_break, .table_head, .table_body => {},
+            .document, .front_matter, .thematic_break, .table_head, .table_body, .anchor => {},
             .block_quote, .callout => {
                 try b.closeImplicit();
                 if (b.quote < b.quote_callout.len) b.quote_callout[b.quote] = 0;
@@ -2242,6 +2260,7 @@ const Builder = struct {
             },
             .link => |l| try b.pushLink(l.href, false, l.autolink),
             .wikilink => |wl| try b.pushLink(wl.target, true, false),
+            .anchor => |an| try b.registerAnchor(an.id, @intCast(b.doc.blocks.items.len)),
             .footnote_ref => |fr| {
                 if (b.open == null and !b.in_cell and !b.in_callout_title) {
                     try b.begin(.paragraph, 0, src_span);
@@ -2311,7 +2330,7 @@ const Builder = struct {
                 }
                 b.popLink();
             },
-            .footnote_ref => {},
+            .footnote_ref, .anchor => {},
             .image => {
                 const cur = b.cur_img;
                 if (cur != no_link) {
@@ -2406,17 +2425,23 @@ const Builder = struct {
         if (isTag(s, "br")) try b.appendUnits(&.{0x2028});
     }
 
+    /// Registers an explicit anchor ID pointing at `block_idx` (case-insensitive lookup;
+    /// first explicit definition wins and takes priority over auto-generated heading slugs).
+    fn registerAnchor(b: *Builder, id: []const u8, block_idx: u32) !void {
+        if (id.len == 0 or id.len > 512) return;
+        const key = try b.gpa.alloc(u8, id.len);
+        _ = std.ascii.lowerString(key, id);
+        const e = try b.doc.anchors.getOrPut(b.gpa, key);
+        if (!e.found_existing) e.value_ptr.* = block_idx;
+    }
+
     /// Registers an explicit HTML anchor (`id="..."`, or `name="..."` on `<a>`) pointing at
     /// the current/upcoming block index.
     fn registerHtmlTagAnchor(b: *Builder, tag: []const u8) !void {
         if (tag.len < 6 or tag[0] != '<' or tag[1] == '/' or tag[1] == '!' or tag[1] == '?') return;
         const is_a = isTag(tag, "a");
         const val = extractHtmlAttr(tag, "id") orelse (if (is_a) extractHtmlAttr(tag, "name") else null) orelse return;
-        if (val.len == 0 or val.len > 512) return;
-        const key = try b.gpa.alloc(u8, val.len);
-        _ = std.ascii.lowerString(key, val);
-        const e = try b.doc.anchors.getOrPut(b.gpa, key);
-        if (!e.found_existing) e.value_ptr.* = @intCast(b.doc.blocks.items.len);
+        try b.registerAnchor(val, @intCast(b.doc.blocks.items.len));
     }
 
     /// Strips tags from raw HTML blocks, keeping visible text and turning
@@ -2656,6 +2681,132 @@ test "HTML anchors (<a id>, <a name>, and inline in tables)" {
     try std.testing.expectEqual(@as(?usize, 2), d.findHeading("angle-types"));
     try std.testing.expectEqual(@as(?usize, 2), d.findHeading("alpha"));
     try std.testing.expectEqual(Kind.table, d.blocks.items[2].kind);
+}
+
+test "native {#id} anchors: all 4 forms, priority, tables, callouts, exclusions, and dialects" {
+    try std.testing.expect(!Dialect.commonmark.extensions().anchor_attributes);
+    try std.testing.expect(Dialect.github.extensions().anchor_attributes);
+    try std.testing.expect(Dialect.obsidian.extensions().anchor_attributes);
+
+    const src =
+        \\## Intro {#custom}
+        \\
+        \\## Custom
+        \\
+        \\## Perpendicular lines {#perpendicular}
+        \\
+        \\**Definition.** {#def-inline} Two lines are [Perpendicular lines]{#span-perp} with **[bold]{#span-bold}** and [**inner**]{#span-inner}.
+        \\
+        \\{#above-quote}
+        \\> Quoted {#in-quote}
+        \\
+        \\> [!NOTE] Callout {#co-title}
+        \\> {#co-body} Inside callout
+        \\
+        \\- {#li-a} First item
+        \\- Second item {#li-b}
+        \\
+        \\| Name | Symbol |
+        \\| --- | --- |
+        \\| {#tbl-a} Alpha | Beta {#tbl-b} |
+        \\{#below-table}
+        \\
+        \\Code `{#in-code}` and math $x {#in-math}$ and $$y {#in-dmath}$$ and escaped \{#escaped}.
+        \\
+        \\```
+        \\{#in-fence}
+        \\```
+        \\
+        \\See [custom](#custom), [perp](#PERPENDICULAR), [span](#span-perp), [def](#def-inline), [quote](#above-quote), [callout](#co-body), [li](#li-b), [tbl](#below-table).
+        \\
+    ;
+
+    for ([_]Dialect{ .github, .obsidian }) |dialect| {
+        const d = try parse(std.testing.allocator, src, dialect);
+        defer d.deinit();
+
+        // Block order:
+        // 0: Intro (heading)
+        // 1: Custom (heading)
+        // 2: Perpendicular lines (heading)
+        // 3: Definition... (paragraph)
+        // 4: Quoted (blockquote paragraph)
+        // 5: Inside callout (callout body paragraph)
+        // 6: First item (list paragraph)
+        // 7: Second item (list paragraph)
+        // 8: Table
+        // 9: Code/inline-math prefix (paragraph)
+        // 10: Split display math $$y {#in-dmath}$$ (math)
+        // 11: and escaped {#escaped}. (paragraph)
+        // 12: Fenced code block
+        // 13: See ... (paragraph)
+        try std.testing.expectEqual(@as(usize, 14), d.blocks.items.len);
+        try expectText(d, 0, "Intro");
+        try expectText(d, 2, "Perpendicular lines");
+        try expectText(d, 3, "Definition. Two lines are Perpendicular lines with bold and inner.");
+        try expectText(d, 4, "Quoted");
+        try expectText(d, 5, "Inside callout");
+        try expectText(d, 6, "First item");
+        try expectText(d, 7, "Second item");
+        try std.testing.expectEqual(Kind.table, d.blocks.items[8].kind);
+        try expectText(d, 9, "Code {#in-code} and math x {#in-math} and");
+        try std.testing.expectEqual(Kind.math, d.blocks.items[10].kind);
+        try expectText(d, 10, "y {#in-dmath}");
+        try expectText(d, 11, "and escaped {#escaped}.");
+
+        // Explicit {#custom} on heading 0 takes priority over heading 1's auto-slug "custom".
+        try std.testing.expectEqual(@as(?usize, 0), d.findHeading("custom"));
+        try std.testing.expectEqual(@as(?usize, 0), d.findHeading("intro"));
+        try std.testing.expectEqual(@as(?usize, 2), d.findHeading("perpendicular"));
+        try std.testing.expectEqual(@as(?usize, 2), d.findHeading("PERPENDICULAR"));
+        try std.testing.expectEqual(@as(?usize, 2), d.findHeading("perpendicular-lines"));
+
+        // Bracketed spans and inline standalone anchors:
+        try std.testing.expectEqual(@as(?usize, 3), d.findHeading("def-inline"));
+        try std.testing.expectEqual(@as(?usize, 3), d.findHeading("span-perp"));
+        try std.testing.expectEqual(@as(?usize, 3), d.findHeading("span-bold"));
+        try std.testing.expectEqual(@as(?usize, 3), d.findHeading("span-inner"));
+
+        // Standalone block-level above/below + containers + tables:
+        try std.testing.expectEqual(@as(?usize, 4), d.findHeading("above-quote"));
+        try std.testing.expectEqual(@as(?usize, 4), d.findHeading("in-quote"));
+        try std.testing.expectEqual(@as(?usize, 5), d.findHeading("co-title"));
+        try std.testing.expectEqual(@as(?usize, 5), d.findHeading("co-body"));
+        try std.testing.expectEqual(@as(?usize, 6), d.findHeading("li-a"));
+        try std.testing.expectEqual(@as(?usize, 7), d.findHeading("li-b"));
+        try std.testing.expectEqual(@as(?usize, 8), d.findHeading("tbl-a"));
+        try std.testing.expectEqual(@as(?usize, 8), d.findHeading("tbl-b"));
+        try std.testing.expectEqual(@as(?usize, 8), d.findHeading("below-table"));
+
+        // Exclusions never register:
+        try std.testing.expectEqual(@as(?usize, null), d.findHeading("in-code"));
+        try std.testing.expectEqual(@as(?usize, null), d.findHeading("in-math"));
+        try std.testing.expectEqual(@as(?usize, null), d.findHeading("in-dmath"));
+        try std.testing.expectEqual(@as(?usize, null), d.findHeading("escaped"));
+        try std.testing.expectEqual(@as(?usize, null), d.findHeading("in-fence"));
+
+        // Every #anchor link in the document resolves cleanly (none broken):
+        var checked_links: usize = 0;
+        for (d.links.items) |l| {
+            if (l.kind == .anchor and l.target.len > 1) {
+                checked_links += 1;
+                try std.testing.expect(d.findHeading(l.target[1..]) != null);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 8), checked_links);
+    }
+
+    // Strict CommonMark mode (Ctrl+1) leaves {#id} literal and does not register anchors.
+    const cm_src = "## Title {#cm-h}\n\n[Span]{#cm-s} and {#cm-i}\n\n{#cm-b}\n";
+    const cm = try parse(std.testing.allocator, cm_src, .commonmark);
+    defer cm.deinit();
+    try expectText(cm, 0, "Title {#cm-h}");
+    try expectText(cm, 1, "[Span]{#cm-s} and {#cm-i}");
+    try expectText(cm, 2, "{#cm-b}");
+    try std.testing.expectEqual(@as(?usize, null), cm.findHeading("cm-h"));
+    try std.testing.expectEqual(@as(?usize, null), cm.findHeading("cm-s"));
+    try std.testing.expectEqual(@as(?usize, null), cm.findHeading("cm-i"));
+    try std.testing.expectEqual(@as(?usize, null), cm.findHeading("cm-b"));
 }
 
 test "html blocks keep visible text" {
