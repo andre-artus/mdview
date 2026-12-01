@@ -129,6 +129,7 @@ also forwarded to SVG diagrams as host `var()` values.
 | `src/search.zig` | Search tab: asynchronous full-text folder search, 1-line snippets, and match jumping |
 | `src/mru.zig` | Recent folders and files: MRU persistence in `HKCU`, Direct2D popover, and welcome list |
 | `src/toolbar.zig` | Back/forward/recent toolbar drawn with Direct2D (Segoe MDL2 icons) |
+| `src/findbar.zig` | Floating `Ctrl+F` find bar with match counter and Previous/Next/Close icon buttons (Segoe MDL2 icons) |
 | `src/scrollbar.zig` | Custom Direct2D vertical scrollbar (geometry, hit-testing, painting) |
 | `src/tasks.zig` | Safe single-byte task checkbox persistence and per-document undo/redo |
 | `src/theme.zig` | Colours (light/dark follows Windows) and typography |

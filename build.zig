@@ -138,6 +138,15 @@ pub fn build(b: *std.Build) void {
     const tb_tests = b.addTest(.{ .root_module = tb_mod });
     test_step.dependOn(&b.addRunArtifact(tb_tests).step);
 
+    // Floating Find bar layout and icon button hit-testing tests in findbar.zig.
+    const fb_mod = b.createModule(.{
+        .root_source_file = b.path("src/findbar.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const fb_tests = b.addTest(.{ .root_module = fb_mod });
+    test_step.dependOn(&b.addRunArtifact(fb_tests).step);
+
     // Task checkbox single-byte persistence and undo history tests.
     const tasks_mod = b.createModule(.{
         .root_source_file = b.path("src/tasks.zig"),

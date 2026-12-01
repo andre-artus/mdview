@@ -7,6 +7,7 @@ const theme = @import("theme.zig");
 const dm = @import("doc.zig");
 const view = @import("view.zig");
 const toolbar = @import("toolbar.zig");
+const findbar = @import("findbar.zig");
 const scrollbar = @import("scrollbar.zig");
 const tocm = @import("toc.zig");
 const filesm = @import("files.zig");
@@ -96,6 +97,7 @@ const App = struct {
     find_len: usize = 0,
     matches: std.ArrayList(dm.Span) = .empty,
     match_current: ?usize = null,
+    fb: findbar.FindBar = .{},
     tb: toolbar.Toolbar = .{},
     toc: tocm.Toc = .{},
     files: filesm.Files = .{},
@@ -269,6 +271,7 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
     app.res.buildFormats();
     math.setup(app.d2f, dw.?, app.res.mono); // qwire math starts on the first formula
     app.tb.init(dw.?);
+    app.fb.init(dw.?);
     app.toc.init(dw.?);
     app.files.init(gpa, dw.?);
     app.search.init(dw.?);
@@ -532,14 +535,17 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 return 0;
             }
             const bn = bannerHit(p.x, p.y);
-            const vh: scrollbar.Hit = if (bn == null) vbarHit(p.x, p.y) else .none;
-            const bh = if (vh == .none) barAtClient(p.x, p.y) else null;
-            const ch = if (bn == null and vh == .none and bh == null) checkboxAtClient(p.x, p.y) else null;
-            if (vh != app.vscroll_hover or bh != app.v.bar_hover or ch != app.v.checkbox_hover or bn != app.banner_hover) {
+            const in_find = bn == null and app.find_open and findbar.FindBar.contains(findRect(), p.x, p.y);
+            const fbh: ?findbar.Button = if (in_find) findbar.FindBar.hitButton(findRect(), p.x, p.y, app.matches.items.len > 0) else null;
+            const vh: scrollbar.Hit = if (bn == null and !in_find) vbarHit(p.x, p.y) else .none;
+            const bh = if (vh == .none and !in_find) barAtClient(p.x, p.y) else null;
+            const ch = if (bn == null and !in_find and vh == .none and bh == null) checkboxAtClient(p.x, p.y) else null;
+            if (vh != app.vscroll_hover or bh != app.v.bar_hover or ch != app.v.checkbox_hover or bn != app.banner_hover or fbh != app.fb.hover) {
                 app.vscroll_hover = vh;
                 app.v.bar_hover = bh;
                 app.v.checkbox_hover = ch;
                 app.banner_hover = bn;
+                app.fb.hover = fbh;
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
             }
             setToolbarHover(toolbar.Toolbar.hit(p.x, p.y, toolbarEnabled()));
@@ -595,6 +601,11 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             }
             app.tb.pressed = null;
             setToolbarHover(null);
+            if (app.fb.hover != null or app.fb.pressed != null) {
+                app.fb.hover = null;
+                app.fb.pressed = null;
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            }
             if (app.banner_hover != null) {
                 app.banner_hover = null;
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
@@ -632,6 +643,18 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 app.banner_hover = null;
                 syncChildEdits();
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            }
+            if (app.find_open) {
+                const fr = findRect();
+                if (findbar.FindBar.contains(fr, p.x, p.y)) {
+                    if (findbar.FindBar.hitButton(fr, p.x, p.y, app.matches.items.len > 0)) |b| {
+                        app.fb.pressed = b;
+                        _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                    } else if (app.find_edit) |e| {
+                        _ = w.SetFocus(e);
+                    }
+                    return 0;
+                }
             }
             if (p.x < tocW() and p.y >= sideTop()) {
                 if (app.side == .files) {
@@ -725,6 +748,16 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
         },
         w.WM_LBUTTONDBLCLK => {
             const p = toDip(lp);
+            if (app.find_open) {
+                const fr = findRect();
+                if (findbar.FindBar.contains(fr, p.x, p.y)) {
+                    if (findbar.FindBar.hitButton(fr, p.x, p.y, app.matches.items.len > 0)) |b| {
+                        app.fb.pressed = b;
+                        _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                    }
+                    return 0;
+                }
+            }
             if (bannerHit(p.x, p.y) == null and onVbarDown(hwnd, p.x, p.y)) return 0;
             if (!inContent(p.x, p.y)) return 0;
             if (checkboxAtClient(p.x, p.y)) |cb| {
@@ -796,6 +829,20 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                     // The enabled state may have changed under the cursor.
                     setToolbarHover(toolbar.Toolbar.hit(p.x, p.y, toolbarEnabled()));
                 }
+                return 0;
+            }
+            if (app.fb.pressed) |pressed| {
+                app.fb.pressed = null;
+                const fr = findRect();
+                if (app.find_open and findbar.FindBar.hitButton(fr, p.x, p.y, app.matches.items.len > 0) == pressed) {
+                    switch (pressed) {
+                        .prev => findStep(-1),
+                        .next => findStep(1),
+                        .close => closeFind(),
+                    }
+                }
+                app.fb.hover = if (app.find_open) findbar.FindBar.hitButton(findRect(), p.x, p.y, app.matches.items.len > 0) else null;
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
                 return 0;
             }
             if (p.x < tocW() and p.y >= chromeH()) {
@@ -1263,7 +1310,8 @@ fn handCursor() bool {
     const files_hand = if (app.files.hover) |fh| fh != .filter_input else false;
     const search_hand = if (app.search.hover) |sh| sh != .input else false;
     const welcome_hand = app.doc == null and !app.files.hasRoot() and app.error_msg == null and app.mru_ui.welcome_hover != null;
-    return banner_hand or app.hover_link != null or app.v.checkbox_hover != null or app.toc.hover != null or files_hand or search_hand or app.side_hover != null or welcome_hand;
+    const find_hand = app.find_open and if (app.fb.hover) |b| findbar.FindBar.isEnabled(b, app.matches.items.len > 0) else false;
+    return banner_hand or find_hand or app.hover_link != null or app.v.checkbox_hover != null or app.toc.hover != null or files_hand or search_hand or app.side_hover != null or welcome_hand;
 }
 
 fn setSide(t: Side) void {
@@ -2103,6 +2151,7 @@ fn linkAtCursor(lp: w.LPARAM) ?u32 {
     const p = toDip(lp);
     const x = p.x - tocW();
     if (p.y < chromeH() or x < 0 or vbarHit(p.x, p.y) != .none) return null; // over chrome, TOC, or vertical scrollbar
+    if (app.find_open and findbar.FindBar.contains(findRect(), p.x, p.y)) return null;
     return app.v.linkAt(d, &app.imgs, x, p.y + app.scroll);
 }
 
@@ -2974,14 +3023,9 @@ fn copySelection() void {
 
 const EditKind = enum { find, files_filter, search };
 
-const find_w: f32 = 360;
-const find_h: f32 = 40;
-
 /// The find box: top-right of the document area, below the toolbar.
 fn findRect() d2d.RectF {
-    const right = app.client_w - 20;
-    const top = chromeH() + 10;
-    return .{ .left = right - find_w, .top = top, .right = right, .bottom = top + find_h };
+    return findbar.FindBar.barRect(app.client_w, chromeH());
 }
 
 fn colorRef(c: d2d.ColorF) u32 {
@@ -3041,7 +3085,7 @@ fn wantFindEditRect() ?d2d.RectF {
     if (!app.find_open) return null;
     const r = findRect();
     if (occludedByOverlay(r)) return null;
-    return .{ .left = r.left + 10, .top = r.top, .right = r.left + 230, .bottom = r.bottom };
+    return findbar.FindBar.editRect(r);
 }
 
 fn wantFilesFilterEditRect() ?d2d.RectF {
@@ -3130,6 +3174,8 @@ fn openFind() void {
 fn closeFind() void {
     if (!app.find_open) return;
     app.find_open = false;
+    app.fb.hover = null;
+    app.fb.pressed = null;
     syncChildEdits();
     // Leave the current match selected (Ctrl+C copies it).
     if (app.match_current) |i| if (i < app.matches.items.len) {
@@ -3620,28 +3666,12 @@ fn scrollToMatch() void {
     app.v.ensurePos(&app.res, d, &app.imgs, app.matches.items[i].start);
     app.v.revealX(d, app.matches.items[i]);
     const r = app.v.rangeTop(d, app.matches.items[i]) orelse return;
-    const view_top = app.scroll + chromeH() + find_h + 20;
+    const view_top = app.scroll + chromeH() + findbar.height + 20;
     const view_bottom = app.scroll + app.client_h - 20;
     if (r.y < view_top or r.y + r.h > view_bottom) scrollTo(r.y - chromeH() - (app.client_h - chromeH()) / 3);
 }
 
 fn paintFind(rt: *d2d.HwndRenderTarget) void {
     if (!app.find_open) return;
-    const r = findRect();
-    rt.fillRoundedRect(r, 6, app.res.brush(.code_bg));
-    rt.drawRoundedRect(r, 6, app.res.brush(.rule), 1);
-    var buf: [64]u8 = undefined;
-    const s = if (app.find_len == 0)
-        "Enter / Shift+Enter"
-    else if (app.matches.items.len == 0)
-        "No results"
-    else
-        std.fmt.bufPrint(&buf, "{d} of {d}{s}", .{ (app.match_current orelse 0) + 1, app.matches.items.len, if (app.matches.items.len >= 10000) "+" else "" }) catch return;
-    var wbuf: [64]u16 = undefined;
-    for (s, 0..) |c, k| wbuf[k] = c;
-    const f = app.pill_fmt orelse return;
-    const lay = app.res.dw.createTextLayout(wbuf[0..s.len], f, find_w - 240) orelse return;
-    defer d2d.release(lay);
-    const m = lay.metrics();
-    rt.drawText(r.left + 240, r.top + (find_h - m.height) / 2, lay, app.res.brush(.muted));
+    app.fb.paint(rt, &app.res, app.pill_fmt, findRect(), app.find_len, app.matches.items.len, app.match_current);
 }
