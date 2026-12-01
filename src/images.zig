@@ -1,8 +1,13 @@
-//! Images in image blocks: sizes are probed when a document loads (so layout is final
-//! straight away), pixels are decoded on a background thread (WIC for raster images,
-//! qwire for SVG, at the on-screen size), and Direct2D bitmaps are created on the UI thread.
-//! Decoded images are kept by path + modification time, so a live reload of the Markdown
-//! file doesn't re-decode (or flash) unchanged images.
+//! Images in image blocks and inline runs: sizes are probed when a document loads (so layout
+//! is final straight away), raster images are decoded on a background thread (WIC) and turned
+//! into Direct2D bitmaps on the UI thread, and SVGs are parsed once into `qsvg.Document` and
+//! built into vector `qdraw.Drawing`s on the background thread for direct Direct2D vector
+//! playback at any zoom or DPI (cached in an `ID2D1CommandList`, with a device-local offscreen
+//! `ID2D1Bitmap1` cache for filter-intensive or very high command-count SVGs).
+//!
+//! Entries are kept by path + modification time, so live reloads of Markdown or stylesheets
+//! don't re-decode or flash unchanged images, and theme/CSS-variable switches rebuild SVGs
+//! directly from their cached `qsvg.Document` without re-parsing XML.
 
 const std = @import("std");
 const w = @import("win32.zig");
@@ -12,23 +17,32 @@ const dm = @import("doc.zig");
 const qsvg = @import("qsvg");
 const qdraw = @import("qdraw");
 const qdiag = @import("qdiag");
+const qwin = @import("qwin");
 const warnings = @import("warnings.zig");
 const stylem = @import("style.zig");
 
-/// Posted to the window when a decode finishes; lParam is a *Result for Store.onDecoded.
+/// Posted to the window when a decode or SVG build finishes; lParam is a *worker.Result.
 pub const WM_IMAGE = w.WM_APP + 1;
-/// Longest side of a decoded image, in pixels (bounds memory for large photos).
-const max_side = 2048;
+/// Longest side of a decoded raster image or heavy-SVG fallback bitmap, in physical pixels.
+const max_side: u32 = 2048;
+/// SVGs with filters or at least this many draw commands cache into an offscreen `ID2D1Bitmap1`
+/// on the window's Direct2D device so scrolling/hovering never stalls UI paint.
+const heavy_command_threshold: usize = 2000;
 const gpa = std.heap.smp_allocator; // thread-safe pure-Zig allocator (also used from worker thread)
 
+const IID_ID2D1DeviceContext = qwin.base.GUID.parse("e8f7fe7a-191c-466d-ad95-975678bda998");
+
 pub const State = enum { pending, ready, missing, failed, remote };
+
+pub const Decoded = enum { none, repaint, relayout };
 
 /// What layout and painting need to know about one image reference.
 pub const Look = struct {
     state: State,
-    w: f32 = 0, // natural size in pixels (upright)
+    w: f32 = 0, // natural size in CSS px / image pixels (upright)
     h: f32 = 0,
     bitmap: ?*d2d.Bitmap = null,
+    svg: bool = false, // ready for direct vector playback via Store.drawSvg
 };
 
 pub const Diag = struct {
@@ -46,6 +60,21 @@ fn freeDiags(diags: []Diag) void {
     if (diags.len > 0) gpa.free(diags);
 }
 
+fn cloneDiags(src: []const Diag) []Diag {
+    if (src.len == 0) return &.{};
+    var list: std.ArrayList(Diag) = .empty;
+    for (src) |d| {
+        const msg = gpa.dupe(u8, d.message) catch continue;
+        const fb = if (d.fallback.len > 0) (gpa.dupe(u8, d.fallback) catch &.{}) else &.{};
+        list.append(gpa, .{ .kind = d.kind, .location = d.location, .message = msg, .fallback = fb }) catch {
+            gpa.free(msg);
+            if (fb.len > 0) gpa.free(fb);
+            continue;
+        };
+    }
+    return finishDiagList(&list);
+}
+
 fn copyDiags(diags: *const qdiag.Diagnostics) []Diag {
     if (diags.items.items.len == 0) return &.{};
     var list: std.ArrayList(Diag) = .empty;
@@ -58,6 +87,35 @@ fn copyDiags(diags: *const qdiag.Diagnostics) []Diag {
             continue;
         };
     }
+    return finishDiagList(&list);
+}
+
+fn mergeDiags(prefix: []const Diag, extra: *const qdiag.Diagnostics) []Diag {
+    if (prefix.len == 0) return copyDiags(extra);
+    if (extra.items.items.len == 0) return cloneDiags(prefix);
+    var list: std.ArrayList(Diag) = .empty;
+    for (prefix) |d| {
+        const msg = gpa.dupe(u8, d.message) catch continue;
+        const fb = if (d.fallback.len > 0) (gpa.dupe(u8, d.fallback) catch &.{}) else &.{};
+        list.append(gpa, .{ .kind = d.kind, .location = d.location, .message = msg, .fallback = fb }) catch {
+            gpa.free(msg);
+            if (fb.len > 0) gpa.free(fb);
+            continue;
+        };
+    }
+    for (extra.items.items) |d| {
+        const msg = gpa.dupe(u8, d.message) catch continue;
+        const fb = if (d.fallback.len > 0) (gpa.dupe(u8, d.fallback) catch &.{}) else &.{};
+        list.append(gpa, .{ .kind = d.kind, .location = d.location, .message = msg, .fallback = fb }) catch {
+            gpa.free(msg);
+            if (fb.len > 0) gpa.free(fb);
+            continue;
+        };
+    }
+    return finishDiagList(&list);
+}
+
+fn finishDiagList(list: *std.ArrayList(Diag)) []Diag {
     return list.toOwnedSlice(gpa) catch {
         for (list.items) |d| {
             gpa.free(d.message);
@@ -68,25 +126,69 @@ fn copyDiags(diags: *const qdiag.Diagnostics) []Diag {
     };
 }
 
+/// Ref-counted immutable parsed SVG document + parse diagnostics, shared safely between the
+/// UI-thread `Entry` and background-worker rebuild jobs so theme/variable switches never
+/// re-read or re-parse XML.
+const ParsedSvg = struct {
+    refs: std.atomic.Value(u32) = .init(1),
+    doc: qsvg.Document,
+    parse_diags: []Diag = &.{},
+
+    fn retain(p: *ParsedSvg) *ParsedSvg {
+        _ = p.refs.fetchAdd(1, .monotonic);
+        return p;
+    }
+
+    fn release(p: *ParsedSvg) void {
+        if (p.refs.fetchSub(1, .acq_rel) == 1) {
+            p.doc.deinit();
+            freeDiags(p.parse_diags);
+            gpa.destroy(p);
+        }
+    }
+};
+
 const Entry = struct {
     id: u32,
     path: [:0]u16, // owned
     mtime: u64,
     info: wic.Info = .{ .w = 0, .h = 0, .orient = 1 },
     state: State,
+    // Raster images:
     pixels: ?wic.Pixels = null, // decoded, waiting for a render target
     bitmap: ?*d2d.Bitmap = null,
-    svg: bool = false, // rendered by qwire at the on-screen size (re-rendered on zoom/DPI/theme changes)
-    svg_scale: f32 = 0, // scale of the last SVG render requested
-    svg_dark: bool = false, // theme of the last SVG render requested
-    svg_fg: d2d.ColorF = .{ .r = 0, .g = 0, .b = 0 },
-    svg_vars_sig: u64 = 0, // hash of :root CSS variables used for the last render
-    diags: []Diag = &.{}, // qwire diagnostics from the last SVG render
+    // Vector SVGs:
+    svg: bool = false,
+    svg_doc: ?*ParsedSvg = null, // parsed once; reused across theme/CSS-variable changes
+    svg_drawing: ?*qdraw.Drawing = null, // device-independent; survives D2DERR_RECREATE_TARGET
+    svg_built_sig: ?u64 = null, // theme+fg+vars signature of `svg_drawing`
+    svg_cmd_list: ?*qwin.d2d.CommandList = null, // cached vector CommandList (device-dependent)
+    svg_bm: ?*qwin.d2d.Bitmap1 = null, // cached offscreen Bitmap1 for heavy/filter SVGs (device-dependent)
+    svg_bm_w: u32 = 0,
+    svg_bm_h: u32 = 0,
+    svg_bm_gen: u32 = 0,
+    diags: []Diag = &.{}, // qwire diagnostics from SVG parse + build
     taken: bool = false, // scratch flag while re-syncing
+
+    fn releaseSvgDeviceCache(e: *Entry) void {
+        if (e.svg_cmd_list) |cl| qwin.release(cl);
+        if (e.svg_bm) |bm| qwin.release(bm);
+        e.svg_cmd_list = null;
+        e.svg_bm = null;
+        e.svg_bm_w = 0;
+        e.svg_bm_h = 0;
+        e.svg_bm_gen = 0;
+    }
 
     fn deinit(e: *Entry) void {
         if (e.bitmap) |b| d2d.release(b);
         if (e.pixels) |p| gpa.free(p.data);
+        e.releaseSvgDeviceCache();
+        if (e.svg_drawing) |d| {
+            d.deinit();
+            gpa.destroy(d);
+        }
+        if (e.svg_doc) |p| p.release();
         freeDiags(e.diags);
         gpa.free(e.path);
     }
@@ -102,16 +204,39 @@ pub const Store = struct {
     entries: std.ArrayList(Entry) = .empty,
     refs: std.ArrayList(Ref) = .empty, // parallel to doc.images
     next_id: u32 = 1,
-    scale: f32 = 1, // device pixels per image pixel at 100%: DPI / 96 x zoom (sizes SVG renders)
     dark: bool = false,
     fg: d2d.ColorF = .{ .r = 0, .g = 0, .b = 0 },
     svg_vars: []qsvg.Theme.Variable = &.{},
     svg_vars_sig: u64 = 0,
+    // Paint-pass D2D state (UI thread only):
+    paint_rt: ?*d2d.HwndRenderTarget = null,
+    paint_dc: ?*qwin.d2d.DeviceContext = null,
+    paint_dpi: f32 = 96,
+    paint_gen: u32 = 0,
+    // Cached auxiliary device context on `rec_rt`'s ID2D1Device for recording CommandLists / heavy Bitmaps:
+    rec_rt: ?*d2d.HwndRenderTarget = null,
+    rec_dc: ?*qwin.d2d.DeviceContext = null,
 
-    /// Call once the window exists: decoding results are posted to it.
+    pub fn deinit(s: *Store) void {
+        s.endPaint();
+        s.releaseRecDc();
+        for (s.entries.items) |*e| e.deinit();
+        s.entries.deinit(gpa);
+        s.refs.deinit(gpa);
+        freeVars(s.svg_vars);
+        s.svg_vars = &.{};
+        if (s.factory) |f| d2d.release(f);
+        s.factory = null;
+    }
+
+    /// Call once the window exists: decode/build results are posted to it.
     pub fn setWindow(s: *Store, hwnd: w.HWND) void {
         s.hwnd = hwnd;
         worker.start(hwnd);
+    }
+
+    fn currentThemeSig(s: *const Store) u64 {
+        return themeSig(s.dark, s.fg, s.svg_vars_sig);
     }
 
     /// Matches the store to a freshly loaded document. Cheap for documents without images.
@@ -130,30 +255,28 @@ pub const Store = struct {
         for (old.items) |*e| if (!e.taken) e.deinit();
         old.deinit(gpa);
 
-        // Anything still waiting for pixels (new, or whose job was just cancelled) gets queued,
-        // and SVGs rendered for another zoom level or theme are rendered again.
+        // Queue any raster images still waiting for pixels, and any SVGs that haven't been
+        // built yet or whose built drawing is for an older theme/CSS-variable palette.
+        const want_sig = s.currentThemeSig();
         for (s.entries.items) |*e| {
-            if (e.state == .pending and e.pixels == null and e.bitmap == null) {
+            if (e.svg) {
+                if (e.state != .failed and e.state != .missing and (e.svg_drawing == null or e.svg_built_sig != want_sig)) {
+                    s.queue(e);
+                }
+            } else if (e.state == .pending and e.pixels == null and e.bitmap == null) {
                 s.queue(e);
-            } else if (e.svg and e.state == .ready and (e.svg_scale != s.scale or e.svg_dark != s.dark or !sameColor(e.svg_fg, s.fg) or e.svg_vars_sig != s.svg_vars_sig)) s.queue(e);
+            }
         }
     }
 
-    /// Zoom or DPI changed: SVGs are rendered again at the new size (the old bitmap stays
-    /// on screen, scaled, until the new one arrives).
-    pub fn setScale(s: *Store, scale: f32) void {
-        if (@abs(scale - s.scale) < 0.001) return;
-        s.scale = scale;
-        for (s.entries.items) |*e| if (e.svg and e.state != .failed and e.state != .missing) s.queue(e);
-    }
-
-    /// Theme changed: SVGs are rendered again for `prefers-color-scheme` and `currentColor`.
+    /// Theme changed: SVGs rebuild for `prefers-color-scheme` and `currentColor` (reusing
+    /// their parsed `qsvg.Document` without re-reading or re-parsing XML).
     pub fn setTheme(s: *Store, dark: bool, fg: d2d.ColorF) void {
         s.setThemeVars(dark, fg, &.{});
     }
 
-    /// Theme or `:root` CSS variables changed: SVGs are rendered again with the new palette
-    /// and host variables (`var(--accent)` etc.).
+    /// Theme or `:root` CSS variables changed: SVGs rebuild with the new palette and host
+    /// variables (`var(--accent)` etc.), keeping the previous drawing on screen until ready.
     pub fn setThemeVars(s: *Store, dark: bool, fg: d2d.ColorF, vars: []const stylem.SvgVar) void {
         const sig = hashVars(vars);
         if (s.dark == dark and sameColor(s.fg, fg) and s.svg_vars_sig == sig) return;
@@ -164,24 +287,34 @@ pub const Store = struct {
             s.svg_vars = dupeVars(vars);
             s.svg_vars_sig = sig;
         }
-        for (s.entries.items) |*e| if (e.svg and e.state != .failed and e.state != .missing) s.queue(e);
+        const want_sig = s.currentThemeSig();
+        for (s.entries.items) |*e| {
+            if (e.svg and e.state != .failed and e.state != .missing and e.svg_built_sig != want_sig) {
+                s.queue(e);
+            }
+        }
+    }
+
+    /// True if any loaded local image file's modification time changed on disk (for live reload).
+    pub fn filesChanged(s: *const Store) bool {
+        for (s.entries.items) |e| {
+            var attrs: w.WIN32_FILE_ATTRIBUTE_DATA = undefined;
+            const mt: u64 = if (w.GetFileAttributesExW(e.path, 0, &attrs) != 0)
+                w.filetimeTicks(attrs.ftLastWriteTime)
+            else
+                0;
+            if (mt != e.mtime) return true;
+        }
+        return false;
     }
 
     fn queue(s: *Store, e: *Entry) void {
-        if (!e.svg) return worker.push(e.id, e.path, .{ 0, 0 }, false, .{ .r = 0, .g = 0, .b = 0 }, &.{});
-        e.svg_scale = s.scale;
-        e.svg_dark = s.dark;
-        e.svg_fg = s.fg;
-        e.svg_vars_sig = s.svg_vars_sig;
-        // Pixel size on screen at 100% width (layout may scale it down further), capped.
-        var pw = @as(f32, @floatFromInt(e.info.w)) * s.scale;
-        var ph = @as(f32, @floatFromInt(e.info.h)) * s.scale;
-        const longest = @max(pw, ph);
-        if (longest > max_side) {
-            pw *= max_side / longest;
-            ph *= max_side / longest;
+        if (!e.svg) {
+            worker.push(e.id, e.path, false, null, false, .{ .r = 0, .g = 0, .b = 0 }, &.{}, 0);
+            return;
         }
-        worker.push(e.id, e.path, .{ @max(1, @as(u32, @intFromFloat(@round(pw)))), @max(1, @as(u32, @intFromFloat(@round(ph)))) }, s.dark, s.fg, s.svg_vars);
+        const doc_ref: ?*ParsedSvg = if (e.svg_doc) |p| p.retain() else null;
+        worker.push(e.id, e.path, true, doc_ref, s.dark, s.fg, s.svg_vars, s.currentThemeSig());
     }
 
     fn refFor(s: *Store, src: []const u8, resolve: Resolver, old: *std.ArrayList(Entry)) Ref {
@@ -195,7 +328,7 @@ pub const Store = struct {
 
         // Same image used twice in this document?
         for (s.entries.items, 0..) |e, i| if (std.mem.eql(u16, e.path, path)) return .{ .entry = @intCast(i) };
-        // Unchanged since the previous load? Keep it (and its bitmap).
+        // Unchanged since the previous load? Keep it (and its bitmap / SVG document & drawing).
         for (old.items) |*e| {
             if (!e.taken and e.mtime == mtime and std.mem.eql(u16, e.path, path)) {
                 e.taken = true;
@@ -215,7 +348,7 @@ pub const Store = struct {
         };
         s.next_id +%= 1;
         if (exists and isSvg(path)) {
-            // SVG: probe root element size from the file header now; qwire renders on the worker thread.
+            // SVG: probe root element size from the file header now; qwire parses/builds on the worker thread.
             if (probeSvgSize(path)) |sz| {
                 e.info = .{ .w = sz[0], .h = sz[1], .orient = 1 };
                 e.svg = true;
@@ -244,37 +377,70 @@ pub const Store = struct {
         return s.factory;
     }
 
-    /// Handles WM_IMAGE. Returns true if something new can be painted (or diagnostics changed).
-    pub fn onDecoded(s: *Store, lp: w.LPARAM) bool {
+    /// Handles WM_IMAGE. Returns `.repaint` when something new can be painted (or warnings
+    /// changed), `.relayout` if an SVG's actual intrinsic size differed from header probing
+    /// or a pending SVG failed, or `.none` for stale results.
+    pub fn onDecoded(s: *Store, lp: w.LPARAM) Decoded {
         const r: *worker.Result = @ptrFromInt(@as(usize, @bitCast(lp)));
-        defer gpa.destroy(r);
+        defer {
+            r.deinit();
+            gpa.destroy(r);
+        }
         for (s.entries.items) |*e| {
             if (e.id != r.id) continue;
             if (e.svg) {
-                // A (re-)render: replace whatever is shown and update qwire diagnostics.
+                if (r.parsed) |p| {
+                    if (e.svg_doc) |old_p| old_p.release();
+                    e.svg_doc = p;
+                    r.parsed = null; // ownership transferred
+                }
                 freeDiags(e.diags);
                 e.diags = r.diags;
-                if (r.pixels) |p| {
-                    if (e.pixels) |old| gpa.free(old.data);
-                    e.pixels = p;
+                r.diags = &.{};
+                if (r.drawing) |d| {
+                    e.releaseSvgDeviceCache();
+                    if (e.svg_drawing) |old_d| {
+                        old_d.deinit();
+                        gpa.destroy(old_d);
+                    }
+                    e.svg_drawing = d;
+                    r.drawing = null; // ownership transferred
+                    e.svg_built_sig = r.theme_sig;
                     e.state = .ready;
-                } else if (e.bitmap == null) e.state = .failed;
-                return true;
+
+                    var resized = false;
+                    if (d.width > 0 and d.height > 0) {
+                        const nw = clampDim(d.width);
+                        const nh = clampDim(d.height);
+                        if (nw != e.info.w or nh != e.info.h) {
+                            e.info.w = nw;
+                            e.info.h = nh;
+                            resized = true;
+                        }
+                    }
+                    // If theme/variables changed while this build was in flight, rebuild now
+                    // from the cached ParsedSvg without re-parsing XML.
+                    if (r.theme_sig != s.currentThemeSig()) s.queue(e);
+                    return if (resized) .relayout else .repaint;
+                } else if (e.svg_drawing == null) {
+                    const was_pending = e.state == .pending;
+                    e.state = .failed;
+                    return if (was_pending) .relayout else .repaint;
+                }
+                return .repaint;
             }
-            freeDiags(r.diags);
-            if (e.state != .pending or e.pixels != null or e.bitmap != null) break; // duplicate result
+            if (e.state != .pending or e.pixels != null or e.bitmap != null) return .none; // duplicate result
             if (r.pixels) |p| {
                 e.pixels = p;
+                r.pixels = null; // ownership transferred
                 e.state = .ready;
             } else e.state = .failed;
-            return true;
+            return .repaint;
         }
-        freeDiags(r.diags);
-        if (r.pixels) |p| gpa.free(p.data); // stale: the document changed meanwhile
-        return false;
+        return .none; // stale: the document changed meanwhile
     }
 
-    /// Appends qwire SVG diagnostics from all rendered SVG entries to `out`.
+    /// Appends qwire SVG diagnostics from all SVG entries to `out`.
     pub fn collectWarnings(s: *const Store, doc: *const dm.Doc, out: *warnings.List) void {
         for (s.entries.items, 0..) |e, entry_idx| {
             if (!e.svg or e.diags.len == 0) continue;
@@ -295,7 +461,7 @@ pub const Store = struct {
         }
     }
 
-    /// Turns decoded pixels into bitmaps for this render target (call before painting).
+    /// Turns decoded raster pixels into bitmaps for this render target (call before painting).
     pub fn realize(s: *Store, rt: *d2d.HwndRenderTarget) void {
         for (s.entries.items) |*e| {
             const p = e.pixels orelse continue;
@@ -309,15 +475,163 @@ pub const Store = struct {
         }
     }
 
-    /// The render target is going away: drop bitmaps and decode again for the next one.
+    /// Caches `ID2D1DeviceContext` for the duration of a paint pass so every SVG avoids per-call QI.
+    pub fn beginPaint(s: *Store, rt: *d2d.HwndRenderTarget, dpi: f32) void {
+        s.endPaint();
+        s.paint_rt = rt;
+        s.paint_dc = queryDeviceContext(rt);
+        s.paint_dpi = if (dpi > 0) dpi else 96;
+        s.paint_gen +%= 1;
+    }
+
+    pub fn endPaint(s: *Store) void {
+        if (s.paint_dc) |dc| qwin.release(dc);
+        s.paint_dc = null;
+        s.paint_rt = null;
+    }
+
+    fn releaseRecDc(s: *Store) void {
+        if (s.rec_dc) |dc| qwin.release(dc);
+        s.rec_dc = null;
+        s.rec_rt = null;
+    }
+
+    fn ensureRecDc(s: *Store, rt: *d2d.HwndRenderTarget, main_dc: *qwin.d2d.DeviceContext) ?*qwin.d2d.DeviceContext {
+        if (s.rec_dc != null and s.rec_rt == rt) return s.rec_dc;
+        s.releaseRecDc();
+        var dev: ?*qwin.d2d.Device = null;
+        main_dc.vtbl.GetDevice(main_dc, &dev);
+        const device = dev orelse return null;
+        defer qwin.release(device);
+        const rec = device.createDeviceContext() catch return null;
+        s.rec_dc = rec;
+        s.rec_rt = rt;
+        return rec;
+    }
+
+    /// Plays a vector SVG directly onto `rt` inside `r` (in `rt`'s current coordinate space),
+    /// clipped to `r`. Uses a lazily recorded `ID2D1CommandList` for vector sharpness at every
+    /// zoom/DPI, or a device-local offscreen `ID2D1Bitmap1` cache for heavy/filter SVGs.
+    pub fn drawSvg(s: *Store, image_index: u32, rt: *d2d.HwndRenderTarget, r: d2d.RectF) void {
+        const e = s.entryMut(image_index) orelse return;
+        const d = e.svg_drawing orelse return;
+        const rw = r.right - r.left;
+        const rh = r.bottom - r.top;
+        if (!(rw > 0) or !(rh > 0) or !(d.width > 0) or !(d.height > 0)) return;
+
+        const cached_dc: ?*qwin.d2d.DeviceContext = if (s.paint_rt == rt) s.paint_dc else null;
+        const dc = cached_dc orelse (queryDeviceContext(rt) orelse return);
+        defer if (cached_dc == null) qwin.release(dc);
+
+        rt.pushClip(r);
+        defer rt.popClip();
+
+        const prev = rt.getTransform();
+        defer rt.setTransform(prev);
+
+        if (isHeavySvg(d)) {
+            if (s.ensureSvgBitmap(rt, dc, e, d, rw, rh)) |bm| {
+                dc.drawBitmap(bm, .{ .left = r.left, .top = r.top, .right = r.right, .bottom = r.bottom }, 1, false);
+                return;
+            }
+        } else if (s.ensureSvgCommandList(rt, dc, e, d)) |cl| {
+            const local = d2d.Matrix3x2F.mul(
+                d2d.Matrix3x2F.scaling(rw / d.width, rh / d.height),
+                d2d.Matrix3x2F.translation(r.left, r.top),
+            );
+            rt.setTransform(d2d.Matrix3x2F.mul(local, prev));
+            dc.drawImage(cl.image());
+            return;
+        }
+
+        // Direct vector playback fallback if CommandList / offscreen Bitmap1 creation failed.
+        const local = d2d.Matrix3x2F.mul(
+            d2d.Matrix3x2F.scaling(rw / d.width, rh / d.height),
+            d2d.Matrix3x2F.translation(r.left, r.top),
+        );
+        const full = d2d.Matrix3x2F.mul(local, prev);
+        d.draw(dc, .{ .a = full.m11, .b = full.m12, .c = full.m21, .d = full.m22, .e = full.dx, .f = full.dy }) catch {};
+    }
+
+    fn ensureSvgCommandList(s: *Store, rt: *d2d.HwndRenderTarget, main_dc: *qwin.d2d.DeviceContext, e: *Entry, d: *qdraw.Drawing) ?*qwin.d2d.CommandList {
+        if (e.svg_cmd_list) |cl| return cl;
+        const rec = s.ensureRecDc(rt, main_dc) orelse return null;
+        const cl = d.record(rec, .identity) catch return null;
+        e.svg_cmd_list = cl;
+        return cl;
+    }
+
+    fn ensureSvgBitmap(s: *Store, rt: *d2d.HwndRenderTarget, main_dc: *qwin.d2d.DeviceContext, e: *Entry, d: *qdraw.Drawing, dip_w: f32, dip_h: f32) ?*qwin.d2d.Bitmap1 {
+        const dpi_scale = s.paint_dpi / 96.0;
+        var fw = dip_w * dpi_scale;
+        var fh = dip_h * dpi_scale;
+        const longest = @max(fw, fh);
+        const cap: f32 = @floatFromInt(max_side);
+        if (longest > cap) {
+            fw *= cap / longest;
+            fh *= cap / longest;
+        }
+        const pw: u32 = @max(1, @as(u32, @intFromFloat(@round(fw))));
+        const ph: u32 = @max(1, @as(u32, @intFromFloat(@round(fh))));
+
+        if (e.svg_bm) |bm| {
+            // Reuse if exact match, or already re-rendered this frame (prevents ping-pong if
+            // the same heavy SVG appears at two sizes on one screen).
+            if ((e.svg_bm_w == pw and e.svg_bm_h == ph) or e.svg_bm_gen == s.paint_gen) return bm;
+        }
+
+        const rec = s.ensureRecDc(rt, main_dc) orelse return e.svg_bm;
+        const bm = rec.createBitmap(.{ .width = pw, .height = ph }, .{ .options = qwin.d2d.BITMAP_OPTIONS_TARGET }) catch return e.svg_bm;
+
+        rec.setTarget(bm.image());
+        defer rec.setTarget(null);
+        rec.setDpi(96);
+        rec.beginDraw();
+        rec.clear(.{ .r = 0, .g = 0, .b = 0, .a = 0 });
+        const draw_res = d.draw(rec, qdraw.Matrix.scale(@as(f32, @floatFromInt(pw)) / d.width, @as(f32, @floatFromInt(ph)) / d.height));
+        const end_res = rec.endDraw();
+        if (draw_res) |_| {} else |_| {
+            qwin.release(bm);
+            return e.svg_bm;
+        }
+        if (end_res) |_| {} else |_| {
+            qwin.release(bm);
+            return e.svg_bm;
+        }
+
+        if (e.svg_bm) |old| qwin.release(old);
+        e.svg_bm = bm;
+        e.svg_bm_w = pw;
+        e.svg_bm_h = ph;
+        e.svg_bm_gen = s.paint_gen;
+        return bm;
+    }
+
+    /// The render target is going away (D2DERR_RECREATE_TARGET): drop all device-dependent
+    /// resources. Raster images re-decode on the worker thread; SVGs keep their parsed
+    /// `qsvg.Document` and `qdraw.Drawing` and lazily re-record on the new device.
     pub fn releaseBitmaps(s: *Store) void {
+        s.endPaint();
+        s.releaseRecDc();
         for (s.entries.items) |*e| {
+            if (e.svg) {
+                e.releaseSvgDeviceCache();
+                continue;
+            }
             const b = e.bitmap orelse continue;
             d2d.release(b);
             e.bitmap = null;
             e.state = .pending;
             s.queue(e);
         }
+    }
+
+    fn entryMut(s: *Store, image_index: u32) ?*Entry {
+        if (image_index >= s.refs.items.len) return null;
+        return switch (s.refs.items[image_index]) {
+            .entry => |i| &s.entries.items[i],
+            else => null,
+        };
     }
 
     pub fn look(s: *const Store, image_index: u32) Look {
@@ -332,14 +646,66 @@ pub const Store = struct {
                     .w = @floatFromInt(e.info.w),
                     .h = @floatFromInt(e.info.h),
                     .bitmap = e.bitmap,
+                    .svg = e.svg and e.svg_drawing != null,
                 };
             },
         };
     }
+
+    /// Synchronously parses & builds all pending SVG entries (for unit/integration tests).
+    pub fn buildPendingSvgsForTest(s: *Store) void {
+        if (!@import("builtin").is_test) @compileError("test only");
+        _ = w.CoInitializeEx(null, w.COINIT_MULTITHREADED);
+        var sv: SvgWorker = .{};
+        defer sv.deinit();
+        const sig = s.currentThemeSig();
+        for (s.entries.items) |*e| {
+            if (!e.svg) continue;
+            const built = buildSvg(&sv, e.path, e.svg_doc, s.dark, s.fg, s.svg_vars);
+            if (built.parsed) |p| {
+                if (e.svg_doc) |old| old.release();
+                e.svg_doc = p;
+            }
+            freeDiags(e.diags);
+            e.diags = built.diags;
+            if (built.drawing) |d| {
+                e.releaseSvgDeviceCache();
+                if (e.svg_drawing) |old| {
+                    old.deinit();
+                    gpa.destroy(old);
+                }
+                e.svg_drawing = d;
+                e.svg_built_sig = sig;
+                e.state = .ready;
+            } else e.state = .failed;
+        }
+    }
 };
+
+fn isHeavySvg(d: *const qdraw.Drawing) bool {
+    return d.filters.items.len > 0 or d.commands.items.len >= heavy_command_threshold;
+}
+
+fn queryDeviceContext(rt: *d2d.HwndRenderTarget) ?*qwin.d2d.DeviceContext {
+    var out: ?*anyopaque = null;
+    const vt = @as(*const *const qwin.base.IUnknownVtbl, @ptrCast(@alignCast(rt))).*;
+    if (!qwin.base.succeeded(vt.QueryInterface(@ptrCast(rt), &IID_ID2D1DeviceContext, &out))) return null;
+    return @ptrCast(@alignCast(out));
+}
+
+fn clampDim(v: f32) u32 {
+    return @intFromFloat(@round(std.math.clamp(v, 1, 8192)));
+}
 
 fn sameColor(a: d2d.ColorF, b: d2d.ColorF) bool {
     return a.r == b.r and a.g == b.g and a.b == b.b and a.a == b.a;
+}
+
+fn themeSig(dark: bool, fg: d2d.ColorF, vars_sig: u64) u64 {
+    var h = std.hash.Wyhash.init(if (dark) 0x9e3779b97f4a7c15 else 0x517cc1b727220a95);
+    h.update(std.mem.asBytes(&fg));
+    h.update(std.mem.asBytes(&vars_sig));
+    return h.final();
 }
 
 fn hashVars(vars: []const stylem.SvgVar) u64 {
@@ -412,27 +778,25 @@ fn freeVars(vars: []qsvg.Theme.Variable) void {
     if (vars.len > 0) gpa.free(vars);
 }
 
-/// Worker-thread SVG state: initialised lazily on the first SVG so raster-only documents
-/// never spin up a WARP device.
+/// Worker-thread SVG state: DirectWrite font cache + WIC factory for embedded `<image>`.
+/// No WARP D3D11 device is created — SVGs play directly on the window's Direct2D device.
 const SvgWorker = struct {
     ctx: ?qsvg.Context = null,
-    renderer: ?qdraw.Renderer = null,
     failed: bool = false,
 
     fn ensure(self: *SvgWorker) bool {
-        if (self.ctx != null and self.renderer != null) return true;
+        if (self.ctx != null) return true;
         if (self.failed) return false;
         self.ctx = qsvg.Context.init(gpa, .{}) catch {
             self.failed = true;
             return false;
         };
-        self.renderer = qdraw.Renderer.init(.{}) catch {
-            self.ctx.?.deinit();
-            self.ctx = null;
-            self.failed = true;
-            return false;
-        };
         return true;
+    }
+
+    fn deinit(self: *SvgWorker) void {
+        if (self.ctx) |*c| c.deinit();
+        self.ctx = null;
     }
 };
 
@@ -472,52 +836,132 @@ const DirResolver = struct {
     }
 };
 
-const SvgRender = struct {
-    pixels: ?wic.Pixels = null,
+const SvgBuild = struct {
+    parsed: ?*ParsedSvg = null, // non-null only when freshly parsed (ownership transferred to Result)
+    drawing: ?*qdraw.Drawing = null,
     diags: []Diag = &.{},
 };
 
-/// Renders an SVG file with qwire to premultiplied BGRA at `px` (worker thread).
-fn renderSvg(sv: *SvgWorker, path: [:0]const u16, px: [2]u32, dark: bool, fg: d2d.ColorF, vars: []const qsvg.Theme.Variable) SvgRender {
+/// Parses (unless `existing_doc` is supplied) and builds an SVG into a device-independent
+/// vector `qdraw.Drawing` on the background worker thread.
+fn buildSvg(
+    sv: *SvgWorker,
+    path: [:0]const u16,
+    existing_doc: ?*const ParsedSvg,
+    dark: bool,
+    fg: d2d.ColorF,
+    vars: []const qsvg.Theme.Variable,
+) SvgBuild {
     if (!sv.ensure()) return .{};
-    const bytes = readFile(path) orelse return .{};
-    defer gpa.free(bytes);
 
-    var diags: qdiag.Diagnostics = .init(gpa);
-    defer diags.deinit();
+    var fresh_parsed: ?*ParsedSvg = null;
+    errdefer if (fresh_parsed) |p| p.release();
 
-    var doc = qsvg.Document.parse(gpa, bytes, .{ .diagnostics = &diags }) catch |err| {
-        if (diags.count() == 0) diags.add(.syntax, .unknown, "failed to parse SVG ({s})", .{@errorName(err)});
-        return .{ .pixels = null, .diags = copyDiags(&diags) };
+    const parsed: *const ParsedSvg = if (existing_doc) |p| p else blk: {
+        const bytes = readFile(path) orelse return .{};
+        defer gpa.free(bytes);
+
+        var parse_diags: qdiag.Diagnostics = .init(gpa);
+        defer parse_diags.deinit();
+
+        var doc = qsvg.Document.parse(gpa, bytes, .{ .diagnostics = &parse_diags }) catch |err| {
+            if (parse_diags.count() == 0) parse_diags.add(.syntax, .unknown, "failed to parse SVG ({s})", .{@errorName(err)});
+            return .{ .diags = copyDiags(&parse_diags) };
+        };
+
+        const p = gpa.create(ParsedSvg) catch {
+            doc.deinit();
+            return .{};
+        };
+        p.* = .{
+            .doc = doc,
+            .parse_diags = copyDiags(&parse_diags),
+        };
+        fresh_parsed = p;
+        break :blk p;
     };
-    defer doc.deinit();
+
+    var build_diags: qdiag.Diagnostics = .init(gpa);
+    defer build_diags.deinit();
 
     const dir_end = std.mem.lastIndexOfAny(u16, path, &.{ '\\', '/' }) orelse 0;
     var resolver_ctx: DirResolver = .{ .dir = path[0..dir_end] };
-    const pix = qsvg.renderToPixels(gpa, &sv.ctx.?, &sv.renderer.?, &doc, .{
-        .width = px[0],
-        .height = px[1],
+    const built = parsed.doc.build(gpa, &sv.ctx.?, .{
         .theme = .{
             .color_scheme = if (dark) .dark else .light,
             .current_color = .{ .r = fg.r, .g = fg.g, .b = fg.b, .a = fg.a },
             .variables = vars,
         },
-        .diagnostics = &diags,
+        .diagnostics = &build_diags,
         .resolver = .{ .context = @ptrCast(&resolver_ctx), .read = DirResolver.read },
     }) catch |err| {
-        if (diags.count() == 0) diags.add(.host, .unknown, "failed to render SVG ({s})", .{@errorName(err)});
-        return .{ .pixels = null, .diags = copyDiags(&diags) };
+        if (build_diags.count() == 0) build_diags.add(.host, .unknown, "failed to build SVG ({s})", .{@errorName(err)});
+        return .{
+            .parsed = fresh_parsed,
+            .drawing = null,
+            .diags = mergeDiags(parsed.parse_diags, &build_diags),
+        };
     };
+
+    const d = gpa.create(qdraw.Drawing) catch {
+        var tmp = built;
+        tmp.deinit();
+        return .{
+            .parsed = fresh_parsed,
+            .drawing = null,
+            .diags = mergeDiags(parsed.parse_diags, &build_diags),
+        };
+    };
+    d.* = built;
+
     return .{
-        .pixels = .{ .data = pix.data, .w = pix.width, .h = pix.height },
-        .diags = copyDiags(&diags),
+        .parsed = fresh_parsed,
+        .drawing = d,
+        .diags = mergeDiags(parsed.parse_diags, &build_diags),
     };
 }
 
-/// One background thread decoding images (and rendering SVGs) in document order.
+/// One background thread decoding raster images (WIC) and parsing/building vector SVGs (qwire).
 const worker = struct {
-    const Job = struct { id: u32, path: [:0]u16, svg_px: [2]u32, dark: bool, fg: d2d.ColorF, vars: []qsvg.Theme.Variable = &.{} }; // svg_px {0, 0}: raster image
-    pub const Result = struct { id: u32, pixels: ?wic.Pixels, diags: []Diag = &.{} };
+    const Job = struct {
+        id: u32,
+        path: [:0]u16,
+        svg: bool = false,
+        svg_doc: ?*ParsedSvg = null,
+        dark: bool = false,
+        fg: d2d.ColorF = .{ .r = 0, .g = 0, .b = 0 },
+        vars: []qsvg.Theme.Variable = &.{},
+        theme_sig: u64 = 0,
+
+        fn deinit(j: Job) void {
+            gpa.free(j.path);
+            freeVars(j.vars);
+            if (j.svg_doc) |p| p.release();
+        }
+    };
+
+    pub const Result = struct {
+        id: u32,
+        pixels: ?wic.Pixels = null,
+        parsed: ?*ParsedSvg = null,
+        drawing: ?*qdraw.Drawing = null,
+        theme_sig: u64 = 0,
+        diags: []Diag = &.{},
+
+        fn deinit(r: *Result) void {
+            if (r.pixels) |p| gpa.free(p.data);
+            if (r.parsed) |p| p.release();
+            if (r.drawing) |d| {
+                d.deinit();
+                gpa.destroy(d);
+            }
+            freeDiags(r.diags);
+            r.pixels = null;
+            r.parsed = null;
+            r.drawing = null;
+            r.diags = &.{};
+        }
+    };
 
     var lock: w.SRWLOCK = .{};
     var jobs: std.ArrayList(Job) = .empty; // guarded by `lock`
@@ -533,20 +977,41 @@ const worker = struct {
         _ = w.SetEvent(event.?); // jobs may have been queued before the window existed
     }
 
-    fn push(id: u32, path: [:0]const u16, svg_px: [2]u32, dark: bool, fg: d2d.ColorF, vars: []const qsvg.Theme.Variable) void {
-        const copy = gpa.dupeSentinel(u16, path, 0) catch return;
+    fn push(
+        id: u32,
+        path: [:0]const u16,
+        svg: bool,
+        svg_doc: ?*ParsedSvg,
+        dark: bool,
+        fg: d2d.ColorF,
+        vars: []const qsvg.Theme.Variable,
+        theme_sig: u64,
+    ) void {
+        const copy = gpa.dupeSentinel(u16, path, 0) catch {
+            if (svg_doc) |p| p.release();
+            return;
+        };
         const vcopy = cloneQVars(vars);
         w.AcquireSRWLockExclusive(&lock);
-        // A newer request for the same image replaces a queued one (e.g. while zooming).
+        // A newer request for the same image replaces a queued one (e.g. rapid theme switch).
         for (jobs.items, 0..) |j, k| if (j.id == id) {
-            gpa.free(j.path);
-            freeVars(j.vars);
+            j.deinit();
             _ = jobs.orderedRemove(k);
             break;
         };
-        jobs.append(gpa, .{ .id = id, .path = copy, .svg_px = svg_px, .dark = dark, .fg = fg, .vars = vcopy }) catch {
+        jobs.append(gpa, .{
+            .id = id,
+            .path = copy,
+            .svg = svg,
+            .svg_doc = svg_doc,
+            .dark = dark,
+            .fg = fg,
+            .vars = vcopy,
+            .theme_sig = theme_sig,
+        }) catch {
             gpa.free(copy);
             freeVars(vcopy);
+            if (svg_doc) |p| p.release();
         };
         w.ReleaseSRWLockExclusive(&lock);
         if (event) |e| _ = w.SetEvent(e);
@@ -555,10 +1020,7 @@ const worker = struct {
     fn cancelAll() void {
         w.AcquireSRWLockExclusive(&lock);
         defer w.ReleaseSRWLockExclusive(&lock);
-        for (jobs.items) |j| {
-            gpa.free(j.path);
-            freeVars(j.vars);
-        }
+        for (jobs.items) |j| j.deinit();
         jobs.clearRetainingCapacity();
     }
 
@@ -576,21 +1038,25 @@ const worker = struct {
         while (true) {
             _ = w.WaitForSingleObject(event.?, w.INFINITE);
             while (pop()) |job| {
-                const res: SvgRender = if (job.svg_px[0] > 0)
-                    renderSvg(&sv, job.path, job.svg_px, job.dark, job.fg, job.vars)
-                else
-                    .{ .pixels = if (f) |fac| wic.decode(fac, job.path, max_side, gpa) else null };
-                gpa.free(job.path);
-                freeVars(job.vars);
-                const r = gpa.create(Result) catch {
-                    if (res.pixels) |p| gpa.free(p.data);
-                    freeDiags(res.diags);
-                    continue;
-                };
-                r.* = .{ .id = job.id, .pixels = res.pixels, .diags = res.diags };
+                defer job.deinit();
+                const r = gpa.create(Result) catch continue;
+                if (job.svg) {
+                    const res = buildSvg(&sv, job.path, job.svg_doc, job.dark, job.fg, job.vars);
+                    r.* = .{
+                        .id = job.id,
+                        .parsed = res.parsed,
+                        .drawing = res.drawing,
+                        .theme_sig = job.theme_sig,
+                        .diags = res.diags,
+                    };
+                } else {
+                    r.* = .{
+                        .id = job.id,
+                        .pixels = if (f) |fac| wic.decode(fac, job.path, max_side, gpa) else null,
+                    };
+                }
                 if (w.PostMessageW(target.?, WM_IMAGE, 0, @bitCast(@intFromPtr(r))) == 0) {
-                    if (res.pixels) |p| gpa.free(p.data);
-                    freeDiags(res.diags);
+                    r.deinit();
                     gpa.destroy(r);
                 }
             }
@@ -726,12 +1192,7 @@ pub fn svgSize(bytes: []const u8) [2]u32 {
     } else if (height <= 0) {
         height = if (vb_w > 0) width * vb_h / vb_w else width;
     }
-    const clampv = struct {
-        fn f(v: f32) u32 {
-            return @intFromFloat(@round(std.math.clamp(v, 1, 8192)));
-        }
-    }.f;
-    return .{ clampv(width), clampv(height) };
+    return .{ clampDim(width), clampDim(height) };
 }
 
 /// Value of a name="value" (or 'value') attribute in a start tag.
@@ -775,13 +1236,76 @@ test "svg size from width/height, units and viewBox" {
     try std.testing.expectEqual([2]u32{ 32, 16 }, svgSize("<svg width=\"2em\" height=\"1em\">"));
 }
 
-test "render sample SVGs with qwire" {
+test "SVG parse once, rebuild on theme/variable change without re-parsing, and preserve parse diagnostics" {
     _ = w.CoInitializeEx(null, w.COINIT_MULTITHREADED);
     var sv: SvgWorker = .{};
+    defer sv.deinit();
+    try std.testing.expect(sv.ensure());
+
+    // SVG with no xmlns (triggers a parse diagnostic), color-scheme + light-dark(),
+    // currentColor, and a host CSS variable var(--accent).
+    const src =
+        \\<svg width="100" height="50" viewBox="0 0 100 50" style="color-scheme: light dark">
+        \\  <rect width="100" height="50" fill="light-dark(#ffffff, #101010)"/>
+        \\  <circle cx="25" cy="25" r="10" fill="currentColor"/>
+        \\  <circle cx="75" cy="25" r="10" fill="var(--accent, #0000ff)"/>
+        \\</svg>
+    ;
+    var parse_diags: qdiag.Diagnostics = .init(gpa);
+    defer parse_diags.deinit();
+    const doc = try qsvg.Document.parse(gpa, src, .{ .diagnostics = &parse_diags });
+    const parsed = try gpa.create(ParsedSvg);
+    parsed.* = .{ .doc = doc, .parse_diags = copyDiags(&parse_diags) };
+    defer parsed.release();
+    try std.testing.expect(parsed.parse_diags.len >= 1); // missing xmlns diagnostic
+
+    const light_vars = [_]qsvg.Theme.Variable{.{ .name = "--accent", .value = "#ff0000" }};
+    const dark_vars = [_]qsvg.Theme.Variable{.{ .name = "--accent", .value = "#00ff00" }};
+
+    const res_light = buildSvg(&sv, w.L("inline.svg"), parsed, false, .{ .r = 0.1, .g = 0.1, .b = 0.1 }, &light_vars);
+    defer freeDiags(res_light.diags);
+    try std.testing.expectEqual(@as(?*ParsedSvg, null), res_light.parsed); // reused existing ParsedSvg
+    const d_light = res_light.drawing orelse return error.TestUnexpectedResult;
     defer {
-        if (sv.renderer) |*r| r.deinit();
-        if (sv.ctx) |*c| c.deinit();
+        d_light.deinit();
+        gpa.destroy(d_light);
     }
+    try std.testing.expect(res_light.diags.len >= 1); // parse diagnostic preserved on rebuild
+
+    const res_dark = buildSvg(&sv, w.L("inline.svg"), parsed, true, .{ .r = 0.9, .g = 0.9, .b = 0.9 }, &dark_vars);
+    defer freeDiags(res_dark.diags);
+    const d_dark = res_dark.drawing orelse return error.TestUnexpectedResult;
+    defer {
+        d_dark.deinit();
+        gpa.destroy(d_dark);
+    }
+    try std.testing.expect(res_dark.diags.len >= 1);
+
+    // Verify light vs dark fills differ (bg white vs #101010, currentColor, and --accent red vs green).
+    try std.testing.expectEqual(@as(usize, 3), d_light.commands.items.len);
+    try std.testing.expectEqual(@as(usize, 3), d_dark.commands.items.len);
+    const bg_l = d_light.commands.items[0].fill.paint.solid;
+    const bg_d = d_dark.commands.items[0].fill.paint.solid;
+    try std.testing.expect(bg_l.r > 0.95 and bg_d.r < 0.15);
+    const cc_l = d_light.commands.items[1].fill.paint.solid;
+    const cc_d = d_dark.commands.items[1].fill.paint.solid;
+    try std.testing.expect(cc_l.r < 0.2 and cc_d.r > 0.8);
+    const acc_l = d_light.commands.items[2].fill.paint.solid;
+    const acc_d = d_dark.commands.items[2].fill.paint.solid;
+    try std.testing.expect(acc_l.r > 0.95 and acc_l.g < 0.05);
+    try std.testing.expect(acc_d.g > 0.95 and acc_d.r < 0.05);
+}
+
+test "build sample SVGs and play directly onto HwndRenderTarget (GPU + software) with device-loss recovery" {
+    _ = w.CoInitializeEx(null, w.COINIT_MULTITHREADED);
+    var sv: SvgWorker = .{};
+    defer sv.deinit();
+    try std.testing.expect(sv.ensure());
+
+    var d2f: ?*d2d.Factory = null;
+    try std.testing.expect(d2d.succeeded(d2d.D2D1CreateFactory(0, &d2d.Factory.iid, null, &d2f)));
+    defer d2d.release(d2f.?);
+
     const paths = [_][:0]const u16{
         w.L("samples\\images\\ok.svg"),
         w.L("samples\\images\\warn.svg"),
@@ -791,20 +1315,186 @@ test "render sample SVGs with qwire" {
         w.L("samples\\images\\features.svg"),
         w.L("samples\\images\\labelled.svg"),
     };
-    for (paths) |p| {
+
+    var store: Store = .{};
+    defer store.deinit();
+
+    for (paths, 0..) |p, idx| {
         const bytes = readFile(p) orelse return error.TestUnexpectedResult;
         defer gpa.free(bytes);
         const sz = svgSize(bytes);
-        const res = renderSvg(&sv, p, sz, false, .{ .r = 0.12, .g = 0.14, .b = 0.16 }, &.{});
-        defer freeDiags(res.diags);
-        const px = res.pixels orelse return error.TestUnexpectedResult;
-        defer gpa.free(px.data);
-        try std.testing.expectEqual(sz[0], px.w);
-        try std.testing.expectEqual(sz[1], px.h);
-        var non_zero: usize = 0;
-        for (px.data) |b| if (b != 0) {
-            non_zero += 1;
-        };
-        try std.testing.expect(non_zero > 0);
+        const built = buildSvg(&sv, p, null, false, .{ .r = 0.12, .g = 0.14, .b = 0.16 }, &.{});
+        const d = built.drawing orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(f32, @floatFromInt(sz[0])), @round(d.width));
+        try std.testing.expectEqual(@as(f32, @floatFromInt(sz[1])), @round(d.height));
+        try std.testing.expect(d.commands.items.len > 0);
+        try std.testing.expect(!isHeavySvg(d));
+
+        try store.entries.append(gpa, .{
+            .id = @intCast(idx + 1),
+            .path = try gpa.dupeSentinel(u16, p, 0),
+            .mtime = 1,
+            .info = .{ .w = sz[0], .h = sz[1], .orient = 1 },
+            .state = .ready,
+            .svg = true,
+            .svg_doc = built.parsed,
+            .svg_drawing = d,
+            .svg_built_sig = store.currentThemeSig(),
+            .diags = built.diags,
+        });
+        try store.refs.append(gpa, .{ .entry = @intCast(idx) });
     }
+
+    // Also add a filter-heavy SVG to exercise the device-local offscreen Bitmap1 fallback.
+    const filter_svg =
+        \\<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80">
+        \\  <defs><filter id="b"><feGaussianBlur stdDeviation="3"/></filter></defs>
+        \\  <rect x="10" y="10" width="100" height="60" fill="#0969da" filter="url(#b)"/>
+        \\</svg>
+    ;
+    var fdoc = try qsvg.Document.parse(gpa, filter_svg, .{});
+    defer fdoc.deinit();
+    const fdrawing = try gpa.create(qdraw.Drawing);
+    fdrawing.* = try fdoc.build(gpa, &sv.ctx.?, .{});
+    try std.testing.expect(isHeavySvg(fdrawing));
+    const filter_idx: u32 = @intCast(store.entries.items.len);
+    try store.entries.append(gpa, .{
+        .id = filter_idx + 1,
+        .path = try gpa.dupeSentinel(u16, w.L("filter.svg"), 0),
+        .mtime = 1,
+        .info = .{ .w = 120, .h = 80, .orient = 1 },
+        .state = .ready,
+        .svg = true,
+        .svg_drawing = fdrawing,
+        .svg_built_sig = store.currentThemeSig(),
+    });
+    try store.refs.append(gpa, .{ .entry = filter_idx });
+
+    const hwnd = w.CreateWindowExW(0, w.L("STATIC"), w.L(""), 0, 0, 0, 600, 400, null, null, null, null) orelse return error.TestUnexpectedResult;
+    defer _ = w.DestroyWindow(hwnd);
+
+    // Draw on both GPU (0) and software (1) HwndRenderTargets, simulating D2DERR_RECREATE_TARGET between them.
+    for ([_]u32{ 0, 1 }) |rt_type| {
+        var rt: ?*d2d.HwndRenderTarget = null;
+        const hr = d2f.?.vtbl.CreateHwndRenderTarget(d2f.?, &.{ .type = rt_type, .dpi_x = 144, .dpi_y = 144 }, &.{
+            .hwnd = hwnd,
+            .size = .{ .width = 600, .height = 400 },
+        }, &rt);
+        try std.testing.expect(d2d.succeeded(hr));
+        defer d2d.release(rt.?);
+
+        // Two zooms/frames to verify CommandList caching and Bitmap1 resize without leaks.
+        for ([_]f32{ 1.0, 1.75 }) |zoom| {
+            store.beginPaint(rt.?, 144);
+            defer store.endPaint();
+            rt.?.beginDraw();
+            rt.?.clear(.{ .r = 1, .g = 1, .b = 1 });
+            var y: f32 = 8;
+            for (0..store.refs.items.len) |i| {
+                const lk = store.look(@intCast(i));
+                try std.testing.expect(lk.svg);
+                const r: d2d.RectF = .{ .left = 8, .top = y, .right = 8 + lk.w * zoom, .bottom = y + lk.h * zoom };
+                store.drawSvg(@intCast(i), rt.?, r);
+                y += 30;
+            }
+            try std.testing.expect(d2d.succeeded(rt.?.endDraw()));
+        }
+
+        // Verify CommandLists were cached for normal SVGs and Bitmap1 for the filter SVG.
+        for (store.entries.items[0..paths.len]) |e| {
+            try std.testing.expect(e.svg_cmd_list != null);
+            try std.testing.expect(e.svg_bm == null);
+        }
+        try std.testing.expect(store.entries.items[filter_idx].svg_bm != null);
+        try std.testing.expect(store.entries.items[filter_idx].svg_cmd_list == null);
+
+        // Simulate D2DERR_RECREATE_TARGET: device caches are dropped, Drawings remain ready.
+        store.releaseBitmaps();
+        for (store.entries.items) |e| {
+            try std.testing.expectEqual(@as(?*qwin.d2d.CommandList, null), e.svg_cmd_list);
+            try std.testing.expectEqual(@as(?*qwin.d2d.Bitmap1, null), e.svg_bm);
+            try std.testing.expect(e.svg_drawing != null);
+            try std.testing.expectEqual(State.ready, e.state);
+        }
+    }
+}
+
+test "CommandList SVG playback clips to destination rect and produces crisp scaled pixels" {
+    _ = w.CoInitializeEx(null, w.COINIT_MULTITHREADED);
+    var sv: SvgWorker = .{};
+    defer sv.deinit();
+    try std.testing.expect(sv.ensure());
+
+    // Overflowing SVG: red rect extends well outside the 40x40 viewBox.
+    const overflow_svg =
+        \\<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40">
+        \\  <rect x="-40" y="-40" width="120" height="120" fill="#ff0000"/>
+        \\</svg>
+    ;
+    var doc = try qsvg.Document.parse(gpa, overflow_svg, .{});
+    defer doc.deinit();
+    var drawing = try doc.build(gpa, &sv.ctx.?, .{});
+    defer drawing.deinit();
+
+    var d2f: ?*d2d.Factory = null;
+    try std.testing.expect(d2d.succeeded(d2d.D2D1CreateFactory(0, &d2d.Factory.iid, null, &d2f)));
+    defer d2d.release(d2f.?);
+
+    const hwnd = w.CreateWindowExW(0, w.L("STATIC"), w.L(""), 0, 0, 0, 200, 200, null, null, null, null) orelse return error.TestUnexpectedResult;
+    defer _ = w.DestroyWindow(hwnd);
+
+    var rt: ?*d2d.HwndRenderTarget = null;
+    try std.testing.expect(d2d.succeeded(d2f.?.vtbl.CreateHwndRenderTarget(d2f.?, &.{ .type = 1, .dpi_x = 96, .dpi_y = 96 }, &.{
+        .hwnd = hwnd,
+        .size = .{ .width = 200, .height = 200 },
+    }, &rt)));
+    defer d2d.release(rt.?);
+
+    const main_dc = queryDeviceContext(rt.?) orelse return error.TestUnexpectedResult;
+    defer qwin.release(main_dc);
+    var dev: ?*qwin.d2d.Device = null;
+    main_dc.vtbl.GetDevice(main_dc, &dev);
+    defer qwin.release(dev.?);
+
+    const rec_dc = try dev.?.createDeviceContext();
+    defer qwin.release(rec_dc);
+    const cl = try drawing.record(rec_dc, .identity);
+    defer qwin.release(cl);
+
+    // Draw scaled 2x into [20, 100) x [30, 110) on a 160x160 target bitmap and read back pixels.
+    const canvas_dc = try dev.?.createDeviceContext();
+    defer qwin.release(canvas_dc);
+    const target = try canvas_dc.createBitmap(.{ .width = 160, .height = 160 }, .{ .options = qwin.d2d.BITMAP_OPTIONS_TARGET });
+    defer qwin.release(target);
+    const readback = try canvas_dc.createBitmap(.{ .width = 160, .height = 160 }, .{ .options = qwin.d2d.BITMAP_OPTIONS_CPU_READ | qwin.d2d.BITMAP_OPTIONS_CANNOT_DRAW });
+    defer qwin.release(readback);
+
+    canvas_dc.setTarget(target.image());
+    defer canvas_dc.setTarget(null);
+    canvas_dc.beginDraw();
+    canvas_dc.clear(.{ .r = 1, .g = 1, .b = 1, .a = 1 });
+    canvas_dc.pushAxisAlignedClip(.{ .left = 20, .top = 30, .right = 100, .bottom = 110 }, qwin.d2d.ANTIALIAS_MODE_ALIASED);
+    canvas_dc.setTransform(.{ .m11 = 2, .m22 = 2, .dx = 20, .dy = 30 });
+    canvas_dc.drawImage(cl.image());
+    canvas_dc.setTransform(.identity);
+    canvas_dc.popAxisAlignedClip();
+    try canvas_dc.endDraw();
+
+    try readback.copyFrom(target);
+    const mapped = try readback.map();
+    defer readback.unmap();
+    const px = struct {
+        fn at(m: qwin.d2d.MappedRect, x: usize, y: usize) [4]u8 {
+            return m.bits[y * m.pitch + x * 4 ..][0..4].*;
+        }
+    }.at;
+    // Inside [20, 100) x [30, 110): pure red (BGRA = 0, 0, 255, 255).
+    try std.testing.expectEqual([4]u8{ 0, 0, 255, 255 }, px(mapped, 60, 70));
+    try std.testing.expectEqual([4]u8{ 0, 0, 255, 255 }, px(mapped, 21, 31));
+    try std.testing.expectEqual([4]u8{ 0, 0, 255, 255 }, px(mapped, 98, 108));
+    // Outside the destination rect: clipped cleanly to pure white background (255, 255, 255, 255).
+    try std.testing.expectEqual([4]u8{ 255, 255, 255, 255 }, px(mapped, 15, 70));
+    try std.testing.expectEqual([4]u8{ 255, 255, 255, 255 }, px(mapped, 105, 70));
+    try std.testing.expectEqual([4]u8{ 255, 255, 255, 255 }, px(mapped, 60, 25));
+    try std.testing.expectEqual([4]u8{ 255, 255, 255, 255 }, px(mapped, 60, 115));
 }

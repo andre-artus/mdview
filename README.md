@@ -67,9 +67,14 @@ open with their default app, and you're asked first for programs and scripts. ht
 Images: a paragraph containing only images (local files: PNG, JPEG, GIF, BMP, TIFF and whatever else Windows can decode,
 plus SVG)
 shows them at natural size, scaled down to fit and laid out side by side. Phone photos are rotated per their EXIF tag.
-Sizes are read when the document loads; pixels are decoded on a background thread (downscaled to at most 2048 px),
-and kept across live reloads. SVG is rendered by `qwire` on the same thread at the on-screen size (re-rendered
-on zoom, DPI, or light/dark theme changes): text with system fonts, CSS stylesheets, `prefers-color-scheme` and `currentColor`, filters, masks, patterns, markers, and `paint-order`. Missing and remote images show their alt text in a box. Images inside text (icons, badges, in table cells
+Sizes are read when the document loads; raster pixels are decoded on a background thread (downscaled to at most 2048 px)
+and kept across live reloads. SVGs are parsed once into `qwire`'s `Document` and built into a vector `Drawing` on the
+background thread, then played directly onto the window's Direct2D device context via a cached `ID2D1CommandList`
+(with a device-local offscreen bitmap cache for filter-intensive or unusually complex SVGs) — staying razor-sharp at
+every zoom and DPI with no re-rasterization on zoom, clean device-loss recovery, and live reload when SVG files change.
+Theme and `:root` CSS variable changes rebuild SVGs from the cached `Document` without re-parsing XML: text with system
+fonts, CSS stylesheets, `prefers-color-scheme` and `currentColor`, filters, masks, patterns, markers, and `paint-order`.
+Missing and remote images show their alt text in a box. Images inside text (icons, badges, in table cells
 and headings) sit on the baseline at their natural size; a picture inside a link follows that link.
 
 Math: `$...$` inline (sits in the text; lines with tall formulas grow), `$$...$$` on its own line and ```` ```math ````
@@ -115,7 +120,7 @@ also forwarded to SVG diagrams as host `var()` values.
 | `src/main.zig` | Window, message loop, scrolling, file loading, links, history, live reload |
 | `src/doc.zig` | `vellum` push events → flat blocks with styled UTF-16 runs, anchors, YAML front matter (no Windows deps, has tests) |
 | `src/view.zig` | Block layout with DirectWrite, painting with Direct2D, hit-testing |
-| `src/images.zig`, `src/wic.zig` | Image cache, background decoding (WIC; `qwire` for SVG), EXIF orientation |
+| `src/images.zig`, `src/wic.zig` | Image cache, background WIC decoding & `qwire` SVG parse/build, direct D2D vector SVG playback, EXIF orientation |
 | `src/math.zig` | LaTeX math: `qwire` glue, formula cache, inline objects |
 | `src/style.zig` | Document/project CSS styling (`mdview.css`, front-matter `css:`) via `qwire` CSS |
 | `src/warnings.zig` | Deduplicated document warnings (UTF-8, Markdown, math, SVG, CSS) |

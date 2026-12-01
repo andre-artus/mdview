@@ -761,7 +761,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             const t = lastWriteTime(app.path[0..app.path_len :0]);
             if (t == 0) {
                 _ = w.SetTimer(hwnd, TIMER_RELOAD, 250, null); // mid atomic-save; retry
-            } else if (t != app.file_time or stylesheetsChanged()) {
+            } else if (t != app.file_time or stylesheetsChanged() or app.imgs.filesChanged()) {
                 _ = loadFile(app.path[0..app.path_len], true);
             }
             return 0;
@@ -819,9 +819,17 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             return @bitCast(@intFromPtr(app.find_brush));
         },
         images.WM_IMAGE => {
-            if (app.imgs.onDecoded(lp)) {
-                refreshWarnings(false);
-                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            switch (app.imgs.onDecoded(lp)) {
+                .none => {},
+                .repaint => {
+                    refreshWarnings(false);
+                    _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                },
+                .relayout => {
+                    app.laid_w = -1;
+                    refreshWarnings(false);
+                    _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                },
             }
             return 0;
         },
@@ -1336,7 +1344,6 @@ fn relayout() void {
     const t0 = qpc();
     refreshWarnings(true);
     const h_before = app.banner_h;
-    app.imgs.setScale(app.dpi / 96 * app.res.zoom); // SVGs render at the on-screen size
     app.v.build(&app.res, d, &app.imgs, contentW(), chromeH());
     app.laid_w = contentW();
     if (place) |pl| if (pl.block < app.v.items.len) {

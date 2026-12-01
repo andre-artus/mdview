@@ -1149,10 +1149,12 @@ pub const View = struct {
     }
 
     /// `x_off`: where the content area starts (right of the TOC panel, if open).
-    pub fn paint(v: *const View, rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, imgs: *const images.Store, hl: Highlights, x_off: f32, scroll: f32, view_h: f32) void {
+    pub fn paint(v: *const View, rt: *d2d.HwndRenderTarget, res: *const Res, doc: *const dm.Doc, imgs: *images.Store, hl: Highlights, x_off: f32, scroll: f32, view_h: f32) void {
         rt.setTransform(.translation(x_off, -scroll));
         math.beginPaint(rt, res.scratch.?, res.palette.get(.text));
         defer math.endPaint();
+        imgs.beginPaint(rt, hl.dpi);
+        defer imgs.endPaint();
         img_paint = .{ .rt = rt, .res = res, .imgs = imgs };
         defer img_paint = null;
         const top = scroll - 8;
@@ -1719,7 +1721,7 @@ fn makeText(res: *Res, doc: *const dm.Doc, text: dm.Span, runs: dm.Span, fmt: ?*
 /// Set during View.build / View.paint for the inline image objects.
 var layout_imgs: ?*const images.Store = null;
 var layout_arena: ?std.mem.Allocator = null;
-var img_paint: ?struct { rt: *d2d.HwndRenderTarget, res: *const Res, imgs: *const images.Store } = null;
+var img_paint: ?struct { rt: *d2d.HwndRenderTarget, res: *const Res, imgs: *images.Store } = null;
 
 /// A picture in the text flow: replaces its "[alt]" placeholder, sits on the baseline.
 const ImgObj = extern struct {
@@ -1785,8 +1787,11 @@ fn imgDraw(obj: *d2d.InlineObject, _: ?*anyopaque, _: ?*anyopaque, x: f32, y: f3
     const ctx = img_paint orelse return 0;
     const o = imgOf(obj);
     const r: d2d.RectF = .{ .left = x, .top = y, .right = x + o.w, .bottom = y + o.h };
-    if (ctx.imgs.look(o.index).bitmap) |bm| {
+    const look = ctx.imgs.look(o.index);
+    if (look.bitmap) |bm| {
         ctx.rt.drawBitmap(bm, r);
+    } else if (look.svg) {
+        ctx.imgs.drawSvg(o.index, ctx.rt, r);
     } else {
         ctx.rt.fillRoundedRect(r, 3, ctx.res.brush(.code_bg)); // still decoding
     }
@@ -1990,12 +1995,14 @@ fn makeAltText(res: *Res, doc: *const dm.Doc, img: dm.Image, state: images.State
     return res.dw.createTextLayout(buf[0..n], f, @max(40, max_w));
 }
 
-fn paintImages(rt: *d2d.HwndRenderTarget, res: *const Res, imgs: *const images.Store, it: Item) void {
+fn paintImages(rt: *d2d.HwndRenderTarget, res: *const Res, imgs: *images.Store, it: Item) void {
     for (it.boxes) |bx| {
         const r: d2d.RectF = .{ .left = it.x + bx.x, .top = it.y + bx.y, .right = it.x + bx.x + bx.w, .bottom = it.y + bx.y + bx.h };
         const look = imgs.look(bx.img);
         if (look.bitmap) |bm| {
             rt.drawBitmap(bm, r);
+        } else if (look.svg) {
+            imgs.drawSvg(bx.img, rt, r);
         } else if (bx.alt) |l| {
             rt.fillRoundedRect(r, theme.radius, res.brush(.code_bg));
             rt.drawRoundedRect(r, theme.radius, res.brush(.rule), 1);
@@ -2180,5 +2187,84 @@ test "view checkbox hit-testing and vector Direct2D rendering" {
             v.paint(rt.?, &res, doc, &imgs, .{ .dpi = dpi }, 0, 0, 400);
             try std.testing.expect(d2d.succeeded(rt.?.endDraw()));
         }
+    }
+}
+
+test "view paints block and inline SVGs directly onto Direct2D across zooms and device loss" {
+    var d2f: ?*d2d.Factory = null;
+    try std.testing.expect(d2d.succeeded(d2d.D2D1CreateFactory(0, &d2d.Factory.iid, null, &d2f)));
+    defer d2d.release(d2f.?);
+
+    var dw: ?*d2d.DWriteFactory = null;
+    try std.testing.expect(d2d.succeeded(d2d.DWriteCreateFactory(0, &d2d.DWriteFactory.iid, &dw)));
+    defer d2d.release(dw.?);
+
+    var res: Res = .{ .dw = dw.?, .mono = L("Consolas") };
+    res.buildFormats();
+    defer res.releaseFormats();
+
+    const src =
+        \\### ![ok](samples/images/ok.svg) Heading with inline SVG
+        \\
+        \\Inline icon ![ok](samples/images/ok.svg) and badge ![badge](samples/images/badge.svg) in text.
+        \\
+        \\| Icon | Label |
+        \\|---|---|
+        \\| ![warn](samples/images/warn.svg) | Table inline SVG |
+        \\
+        \\![Features](samples/images/features.svg)
+        \\
+    ;
+    const doc = try dm.parse(std.testing.allocator, src, .github);
+    defer doc.deinit();
+
+    const resolve = struct {
+        fn f(rel: []const u8, buf: *[w32.MAX_PATH_W]u16) ?[:0]const u16 {
+            if (rel.len + 1 >= buf.len) return null;
+            for (rel, 0..) |c, i| buf[i] = if (c == '/') '\\' else c;
+            buf[rel.len] = 0;
+            return buf[0..rel.len :0];
+        }
+    }.f;
+
+    var imgs: images.Store = .{};
+    defer imgs.deinit();
+    imgs.sync(doc, resolve);
+    imgs.buildPendingSvgsForTest();
+    for (0..doc.images.items.len) |k| {
+        const lk = imgs.look(@intCast(k));
+        try std.testing.expect(lk.svg and lk.state == .ready);
+    }
+
+    const hwnd = w32.CreateWindowExW(0, w32.L("STATIC"), w32.L(""), 0, 0, 0, 700, 600, null, null, null, null) orelse return error.TestUnexpectedResult;
+    defer _ = w32.DestroyWindow(hwnd);
+
+    for ([_]u32{ 0, 1 }) |rt_type| {
+        var rt: ?*d2d.HwndRenderTarget = null;
+        const hr = d2f.?.vtbl.CreateHwndRenderTarget(d2f.?, &.{ .type = rt_type, .dpi_x = 144, .dpi_y = 144 }, &.{
+            .hwnd = hwnd,
+            .size = .{ .width = 700, .height = 600 },
+        }, &rt);
+        try std.testing.expect(d2d.succeeded(hr));
+        defer d2d.release(rt.?);
+
+        res.createBrushes(rt.?, &theme.light);
+        defer res.releaseBrushes();
+
+        for ([_]f32{ 1.0, 1.8 }) |zoom| {
+            res.zoom = zoom;
+            res.buildFormats();
+            var v: View = .{};
+            defer v.release();
+            v.build(&res, doc, &imgs, 680, 36);
+            var scroll: f32 = 0;
+            _ = v.realize(&res, doc, &imgs, &scroll, 36, 600);
+
+            rt.?.beginDraw();
+            rt.?.clear(theme.light.get(.bg));
+            v.paint(rt.?, &res, doc, &imgs, .{ .dpi = 144 }, 0, 0, 600);
+            try std.testing.expect(d2d.succeeded(rt.?.endDraw()));
+        }
+        imgs.releaseBitmaps();
     }
 }

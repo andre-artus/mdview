@@ -52,7 +52,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run parser and image tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
-    // SVG size parsing and rendering tests in images.zig.
+    // SVG size parsing and vector playback tests in images.zig.
     const img_mod = b.createModule(.{
         .root_source_file = b.path("src/images.zig"),
         .target = target,
@@ -62,7 +62,8 @@ pub fn build(b: *std.Build) void {
     img_mod.addImport("qdraw", qwire.module("draw"));
     img_mod.addImport("qdiag", qwire.module("diag"));
     img_mod.addImport("qcss", qwire.module("css"));
-    for ([_][]const u8{ "user32", "kernel32", "ole32" }) |lib| img_mod.linkSystemLibrary(lib, .{});
+    img_mod.addImport("qwin", qwire.module("win"));
+    for ([_][]const u8{ "user32", "kernel32", "ole32", "d2d1", "dwrite" }) |lib| img_mod.linkSystemLibrary(lib, .{});
     const img_tests = b.addTest(.{ .root_module = img_mod });
     test_step.dependOn(&b.addRunArtifact(img_tests).step);
 
