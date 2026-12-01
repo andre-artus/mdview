@@ -56,7 +56,7 @@ Caret & selection: clicking directly on text places a temporary caret (dismissed
 
 Checkable task lists: GFM `- [ ]` / `- [x]` checkboxes are drawn as crisp Direct2D vector checkboxes with hover feedback and a hand cursor. Clicking a checkbox (or pressing `Space`, or `Enter` when not on a link, while a caret is inside a task item) patches only the single `' '` / `'x'` / `'X'` byte in place on disk using `vellum`'s exact UTF-8 byte offset — preserving formatting, UTF-8 BOM, and CRLF/LF line endings without scroll jumps. Before writing, `mdview` checks the file size, timestamp, and `[ ]`/`[x]` bytes on disk: external modifications reload cleanly with a warning bar notice, read-only/locked write failures are reported in the warning bar, and `Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`) undo or redo recent toggles per document.
 
-Links: `#anchors` scroll to headings (GitHub slugs) and explicit HTML anchors (`<a id="..."></a>`, `<a id="..."/>`, `<a name="...">`, or `id="..."` on HTML tags, including inline inside tables). Relative `.md` links open in place (and scroll to any `#fragment`). Other local files
+Links: `#anchors` scroll to headings (GitHub slugs), native `{#id}` anchor attributes (heading trailing `{#id}`, bracketed spans `[text]{#id}`, inline `{#id}`, and standalone `{#id}` lines in GFM/Obsidian modes), and explicit HTML anchors (`<a id="..."></a>`, `<a id="..."/>`, `<a name="...">`, or `id="..."` on HTML tags, including inline inside tables). Relative `.md` links open in place (and scroll to any `#fragment`). Other local files
 open with their default app, and you're asked first for programs and scripts. http(s) and mailto links open in the browser.
 
 - Links that stay in mdview (anchors, local Markdown) are blue.
