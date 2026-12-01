@@ -5,7 +5,7 @@
   <line x1="48" y1="180" x2="380" y2="180" stroke="light-dark(#6b7785, #8b949e)" stroke-width="1.5"/>
   <line x1="48" y1="180" x2="48" y2="26" stroke="light-dark(#6b7785, #8b949e)" stroke-width="1.5"/>
 
-  <!-- Projection shaded triangle using host :root var(--diagram-fill) -->
+  <!-- Projection shaded triangle using host :root diagram fill variable -->
   <polygon points="48,180 288,180 288,68" fill="var(--diagram-fill, #dcebf6)" fill-opacity="0.7"/>
 
   <!-- Right-angle marker -->

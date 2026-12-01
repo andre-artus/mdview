@@ -1358,6 +1358,7 @@ test "build sample SVGs and play directly onto HwndRenderTarget (GPU + software)
         w.L("samples\\images\\fractions.svg"),
         w.L("samples\\images\\features.svg"),
         w.L("samples\\images\\labelled.svg"),
+        w.L("samples\\project\\diagram.svg"),
     };
 
     var store: Store = .{};
@@ -1369,6 +1370,7 @@ test "build sample SVGs and play directly onto HwndRenderTarget (GPU + software)
         const sz = svgSize(bytes);
         const built = buildSvg(&sv, p, null, false, .{ .r = 0.12, .g = 0.14, .b = 0.16 }, &.{});
         const d = built.drawing orelse return error.TestUnexpectedResult;
+        if (idx == paths.len - 1) try std.testing.expectEqual(@as(usize, 0), built.diags.len);
         try std.testing.expectEqual(@as(f32, @floatFromInt(sz[0])), @round(d.width));
         try std.testing.expectEqual(@as(f32, @floatFromInt(sz[1])), @round(d.height));
         try std.testing.expect(d.commands.items.len > 0);
