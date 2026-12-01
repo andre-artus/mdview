@@ -83,6 +83,7 @@ pub const SW_SHOWNORMAL = 1;
 pub const HTCLIENT = 1;
 pub const IDC_ARROW: usize = 32512;
 pub const IDC_HAND: usize = 32649;
+pub const IDC_SIZEALL: usize = 32646;
 pub const IDI_APPLICATION: usize = 32512;
 
 /// Our path buffer size (long paths beyond MAX_PATH, but not the full 32K).
@@ -107,6 +108,10 @@ pub const VK_MENU = 0x12;
 pub const VK_SHIFT = 0x10;
 pub const VK_OEM_PLUS = 0xBB;
 pub const VK_OEM_MINUS = 0xBD;
+pub const VK_OEM_4 = 0xDB; // '['
+pub const VK_OEM_6 = 0xDD; // ']'
+pub const VK_NUMPAD0 = 0x60;
+pub const VK_NUMPAD1 = 0x61;
 pub const VK_ADD = 0x6B;
 pub const VK_SUBTRACT = 0x6D;
 pub const MK_CONTROL = 0x8;

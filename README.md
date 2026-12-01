@@ -9,7 +9,7 @@ Design principles (source-first warnings, installed fonts, project styling): [do
 
 ```powershell
 zig build -Doptimize=ReleaseSmall      # zig-out\bin\mdview.exe
-zig build -j1 test                     # parser, image, math, style, warnings, path, scrollbar, task, and view tests
+zig build -j1 test                     # parser, image, lightbox, math, style, warnings, path, scrollbar, task, and view tests
 zig build run -- samples\sample.md
 .\scripts\update-release.ps1           # build into zig-out\test, update zig-out\release (even while it's open)
 ```
@@ -49,7 +49,8 @@ mdview.exe --help          # or -h, /?: this list (in the console it was started
 | Ctrl+A, Ctrl+C | Select all, copy (plain text; tables tab-separated, formulas as LaTeX) |
 | Ctrl+F, Enter / Shift+Enter, F3 / Shift+F3 | Find (all matches highlighted), next / previous |
 | Ctrl+1 / 2 / 3 | CommonMark / GFM / Obsidian (wiki links) |
-| Esc | Close find box, else warnings drawer, else clear selection, else dismiss caret, else close window |
+| Double-click block SVG | Open full-window vector SVG zoom lightbox (wheel or +/− zoom, drag or arrows pan, `0`/`Home` fit, `1` 100%, double-click fit/2.5×, `PgUp`/`PgDn`, `[`/`]`, or `←`/`→` step diagrams) |
+| Esc | Close SVG lightbox, else find box, else warnings drawer, else clear selection, else dismiss caret, else close window |
 | Ctrl+F4, Alt+F4 | Close |
 
 Caret & selection: clicking directly on text places a temporary caret (dismissed on `Esc`, ~8 s idle, or when scrolled out of view with the mouse wheel); clicking a blank margin focuses the window without placing a caret. `F7` toggles persistent Caret Browsing starting from the first visible text block. `Ctrl+W` expands the selection structurally from the active selection, caret, or text under the mouse pointer, and `Ctrl+Shift+W` shrinks back along the exact expansion history.
@@ -75,7 +76,10 @@ every zoom and DPI with no re-rasterization on zoom, clean device-loss recovery,
 Theme and `:root` CSS variable changes rebuild SVGs from the cached `Document` without re-parsing XML: text with system
 fonts, CSS stylesheets, `prefers-color-scheme` and `currentColor`, filters, masks, patterns, markers, and `paint-order`.
 Missing and remote images show their alt text in a box. Images inside text (icons, badges, in table cells
-and headings) sit on the baseline at their natural size; a picture inside a link follows that link.
+and headings) sit on the baseline at their natural size; a picture inside a link follows that link. Double-clicking any
+block-level SVG opens a full-window vector lightbox to zoom (cursor-anchored wheel, `+`/`−`, double-click toggle
+fit/2.5×, `0`/`Home` fit, `1` 100%), pan (drag or arrow keys), and step through all block SVGs in the document
+(`PgUp`/`PgDn`, `[`/`]`, `←`/`→`, or on-screen buttons).
 
 Math: `$...$` inline (sits in the text; lines with tall formulas grow), `$$...$$` on its own line and ```` ```math ````
 blocks are centred display formulas. Rendered by `qwire` with Cambria Math (OpenType `MATH`) directly onto Direct2D/DirectWrite. Formulas `qwire` can't parse show their source in red. Supports standard LaTeX/AMS math, `\color`/`\textcolor`/`\definecolor`, matrices, `\begin{cases}`, `\begin{align}`, `\begin{CD}`, and more.
@@ -121,6 +125,7 @@ also forwarded to SVG diagrams as host `var()` values.
 | `src/doc.zig` | `vellum` push events → flat blocks with styled UTF-16 runs, anchors, YAML front matter (no Windows deps, has tests) |
 | `src/view.zig` | Block layout with DirectWrite, painting with Direct2D, hit-testing |
 | `src/images.zig`, `src/wic.zig` | Image cache, background WIC decoding & `qwire` SVG parse/build, direct D2D vector SVG playback, EXIF orientation |
+| `src/lightbox.zig` | Full-window Direct2D SVG vector zoom lightbox (cursor-anchored zoom, pan, diagram stepping) |
 | `src/math.zig` | LaTeX math: `qwire` glue, formula cache, inline objects |
 | `src/style.zig` | Document/project CSS styling (`mdview.css`, front-matter `css:`) via `qwire` CSS |
 | `src/warnings.zig` | Deduplicated document warnings (UTF-8, Markdown, math, SVG, CSS) |

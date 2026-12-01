@@ -513,38 +513,61 @@ pub const Store = struct {
     /// clipped to `r`. Uses a lazily recorded `ID2D1CommandList` for vector sharpness at every
     /// zoom/DPI, or a device-local offscreen `ID2D1Bitmap1` cache for heavy/filter SVGs.
     pub fn drawSvg(s: *Store, image_index: u32, rt: *d2d.HwndRenderTarget, r: d2d.RectF) void {
+        s.drawSvgImpl(image_index, rt, r, null, false);
+    }
+
+    /// Plays a vector SVG into `r`, clipped to the intersection of `r` and `viewport`, keeping
+    /// full vector crispness even at very high lightbox zoom levels (bypassing the 2048 px
+    /// bitmap cap on heavy/filter SVGs when zoomed past it).
+    pub fn drawSvgVector(s: *Store, image_index: u32, rt: *d2d.HwndRenderTarget, r: d2d.RectF, viewport: d2d.RectF) void {
+        s.drawSvgImpl(image_index, rt, r, viewport, true);
+    }
+
+    fn drawSvgImpl(s: *Store, image_index: u32, rt: *d2d.HwndRenderTarget, r: d2d.RectF, viewport: ?d2d.RectF, prefer_vector: bool) void {
         const e = s.entryMut(image_index) orelse return;
         const d = e.svg_drawing orelse return;
         const rw = r.right - r.left;
         const rh = r.bottom - r.top;
         if (!(rw > 0) or !(rh > 0) or !(d.width > 0) or !(d.height > 0)) return;
 
+        const clip: d2d.RectF = if (viewport) |vp| .{
+            .left = @max(r.left, vp.left),
+            .top = @max(r.top, vp.top),
+            .right = @min(r.right, vp.right),
+            .bottom = @min(r.bottom, vp.bottom),
+        } else r;
+        if (!(clip.right > clip.left) or !(clip.bottom > clip.top)) return;
+
         const cached_dc: ?*qwin.d2d.DeviceContext = if (s.paint_rt == rt) s.paint_dc else null;
         const dc = cached_dc orelse (queryDeviceContext(rt) orelse return);
         defer if (cached_dc == null) qwin.release(dc);
 
-        rt.pushClip(r);
+        rt.pushClip(clip);
         defer rt.popClip();
 
         const prev = rt.getTransform();
         defer rt.setTransform(prev);
 
-        if (isHeavySvg(d)) {
+        const heavy = isHeavySvg(d);
+        const fits_bitmap_cap = @max(rw, rh) * (s.paint_dpi / 96.0) <= @as(f32, @floatFromInt(max_side));
+        if (heavy and (!prefer_vector or fits_bitmap_cap)) {
             if (s.ensureSvgBitmap(rt, dc, e, d, rw, rh)) |bm| {
                 dc.drawBitmap(bm, .{ .left = r.left, .top = r.top, .right = r.right, .bottom = r.bottom }, 1, false);
                 return;
             }
-        } else if (s.ensureSvgCommandList(rt, dc, e, d)) |cl| {
-            const local = d2d.Matrix3x2F.mul(
-                d2d.Matrix3x2F.scaling(rw / d.width, rh / d.height),
-                d2d.Matrix3x2F.translation(r.left, r.top),
-            );
-            rt.setTransform(d2d.Matrix3x2F.mul(local, prev));
-            dc.drawImage(cl.image());
-            return;
+        } else if (!heavy) {
+            if (s.ensureSvgCommandList(rt, dc, e, d)) |cl| {
+                const local = d2d.Matrix3x2F.mul(
+                    d2d.Matrix3x2F.scaling(rw / d.width, rh / d.height),
+                    d2d.Matrix3x2F.translation(r.left, r.top),
+                );
+                rt.setTransform(d2d.Matrix3x2F.mul(local, prev));
+                dc.drawImage(cl.image());
+                return;
+            }
         }
 
-        // Direct vector playback fallback if CommandList / offscreen Bitmap1 creation failed.
+        // Direct vector playback (also used when heavy/filter SVGs are zoomed past max_side).
         const local = d2d.Matrix3x2F.mul(
             d2d.Matrix3x2F.scaling(rw / d.width, rh / d.height),
             d2d.Matrix3x2F.translation(r.left, r.top),
@@ -631,6 +654,27 @@ pub const Store = struct {
         return switch (s.refs.items[image_index]) {
             .entry => |i| &s.entries.items[i],
             else => null,
+        };
+    }
+
+    /// True if `image_index` is a valid local SVG (ready or still building on the worker).
+    pub fn isSvgImage(s: *const Store, image_index: u32) bool {
+        if (image_index >= s.refs.items.len) return false;
+        return switch (s.refs.items[image_index]) {
+            .entry => |i| blk: {
+                const e = s.entries.items[i];
+                break :blk e.svg and (e.state == .ready or e.state == .pending);
+            },
+            else => false,
+        };
+    }
+
+    /// UTF-8 basename of `image_index` for display in UI chrome (e.g. the SVG lightbox).
+    pub fn nameUtf8(s: *const Store, image_index: u32, buf: []u8) []const u8 {
+        if (image_index >= s.refs.items.len) return "image.svg";
+        return switch (s.refs.items[image_index]) {
+            .entry => |i| basenameUtf8(s.entries.items[i].path, buf),
+            else => "image.svg",
         };
     }
 

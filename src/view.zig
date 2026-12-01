@@ -1109,6 +1109,18 @@ pub const View = struct {
         return null;
     }
 
+    /// Document image index of the block-level SVG under document-space point `(x, y)`, if any.
+    pub fn blockSvgAt(v: *const View, doc: *const dm.Doc, imgs: *const images.Store, x: f32, y: f32) ?u32 {
+        const i = v.itemAt(y) orelse return null;
+        const it = v.items[i];
+        if (doc.blocks.items[i].kind != .images) return null;
+        for (it.boxes) |bx| {
+            if (x < it.x + bx.x or x >= it.x + bx.x + bx.w or y < it.y + bx.y or y >= it.y + bx.y + bx.h) continue;
+            return if (imgs.isSvgImage(bx.img)) bx.img else null;
+        }
+        return null;
+    }
+
     pub fn linkAt(v: *const View, doc: *const dm.Doc, imgs: *const images.Store, x: f32, y: f32) ?u32 {
         const i = v.itemAt(y) orelse return null;
         const it = v.items[i];
@@ -2259,6 +2271,13 @@ test "view paints block and inline SVGs directly onto Direct2D across zooms and 
             v.build(&res, doc, &imgs, 680, 36);
             var scroll: f32 = 0;
             _ = v.realize(&res, doc, &imgs, &scroll, 36, 600);
+
+            // Last block is the block-level SVG (features.svg): blockSvgAt hits its box, misses margin & inline text.
+            const img_blk = v.items[v.items.len - 1];
+            const bx = img_blk.boxes[0];
+            try std.testing.expectEqual(@as(?u32, bx.img), v.blockSvgAt(doc, &imgs, img_blk.x + bx.x + 10, img_blk.y + bx.y + 10));
+            try std.testing.expectEqual(@as(?u32, null), v.blockSvgAt(doc, &imgs, 2, img_blk.y + 10));
+            try std.testing.expectEqual(@as(?u32, null), v.blockSvgAt(doc, &imgs, v.items[1].tx + 5, v.items[1].ty + 5));
 
             rt.?.beginDraw();
             rt.?.clear(theme.light.get(.bg));
