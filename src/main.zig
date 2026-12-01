@@ -12,6 +12,7 @@ const scrollbar = @import("scrollbar.zig");
 const tocm = @import("toc.zig");
 const filesm = @import("files.zig");
 const images = @import("images.zig");
+const lightbox = @import("lightbox.zig");
 const math = @import("math.zig");
 const warnings = @import("warnings.zig");
 const stylem = @import("style.zig");
@@ -110,6 +111,7 @@ const App = struct {
     side_hover: ?Side = null, // tab under the mouse
     tab_labels: [3]?*d2d.TextLayout = @splat(null),
     imgs: images.Store = .{},
+    lb: lightbox.Lightbox = .{},
     toc_open: bool = false,
     mouse_x: f32 = 0, // last cursor position (client DIPs)
     mouse_y: f32 = 0,
@@ -272,6 +274,7 @@ pub fn wWinMain(inst: w.HINSTANCE, prev: ?w.HINSTANCE, cmdline: [*:0]u16, show: 
     math.setup(app.d2f, dw.?, app.res.mono); // qwire math starts on the first formula
     app.tb.init(dw.?);
     app.fb.init(dw.?);
+    app.lb.init(dw.?);
     app.toc.init(dw.?);
     app.files.init(gpa, dw.?);
     app.search.init(dw.?);
@@ -401,6 +404,10 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             app.client_h = @as(f32, @floatFromInt(px_h)) * 96 / app.dpi;
             app.caret_x = null;
             if (app.rt) |rt| rt.resize(px_w, px_h);
+            if (app.lb.open) {
+                const lk = app.imgs.look(app.lb.img);
+                app.lb.onResize(app.client_w, app.client_h, lk.w, lk.h);
+            }
             syncChildEdits();
             clampScroll();
             _ = w.InvalidateRect(hwnd, null, w.FALSE);
@@ -420,6 +427,12 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             _ = w.ScreenToClient(hwnd, &pt);
             const px = @as(f32, @floatFromInt(pt.x)) * 96 / app.dpi;
             const py = @as(f32, @floatFromInt(pt.y)) * 96 / app.dpi;
+            if (app.lb.open) {
+                const lk = app.imgs.look(app.lb.img);
+                app.lb.zoomAt(app.client_w, app.client_h, lk.w, lk.h, px, py, if (delta > 0) 1.15 else 1.0 / 1.15);
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                return 0;
+            }
             if (app.mru_ui.open) {
                 app.mru_ui.scroll -= delta / 120 * 3 * 42;
                 if (recentPopoverRect()) |pr| app.mru_ui.clampScroll(pr, &app.recent_folders, &app.recent_files);
@@ -464,6 +477,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
         },
         w.WM_KEYDOWN => if (onKey(@intCast(wp))) return 0,
         w.WM_SYSKEYDOWN => {
+            if (app.lb.open) return 0;
             if (wp == w.VK_LEFT) return navigate(.back);
             if (wp == w.VK_RIGHT) return navigate(.forward);
             if (wp == w.VK_UP and app.files.hasRoot()) {
@@ -472,6 +486,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             }
         },
         w.WM_XBUTTONUP => {
+            if (app.lb.open) return 1;
             _ = navigate(if (w.hiword(wp) == 1) .back else .forward);
             return 1;
         },
@@ -483,6 +498,10 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             const p = toDip(lp);
             app.mouse_x = p.x;
             app.mouse_y = p.y;
+            if (app.lb.open) {
+                onLightboxMove(p.x, p.y);
+                return 0;
+            }
             if (app.vscroll_active == .drag) {
                 if (vbarGeom()) |g| {
                     scrollTo(scrollbar.scrollForDrag(g, p.y, app.vscroll_grab));
@@ -579,6 +598,13 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
         },
         w.WM_MOUSELEAVE => {
             app.tracking_mouse = false;
+            if (app.lb.open) {
+                if (app.lb.hover != null) {
+                    app.lb.hover = null;
+                    _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                }
+                return 0;
+            }
             app.hover_text = false;
             if (app.hdrag == null) app.v.bar_hover = null;
             if (app.v.checkbox_hover != null) {
@@ -614,6 +640,10 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
         },
         w.WM_LBUTTONDOWN => {
             const p = toDip(lp);
+            if (app.lb.open) {
+                onLightboxDown(hwnd, p.x, p.y);
+                return 0;
+            }
             if (toolbar.Toolbar.hit(p.x, p.y, toolbarEnabled())) |b| {
                 app.tb.pressed = b;
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
@@ -748,6 +778,14 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
         },
         w.WM_LBUTTONDBLCLK => {
             const p = toDip(lp);
+            if (app.lb.open) {
+                if (lbHit(p.x, p.y) == .image) {
+                    const lk = app.imgs.look(app.lb.img);
+                    app.lb.toggleZoomAt(app.client_w, app.client_h, lk.w, lk.h, p.x, p.y);
+                    _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                }
+                return 0;
+            }
             if (app.find_open) {
                 const fr = findRect();
                 if (findbar.FindBar.contains(fr, p.x, p.y)) {
@@ -760,6 +798,10 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             }
             if (bannerHit(p.x, p.y) == null and onVbarDown(hwnd, p.x, p.y)) return 0;
             if (!inContent(p.x, p.y)) return 0;
+            if (blockSvgAtClient(p.x, p.y)) |img_idx| {
+                openLightbox(img_idx);
+                return 0;
+            }
             if (checkboxAtClient(p.x, p.y)) |cb| {
                 app.down_checkbox = cb;
                 _ = w.SetCapture(hwnd);
@@ -784,12 +826,22 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
         },
         w.WM_MOUSEHWHEEL => {
             const delta: f32 = @floatFromInt(@as(i16, @bitCast(w.hiword(wp))));
+            if (app.lb.open) {
+                const lk = app.imgs.look(app.lb.img);
+                app.lb.panBy(app.client_w, app.client_h, lk.w, lk.h, -delta / 120 * 48, 0);
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                return 1;
+            }
             var pt: w.POINT = .{ .x = w.xParam(lp), .y = w.yParam(lp) }; // screen coordinates
             _ = w.ScreenToClient(hwnd, &pt);
             scrollWide(@as(f32, @floatFromInt(pt.x)) * 96 / app.dpi, @as(f32, @floatFromInt(pt.y)) * 96 / app.dpi, delta / 120 * 3 * lineStep());
             return 1;
         },
         w.WM_CAPTURECHANGED => {
+            if (app.lb.open) {
+                app.lb.clearInput();
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            }
             app.hdrag = null;
             app.selecting = false;
             app.down_checkbox = null;
@@ -804,6 +856,10 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
         },
         w.WM_LBUTTONUP => {
             const p = toDip(lp);
+            if (app.lb.open) {
+                onLightboxUp(p.x, p.y);
+                return 0;
+            }
             if (app.vscroll_active != .none) {
                 _ = w.ReleaseCapture(); // ends the drag/track (WM_CAPTURECHANGED)
                 app.hover_text = textPosAtClient(p.x, p.y) != null;
@@ -920,7 +976,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             const t = lastWriteTime(app.path[0..app.path_len :0]);
             if (t == 0) {
                 _ = w.SetTimer(hwnd, TIMER_RELOAD, 250, null); // mid atomic-save; retry
-            } else if (t != app.file_time or stylesheetsChanged()) {
+            } else if (t != app.file_time or stylesheetsChanged() or app.imgs.filesChanged()) {
                 _ = loadFile(app.path[0..app.path_len], true);
             }
             return 0;
@@ -1010,9 +1066,17 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             return @bitCast(@intFromPtr(app.edit_brush));
         },
         images.WM_IMAGE => {
-            if (app.imgs.onDecoded(lp)) {
-                refreshWarnings(false);
-                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            switch (app.imgs.onDecoded(lp)) {
+                .none => {},
+                .repaint => {
+                    refreshWarnings(false);
+                    _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                },
+                .relayout => {
+                    app.laid_w = -1;
+                    refreshWarnings(false);
+                    _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                },
             }
             return 0;
         },
@@ -1037,6 +1101,7 @@ fn onKey(vk: u32) bool {
     const shift = w.GetKeyState(w.VK_SHIFT) < 0;
     const alt = w.GetKeyState(w.VK_MENU) < 0;
     if (alt) return false;
+    if (app.lb.open) return onLightboxKey(vk, ctrl);
     const page = pageStep();
     if (ctrl) {
         switch (vk) {
@@ -1257,6 +1322,7 @@ fn paint() void {
         .recent = app.mru_ui.open,
     }));
     paintPill(rt);
+    if (app.lb.open) app.lb.paint(rt, &app.res, &app.imgs, app.pill_fmt, app.client_w, app.client_h, app.dpi, app.dark);
     const hr_end = rt.endDraw();
     paint_ms = msSince(t_paint);
     if (trace and !app.first_paint) updateTitle();
@@ -1648,7 +1714,6 @@ fn relayout() void {
     const t0 = qpc();
     refreshWarnings(true);
     const h_before = app.banner_h;
-    app.imgs.setScale(app.dpi / 96 * app.res.zoom); // SVGs render at the on-screen size
     app.v.build(&app.res, d, &app.imgs, contentW(), chromeH());
     app.laid_w = contentW();
     if (place) |pl| if (pl.block < app.v.items.len) {
@@ -1854,6 +1919,7 @@ fn loadFile(path: []const u16, keep_scroll: bool) bool {
     loadStylesheets(d);
     checkLinks(d);
     app.imgs.sync(d, resolveImage);
+    if (keep_scroll) app.lb.syncDocument(d, &app.imgs, app.client_w, app.client_h) else app.lb.close();
     math.setDocumentConfig(d.meta.math_font orelse app.doc_style.computed.math_font, d.meta.header_includes);
     app.toc.build(gpa, d);
     if (!keep_scroll) app.toc.scroll = 0;
@@ -2614,8 +2680,207 @@ fn inContent(x: f32, y: f32) bool {
 }
 
 fn cursorId() usize {
+    if (app.lb.open) {
+        if (app.lb.hover != null or app.lb.pressed != null) return w.IDC_HAND;
+        if (app.lb.dragging) return w.IDC_SIZEALL;
+        const lk = app.imgs.look(app.lb.img);
+        if (lbHit(app.mouse_x, app.mouse_y) == .image and (app.lb.canPanX(app.client_w, lk.w) or app.lb.canPanY(app.client_h, lk.h)))
+            return w.IDC_SIZEALL;
+        return w.IDC_ARROW;
+    }
     if (handCursor()) return w.IDC_HAND;
     return if (app.hover_text) w.IDC_IBEAM else w.IDC_ARROW;
+}
+
+fn blockSvgAtClient(x: f32, y: f32) ?u32 {
+    const d = app.doc orelse return null;
+    if (app.laid_w != contentW() or !inContent(x, y)) return null;
+    return app.v.blockSvgAt(d, &app.imgs, x - tocW(), y + app.scroll);
+}
+
+fn lbHit(x: f32, y: f32) lightbox.Hit {
+    const lk = app.imgs.look(app.lb.img);
+    return app.lb.hitTest(app.client_w, app.client_h, lk.w, lk.h, x, y);
+}
+
+fn openLightbox(img_idx: u32) void {
+    const d = app.doc orelse return;
+    if (app.mru_ui.open) closeRecent();
+    if (app.find_open) closeFind();
+    app.banner_open = false;
+    app.banner_hover = null;
+    setHoverLink(null);
+    if (app.lb.openImage(d, &app.imgs, img_idx, app.client_w, app.client_h)) {
+        syncChildEdits();
+        if (app.hwnd) |h| {
+            _ = w.SetCursor(w.LoadCursorW(null, cursorId()));
+            _ = w.InvalidateRect(h, null, w.FALSE);
+        }
+    }
+}
+
+fn closeLightbox() void {
+    if (!app.lb.open) return;
+    app.lb.close();
+    syncChildEdits();
+    if (app.hwnd) |h| {
+        _ = w.SetCursor(w.LoadCursorW(null, cursorId()));
+        _ = w.InvalidateRect(h, null, w.FALSE);
+    }
+}
+
+fn lbAction(b: lightbox.Button) void {
+    const lk = app.imgs.look(app.lb.img);
+    switch (b) {
+        .close => {
+            closeLightbox();
+            return;
+        },
+        .prev => _ = app.lb.step(-1, &app.imgs, app.client_w, app.client_h),
+        .next => _ = app.lb.step(1, &app.imgs, app.client_w, app.client_h),
+        .zoom_in => app.lb.zoomAt(app.client_w, app.client_h, lk.w, lk.h, app.client_w * 0.5, app.client_h * 0.5, 1.25),
+        .zoom_out => app.lb.zoomAt(app.client_w, app.client_h, lk.w, lk.h, app.client_w * 0.5, app.client_h * 0.5, 1.0 / 1.25),
+        .zoom_fit => app.lb.resetFit(app.client_w, app.client_h, lk.w, lk.h),
+    }
+    if (app.hwnd) |h| _ = w.InvalidateRect(h, null, w.FALSE);
+}
+
+fn onLightboxDown(hwnd: w.HWND, x: f32, y: f32) void {
+    switch (lbHit(x, y)) {
+        .button => |b| {
+            app.lb.pressed = b;
+            _ = w.SetCapture(hwnd);
+            _ = w.InvalidateRect(hwnd, null, w.FALSE);
+        },
+        .hud => {},
+        .image => {
+            app.lb.dragging = true;
+            app.lb.drag_moved = false;
+            app.lb.drag_x = x;
+            app.lb.drag_y = y;
+            _ = w.SetCapture(hwnd);
+            _ = w.SetCursor(w.LoadCursorW(null, w.IDC_SIZEALL));
+        },
+        .backdrop => {
+            app.lb.backdrop_down = true;
+            _ = w.SetCapture(hwnd);
+        },
+    }
+}
+
+fn onLightboxMove(x: f32, y: f32) void {
+    const hwnd = app.hwnd orelse return;
+    if (app.lb.dragging) {
+        const dx = x - app.lb.drag_x;
+        const dy = y - app.lb.drag_y;
+        if (@abs(dx) > 0 or @abs(dy) > 0) {
+            app.lb.drag_moved = true;
+            app.lb.drag_x = x;
+            app.lb.drag_y = y;
+            const lk = app.imgs.look(app.lb.img);
+            app.lb.panBy(app.client_w, app.client_h, lk.w, lk.h, dx, dy);
+            _ = w.InvalidateRect(hwnd, null, w.FALSE);
+        }
+        return;
+    }
+    const prev_cursor = cursorId();
+    const h: ?lightbox.Button = switch (lbHit(x, y)) {
+        .button => |b| b,
+        else => null,
+    };
+    if (h != app.lb.hover) {
+        app.lb.hover = h;
+        _ = w.InvalidateRect(hwnd, null, w.FALSE);
+    }
+    const next_cursor = cursorId();
+    if (next_cursor != prev_cursor) _ = w.SetCursor(w.LoadCursorW(null, next_cursor));
+}
+
+fn onLightboxUp(x: f32, y: f32) void {
+    const pressed = app.lb.pressed;
+    const was_backdrop = app.lb.backdrop_down;
+    const was_drag = app.lb.dragging;
+    if (pressed != null or was_backdrop or was_drag) _ = w.ReleaseCapture();
+    app.lb.clearInput();
+    if (pressed) |b| {
+        if (lbHit(x, y) == .button and lbHit(x, y).button == b) {
+            lbAction(b);
+            return;
+        }
+    } else if (was_backdrop) {
+        if (lbHit(x, y) == .backdrop) {
+            closeLightbox();
+            return;
+        }
+    }
+    if (app.hwnd) |h| {
+        _ = w.SetCursor(w.LoadCursorW(null, cursorId()));
+        _ = w.InvalidateRect(h, null, w.FALSE);
+    }
+}
+
+fn onLightboxKey(vk: u32, ctrl: bool) bool {
+    const hwnd = app.hwnd orelse return true;
+    const lk = app.imgs.look(app.lb.img);
+    const pan_step: f32 = 64;
+    if (ctrl and vk == w.VK_F4) {
+        _ = w.DestroyWindow(hwnd);
+        return true;
+    }
+    switch (vk) {
+        w.VK_ESCAPE => closeLightbox(),
+        w.VK_OEM_PLUS, w.VK_ADD => {
+            app.lb.zoomAt(app.client_w, app.client_h, lk.w, lk.h, app.client_w * 0.5, app.client_h * 0.5, 1.25);
+            _ = w.InvalidateRect(hwnd, null, w.FALSE);
+        },
+        w.VK_OEM_MINUS, w.VK_SUBTRACT => {
+            app.lb.zoomAt(app.client_w, app.client_h, lk.w, lk.h, app.client_w * 0.5, app.client_h * 0.5, 1.0 / 1.25);
+            _ = w.InvalidateRect(hwnd, null, w.FALSE);
+        },
+        '0', w.VK_NUMPAD0, w.VK_HOME => {
+            app.lb.resetFit(app.client_w, app.client_h, lk.w, lk.h);
+            _ = w.InvalidateRect(hwnd, null, w.FALSE);
+        },
+        '1', w.VK_NUMPAD1 => {
+            app.lb.setNaturalScale(app.client_w, app.client_h, lk.w, lk.h);
+            _ = w.InvalidateRect(hwnd, null, w.FALSE);
+        },
+        w.VK_PRIOR, w.VK_OEM_4 => {
+            if (app.lb.step(-1, &app.imgs, app.client_w, app.client_h)) _ = w.InvalidateRect(hwnd, null, w.FALSE);
+        },
+        w.VK_NEXT, w.VK_OEM_6 => {
+            if (app.lb.step(1, &app.imgs, app.client_w, app.client_h)) _ = w.InvalidateRect(hwnd, null, w.FALSE);
+        },
+        w.VK_LEFT => {
+            if (app.lb.canPanX(app.client_w, lk.w)) {
+                app.lb.panBy(app.client_w, app.client_h, lk.w, lk.h, pan_step, 0);
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            } else if (app.lb.step(-1, &app.imgs, app.client_w, app.client_h)) {
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            }
+        },
+        w.VK_RIGHT => {
+            if (app.lb.canPanX(app.client_w, lk.w)) {
+                app.lb.panBy(app.client_w, app.client_h, lk.w, lk.h, -pan_step, 0);
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            } else if (app.lb.step(1, &app.imgs, app.client_w, app.client_h)) {
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            }
+        },
+        w.VK_UP => if (app.lb.canPanY(app.client_h, lk.h)) {
+            app.lb.panBy(app.client_w, app.client_h, lk.w, lk.h, 0, pan_step);
+            _ = w.InvalidateRect(hwnd, null, w.FALSE);
+        },
+        w.VK_DOWN => if (app.lb.canPanY(app.client_h, lk.h)) {
+            app.lb.panBy(app.client_w, app.client_h, lk.w, lk.h, 0, -pan_step);
+            _ = w.InvalidateRect(hwnd, null, w.FALSE);
+        },
+        w.VK_F5 => if (app.path_len > 0) {
+            _ = loadFile(app.path[0..app.path_len], true);
+        },
+        else => {},
+    }
+    return true;
 }
 
 /// Text position under a client-space point (DIPs).
@@ -3158,9 +3423,10 @@ fn syncChildEdits() void {
     if (app.side_edit_font) |old| _ = w.DeleteObject(old);
     app.side_edit_font = w.CreateFontW(-side_font_px, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, L("Segoe UI"));
 
-    syncOneEdit(app.find_edit, wantFindEditRect(), app.find_font, find_font_px + px(8 * k), px(6 * k));
-    syncOneEdit(app.files_filter_edit, wantFilesFilterEditRect(), app.side_edit_font, side_font_px + px(6 * k), px(2 * k));
-    syncOneEdit(app.search_edit, wantSearchEditRect(), app.side_edit_font, side_font_px + px(6 * k), px(2 * k));
+    const hide = app.lb.open;
+    syncOneEdit(app.find_edit, if (hide) null else wantFindEditRect(), app.find_font, find_font_px + px(8 * k), px(6 * k));
+    syncOneEdit(app.files_filter_edit, if (hide) null else wantFilesFilterEditRect(), app.side_edit_font, side_font_px + px(6 * k), px(2 * k));
+    syncOneEdit(app.search_edit, if (hide) null else wantSearchEditRect(), app.side_edit_font, side_font_px + px(6 * k), px(2 * k));
 }
 
 fn syncOneEdit(maybe_e: ?w.HWND, rect_dip: ?d2d.RectF, font: ?w.HANDLE, h_px: i32, margin_px: i32) void {
