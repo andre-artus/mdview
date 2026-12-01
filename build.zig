@@ -109,6 +109,16 @@ pub fn build(b: *std.Build) void {
     }) });
     test_step.dependOn(&b.addRunArtifact(files_tests).step);
 
+    // Task checkbox single-byte persistence and undo history tests.
+    const tasks_mod = b.createModule(.{
+        .root_source_file = b.path("src/tasks.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    for ([_][]const u8{"kernel32"}) |lib| tasks_mod.linkSystemLibrary(lib, .{});
+    const tasks_tests = b.addTest(.{ .root_module = tasks_mod });
+    test_step.dependOn(&b.addRunArtifact(tasks_tests).step);
+
     // Custom vertical scrollbar geometry, hit-testing, and drag mapping.
     const sb_mod = b.createModule(.{
         .root_source_file = b.path("src/scrollbar.zig"),

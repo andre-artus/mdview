@@ -26,6 +26,11 @@ pub const Ink = enum {
     selection,
     find_match,
     find_current,
+    checkbox_bg,
+    checkbox_border,
+    checkbox_hover,
+    checkbox_fill,
+    checkbox_check,
 };
 pub const Palette = std.enums.EnumArray(Ink, ColorF);
 
@@ -59,6 +64,11 @@ pub const light = Palette.init(.{
     .selection = rgb(0xb4d5fe),
     .find_match = rgb(0xfff1a8),
     .find_current = rgb(0xffb84d),
+    .checkbox_bg = rgb(0xffffff),
+    .checkbox_border = rgb(0x8c959f),
+    .checkbox_hover = rgb(0xeef3f9),
+    .checkbox_fill = rgb(0x0969da),
+    .checkbox_check = rgb(0xffffff),
 });
 
 pub const dark = Palette.init(.{
@@ -83,6 +93,11 @@ pub const dark = Palette.init(.{
     .selection = rgb(0x264f78),
     .find_match = rgb(0x4d3f12),
     .find_current = rgb(0x9e6a03),
+    .checkbox_bg = rgb(0x0d1117),
+    .checkbox_border = rgb(0x6e7681),
+    .checkbox_hover = rgb(0x1b2330),
+    .checkbox_fill = rgb(0x1f6feb),
+    .checkbox_check = rgb(0xffffff),
 });
 
 pub const body_font = L("Segoe UI");

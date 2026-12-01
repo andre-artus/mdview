@@ -38,7 +38,9 @@ pub const Res = struct {
     /// Like `body`, but proportional line spacing so lines with tall inline formulas grow.
     body_math: ?*TextFormat = null,
     brushes: [std.enums.values(Ink).len]?*d2d.SolidColorBrush = @splat(null),
-    scratch: ?*d2d.SolidColorBrush = null, // recoloured freely (formulas)
+    scratch: ?*d2d.SolidColorBrush = null, // recoloured freely (formulas, checkbox hover halo)
+    check_stroke: ?*d2d.StrokeStyle = null,
+    check_path: ?*d2d.PathGeometry = null,
     palette: *const theme.Palette = &theme.light,
 
     pub fn size(r: *const Res) f32 {
@@ -146,6 +148,11 @@ pub const Res = struct {
         r.releaseBrushes();
         for (std.enums.values(Ink), 0..) |ink, i| r.brushes[i] = rt.createBrush(pal.get(ink));
         r.scratch = rt.createBrush(pal.get(.text));
+        if (rt.getFactory()) |fac| {
+            defer d2d.release(fac);
+            r.check_stroke = fac.createRoundStrokeStyle();
+            r.check_path = createCheckPath(fac);
+        }
         r.palette = pal;
     }
     /// Theme switch: recolour in place, so existing layouts stay valid.
@@ -154,6 +161,10 @@ pub const Res = struct {
         r.palette = pal;
     }
     pub fn releaseBrushes(r: *Res) void {
+        if (r.check_path) |p| d2d.release(p);
+        if (r.check_stroke) |s| d2d.release(s);
+        r.check_path = null;
+        r.check_stroke = null;
         if (r.scratch) |b| d2d.release(b);
         r.scratch = null;
         for (&r.brushes) |*b| {
@@ -288,6 +299,7 @@ pub const View = struct {
     idle_next: usize = 0, // next item for background measuring
     gc_pending: bool = false, // free unused formulas once the first screen is laid out
     bar_hover: ?usize = null, // block whose scrollbar is under the mouse (drawn brighter)
+    checkbox_hover: ?usize = null, // block whose task checkbox is under the mouse
 
     pub fn release(v: *View) void {
         for (v.live.items) |i| v.releaseItem(&v.items[i]);
@@ -300,6 +312,7 @@ pub const View = struct {
         v.dirty_from = no_dirty;
         v.idle_next = 0;
         v.bar_hover = null;
+        v.checkbox_hover = null;
         v.height = 0;
         _ = v.arena.reset(.retain_capacity);
     }
@@ -471,9 +484,13 @@ pub const View = struct {
             if (it.sw > 0) it.h += bar_room;
         }
         it.sx = @min(it.sx, it.sw);
-        if (b.marker != .none) {
-            it.marker = makeMarker(res, b.marker, &it.marker_dx);
-            it.marker_dy = markerShift(b, it.*, res);
+        switch (b.marker) {
+            .none => {},
+            .task => it.marker_dy = firstLineBaseline(b, it.*, res) - it.y,
+            else => {
+                it.marker = makeMarker(res, b.marker, &it.marker_dx);
+                it.marker_dy = markerShift(b, it.*, res);
+            },
         }
         it.live = true;
         it.measured = true;
@@ -705,6 +722,24 @@ pub const View = struct {
         if (lo == 0) return null;
         const it = v.items[lo - 1];
         return if (y < it.y + it.h) lo - 1 else null;
+    }
+
+    /// Block index of the task-list checkbox under a document-space point `(x, y)`, if any.
+    pub fn checkboxAt(v: *const View, res: *const Res, doc: *const dm.Doc, x: f32, y: f32) ?usize {
+        if (v.items.len == 0) return null;
+        const pad = 4.0 * res.zoom;
+        const search_pad = @max(12.0, res.size());
+        var i = v.firstEndingAfter(y - search_pad);
+        while (i < v.items.len) : (i += 1) {
+            const it = v.items[i];
+            if (it.y > y + search_pad) break;
+            const b = doc.blocks.items[i];
+            if (b.marker != .task) continue;
+            const r = checkboxBox(res, it, 96);
+            const hit_right = @min(r.right + pad, it.x - 2.0 * res.zoom);
+            if (x >= r.left - pad and x < hit_right and y >= r.top - pad and y < r.bottom + pad) return i;
+        }
+        return null;
     }
 
     /// Link index under a document-space point.
@@ -1156,7 +1191,11 @@ pub const View = struct {
                 rt.fillRect(.{ .left = bx, .top = bar_top, .right = bx + 3, .bottom = it.y + it.h }, res.brush(.quote_bar));
             }
 
-            if (it.marker) |m| rt.drawText(it.x - theme.indent * res.zoom + it.marker_dx, it.y + it.marker_dy, m, res.brush(.muted));
+            switch (b.marker) {
+                .none => {},
+                .task => |t| paintCheckbox(rt, res, it, t.checked, v.checkbox_hover == i, hl.dpi),
+                else => if (it.marker) |m| rt.drawText(it.x - theme.indent * res.zoom + it.marker_dx, it.y + it.marker_dy, m, res.brush(.muted)),
+            }
 
             const quoted = b.quote > @intFromBool(cq != 0); // quote levels other than a callout box
             const fg: Ink = if (quoted) .muted else if (b.kind == .heading) .heading else .text;
@@ -1452,6 +1491,110 @@ fn markerShift(b: dm.Block, it: Item, res: *const Res) f32 {
     };
 }
 
+fn firstLineBaseline(b: dm.Block, it: Item, res: *const Res) f32 {
+    if (it.formula) |f| return it.fy + f.ascent;
+    return switch (b.kind) {
+        .paragraph, .heading => blk: {
+            if (it.text) |t| {
+                const fb = t.firstBaseline();
+                if (fb > 0) break :blk it.ty + fb;
+            }
+            break :blk it.ty + res.size() * res.style.line_height * 0.8;
+        },
+        .code, .math, .raw => blk: {
+            if (it.text) |t| {
+                const fb = t.firstBaseline();
+                if (fb > 0) break :blk it.ty + fb;
+            }
+            break :blk it.ty + theme.code_pad * res.zoom + res.codeSize() * 1.45 * 0.8;
+        },
+        .images, .table, .hr => it.y + @min(it.h, res.size() * res.style.line_height) * 0.8,
+    };
+}
+
+fn createCheckPath(fac: *d2d.Factory) ?*d2d.PathGeometry {
+    const path = fac.createPath() orelse return null;
+    const sink = path.open() orelse {
+        d2d.release(path);
+        return null;
+    };
+    sink.vtbl.BeginFigure(sink, .{ .x = 0.24, .y = 0.52 }, d2d.FIGURE_BEGIN_HOLLOW);
+    sink.vtbl.AddLine(sink, .{ .x = 0.43, .y = 0.71 });
+    sink.vtbl.AddLine(sink, .{ .x = 0.77, .y = 0.30 });
+    sink.vtbl.EndFigure(sink, d2d.FIGURE_END_OPEN);
+    const hr = sink.vtbl.Close(sink);
+    d2d.release(sink);
+    if (!d2d.succeeded(hr)) {
+        d2d.release(path);
+        return null;
+    }
+    return path;
+}
+
+fn checkboxBox(res: *const Res, it: Item, dpi: f32) d2d.RectF {
+    const s = res.size();
+    const scale = @max(1.0, dpi / 96.0);
+    const size = @max(8.0, @round(s * 0.875 * scale)) / scale;
+    const gap = 8.0 * res.zoom;
+    const baseline_y = if (it.live) it.y + it.marker_dy else it.y + s * res.style.line_height * 0.8;
+    const cy = baseline_y - 0.36 * s;
+    const left = @round((it.x - gap - size) * scale) / scale;
+    const top = @round((cy - size * 0.5) * scale) / scale;
+    return .{ .left = left, .top = top, .right = left + size, .bottom = top + size };
+}
+
+fn paintCheckbox(rt: *d2d.HwndRenderTarget, res: *const Res, it: Item, checked: bool, hovered: bool, dpi: f32) void {
+    const r = checkboxBox(res, it, dpi);
+    const size = r.right - r.left;
+    const scale = @max(1.0, dpi / 96.0);
+    const radius = @max(2.0, @round(size * 0.22 * scale) / scale);
+    const stroke = @max(1.0, @round(1.25 * res.zoom * scale)) / scale;
+
+    if (hovered) if (res.scratch) |sb| {
+        const c = res.palette.get(.checkbox_fill);
+        sb.setColor(.{ .r = c.r, .g = c.g, .b = c.b, .a = if (checked) 0.22 else 0.16 });
+        const halo = @max(2.0, @round(2.5 * res.zoom * scale) / scale);
+        rt.fillRoundedRect(.{
+            .left = r.left - halo,
+            .top = r.top - halo,
+            .right = r.right + halo,
+            .bottom = r.bottom + halo,
+        }, radius + halo * 0.6, sb);
+    };
+
+    if (checked) {
+        rt.fillRoundedRect(r, radius, res.brush(.checkbox_fill));
+        const check_w = @max(1.5 / scale, @round(size * 0.145 * scale) / scale);
+        const cb = res.brush(.checkbox_check);
+        if (res.check_path) |cp| {
+            const prev = rt.getTransform();
+            const xf = d2d.Matrix3x2F.mul(
+                d2d.Matrix3x2F.scaling(size, size),
+                d2d.Matrix3x2F.mul(d2d.Matrix3x2F.translation(r.left, r.top), prev),
+            );
+            rt.setTransform(xf);
+            rt.drawGeometry(cp, cb, check_w / size, res.check_stroke);
+            rt.setTransform(prev);
+        } else {
+            const p0: d2d.Point2F = .{ .x = r.left + size * 0.24, .y = r.top + size * 0.52 };
+            const p1: d2d.Point2F = .{ .x = r.left + size * 0.43, .y = r.top + size * 0.71 };
+            const p2: d2d.Point2F = .{ .x = r.left + size * 0.77, .y = r.top + size * 0.30 };
+            rt.drawStyledLine(p0, p1, cb, check_w, res.check_stroke);
+            rt.drawStyledLine(p1, p2, cb, check_w, res.check_stroke);
+        }
+    } else {
+        rt.fillRoundedRect(r, radius, res.brush(if (hovered) .checkbox_hover else .checkbox_bg));
+        const half = stroke * 0.5;
+        const sr: d2d.RectF = .{
+            .left = r.left + half,
+            .top = r.top + half,
+            .right = r.right - half,
+            .bottom = r.bottom - half,
+        };
+        rt.drawRoundedRect(sr, @max(1.0, radius - half), res.brush(if (hovered) .checkbox_fill else .checkbox_border), stroke);
+    }
+}
+
 /// Find matches and the selection behind a text layout whose text is `span` of doc.text.
 fn paintHighlights(rt: *d2d.HwndRenderTarget, res: *const Res, lay: *TextLayout, span: dm.Span, x: f32, y: f32, hl: Highlights) void {
     const end = span.start + span.len;
@@ -1678,7 +1821,7 @@ fn makeMarker(res: *Res, m: dm.Marker, dx: *f32) ?*TextLayout {
             1 => L("◦"),
             else => L("▪"),
         },
-        .task => |done| if (done) L("☑") else L("☐"),
+        .task => return null,
         .number => |n| blk: {
             var tmp: [16]u8 = undefined;
             const s = std.fmt.bufPrint(&tmp, "{d}.", .{n}) catch "?.";
@@ -1969,4 +2112,73 @@ test "view caret hit-test, line navigation, and Direct2D caret paint" {
         .dpi = 144,
     }, 0, 0, 400);
     try std.testing.expect(d2d.succeeded(rt.?.endDraw()));
+}
+
+test "view checkbox hit-testing and vector Direct2D rendering" {
+    var d2f: ?*d2d.Factory = null;
+    try std.testing.expect(d2d.succeeded(d2d.D2D1CreateFactory(0, &d2d.Factory.iid, null, &d2f)));
+    defer d2d.release(d2f.?);
+
+    var dw: ?*d2d.DWriteFactory = null;
+    try std.testing.expect(d2d.succeeded(d2d.DWriteCreateFactory(0, &d2d.DWriteFactory.iid, &dw)));
+    defer d2d.release(dw.?);
+
+    var res: Res = .{ .dw = dw.?, .mono = L("Consolas") };
+    res.buildFormats();
+    defer res.releaseFormats();
+
+    const hwnd = w32.CreateWindowExW(0, w32.L("STATIC"), w32.L(""), 0, 0, 0, 500, 400, null, null, null, null) orelse return error.TestUnexpectedResult;
+    defer _ = w32.DestroyWindow(hwnd);
+
+    var rt: ?*d2d.HwndRenderTarget = null;
+    const hr = d2f.?.vtbl.CreateHwndRenderTarget(d2f.?, &.{ .type = 1, .dpi_x = 96, .dpi_y = 96 }, &.{
+        .hwnd = hwnd,
+        .size = .{ .width = 500, .height = 400 },
+    }, &rt);
+    try std.testing.expect(d2d.succeeded(hr));
+    defer d2d.release(rt.?);
+
+    res.createBrushes(rt.?, &theme.light);
+    defer res.releaseBrushes();
+    try std.testing.expect(res.check_stroke != null);
+    try std.testing.expect(res.check_path != null);
+
+    const src =
+        \\- [ ] Open item
+        \\  - [x] Nested checked item
+        \\> - [ ] Blockquoted task
+        \\- Plain bullet
+        \\
+    ;
+    const doc = try dm.parse(std.testing.allocator, src, .github);
+    defer doc.deinit();
+    var imgs: images.Store = .{};
+    var v: View = .{};
+    defer v.release();
+
+    v.build(&res, doc, &imgs, 480, 36);
+    var scroll: f32 = 0;
+    _ = v.realize(&res, doc, &imgs, &scroll, 36, 400);
+
+    // Hit-test each checkbox center, and ensure text to the right & plain bullets miss.
+    for (0..3) |bi| {
+        const box = checkboxBox(&res, v.items[bi], 96);
+        const cx = (box.left + box.right) * 0.5;
+        const cy = (box.top + box.bottom) * 0.5;
+        try std.testing.expectEqual(@as(?usize, bi), v.checkboxAt(&res, doc, cx, cy));
+        try std.testing.expectEqual(@as(?usize, null), v.checkboxAt(&res, doc, v.items[bi].tx + 12, cy));
+    }
+    try std.testing.expectEqual(@as(?usize, null), v.checkboxAt(&res, doc, v.items[3].x - 14, v.items[3].y + 8));
+
+    // Render light & dark palettes with hover at 96 and 144 DPI.
+    for ([_]*const theme.Palette{ &theme.light, &theme.dark }) |pal| {
+        res.setPalette(pal);
+        v.checkbox_hover = 0;
+        for ([_]f32{ 96, 144 }) |dpi| {
+            rt.?.beginDraw();
+            rt.?.clear(pal.get(.bg));
+            v.paint(rt.?, &res, doc, &imgs, .{ .dpi = dpi }, 0, 0, 400);
+            try std.testing.expect(d2d.succeeded(rt.?.endDraw()));
+        }
+    }
 }

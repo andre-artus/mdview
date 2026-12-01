@@ -9,7 +9,7 @@ Design principles (source-first warnings, installed fonts, project styling): [do
 
 ```powershell
 zig build -Doptimize=ReleaseSmall      # zig-out\bin\mdview.exe
-zig build -j1 test                     # parser, image, math, style, warnings, path, scrollbar, and view tests
+zig build -j1 test                     # parser, image, math, style, warnings, path, scrollbar, task, and view tests
 zig build run -- samples\sample.md
 .\scripts\update-release.ps1           # build into zig-out\test, update zig-out\release (even while it's open)
 ```
@@ -44,6 +44,8 @@ mdview.exe --help          # or -h, /?: this list (in the console it was started
 | F7 | Toggle persistent Caret Browsing |
 | ← → ↑ ↓, Ctrl+← / →, Home / End, Ctrl+Home / End (+ Shift) | Move caret / extend selection |
 | Ctrl+W / Ctrl+Shift+W | Expand / shrink selection (word → inline span → sentence or code line → block or table cell → container → section → document) |
+| Click checkbox, Space / Enter (caret in task item) | Toggle GFM task-list checkbox in place on disk (`Enter` follows link if caret is on one) |
+| Ctrl+Z, Ctrl+Y / Ctrl+Shift+Z | Undo / redo recent checkbox toggles |
 | Ctrl+A, Ctrl+C | Select all, copy (plain text; tables tab-separated, formulas as LaTeX) |
 | Ctrl+F, Enter / Shift+Enter, F3 / Shift+F3 | Find (all matches highlighted), next / previous |
 | Ctrl+1 / 2 / 3 | CommonMark / GFM / Obsidian (wiki links) |
@@ -51,6 +53,8 @@ mdview.exe --help          # or -h, /?: this list (in the console it was started
 | Ctrl+F4, Alt+F4 | Close |
 
 Caret & selection: clicking directly on text places a temporary caret (dismissed on `Esc`, ~8 s idle, or when scrolled out of view with the mouse wheel); clicking a blank margin focuses the window without placing a caret. `F7` toggles persistent Caret Browsing starting from the first visible text block. `Ctrl+W` expands the selection structurally from the active selection, caret, or text under the mouse pointer, and `Ctrl+Shift+W` shrinks back along the exact expansion history.
+
+Checkable task lists: GFM `- [ ]` / `- [x]` checkboxes are drawn as crisp Direct2D vector checkboxes with hover feedback and a hand cursor. Clicking a checkbox (or pressing `Space`, or `Enter` when not on a link, while a caret is inside a task item) patches only the single `' '` / `'x'` / `'X'` byte in place on disk using `vellum`'s exact UTF-8 byte offset — preserving formatting, UTF-8 BOM, and CRLF/LF line endings without scroll jumps. Before writing, `mdview` checks the file size, timestamp, and `[ ]`/`[x]` bytes on disk: external modifications reload cleanly with a warning bar notice, read-only/locked write failures are reported in the warning bar, and `Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`) undo or redo recent toggles per document.
 
 Links: `#anchors` scroll to headings (GitHub slugs) and explicit HTML anchors (`<a id="..."></a>`, `<a id="..."/>`, `<a name="...">`, or `id="..."` on HTML tags, including inline inside tables). Relative `.md` links open in place (and scroll to any `#fragment`). Other local files
 open with their default app, and you're asked first for programs and scripts. http(s) and mailto links open in the browser.
@@ -120,6 +124,7 @@ also forwarded to SVG diagrams as host `var()` values.
 | `src/files.zig` | Files tab: folder listing, navigation, live updates; wiki-link index |
 | `src/toolbar.zig` | Back/forward toolbar drawn with Direct2D (Segoe MDL2 icons) |
 | `src/scrollbar.zig` | Custom Direct2D vertical scrollbar (geometry, hit-testing, painting) |
+| `src/tasks.zig` | Safe single-byte task checkbox persistence and per-document undo/redo |
 | `src/theme.zig` | Colours (light/dark follows Windows) and typography |
 | `src/d2d.zig`, `src/win32.zig` | Hand-written Win32/Direct2D/DirectWrite bindings: only what's used |
 | `src/shell.zig` | `--register` / `--unregister` |
@@ -145,5 +150,3 @@ also forwarded to SVG diagrams as host `var()` values.
 
 - [ ] Folder view extras: type-to-filter in the Files tab, full-text search across the folder, a most-recently-used
   list of folders and files.
-- [ ] Checkable task-list checkboxes: clicking a GFM `- [ ]` / `- [x]` checkbox toggles it directly in the source
-  `.md` file (using `vellum`'s exact UTF-8 byte spans) and updates the view cleanly.

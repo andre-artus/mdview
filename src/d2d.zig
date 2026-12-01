@@ -87,12 +87,24 @@ pub const Factory = extern struct {
         unk: IUnknownVtbl,
         _p3: [7]Pad, // 3..9
         CreatePathGeometry: *const fn (Self, *?*PathGeometry) callconv(.winapi) HRESULT, // 10
-        _p11: [3]Pad, // 11..13
+        CreateStrokeStyle: *const fn (Self, *const StrokeStyleProperties, ?[*]const f32, u32, *?*StrokeStyle) callconv(.winapi) HRESULT, // 11
+        _p12: [2]Pad, // 12..13
         CreateHwndRenderTarget: *const fn (Self, *const RenderTargetProperties, *const HwndRenderTargetProperties, *?*HwndRenderTarget) callconv(.winapi) HRESULT, // 14
     },
     pub fn createPath(self: *Factory) ?*PathGeometry {
         var out: ?*PathGeometry = null;
         _ = self.vtbl.CreatePathGeometry(self, &out);
+        return out;
+    }
+    pub fn createRoundStrokeStyle(self: *Factory) ?*StrokeStyle {
+        var out: ?*StrokeStyle = null;
+        const props: StrokeStyleProperties = .{
+            .start_cap = CAP_STYLE_ROUND,
+            .end_cap = CAP_STYLE_ROUND,
+            .dash_cap = CAP_STYLE_ROUND,
+            .line_join = LINE_JOIN_ROUND,
+        };
+        _ = self.vtbl.CreateStrokeStyle(self, &props, null, 0, &out);
         return out;
     }
     /// ID2D1Factory1 IID (inherits all ID2D1Factory slots 0..16, and lets qwire's Direct2D
@@ -116,7 +128,7 @@ pub const SolidColorBrush = extern struct {
 pub const HwndRenderTarget = extern struct {
     vtbl: *const extern struct {
         unk: IUnknownVtbl,
-        _p3: Pad, // 3 GetFactory
+        GetFactory: *const fn (Self, *?*Factory) callconv(.winapi) void, // 3
         CreateBitmap: *const fn (Self, SizeU, ?*const anyopaque, u32, *const BitmapProperties, *?*Bitmap) callconv(.winapi) HRESULT, // 4
         _p5: [3]Pad, // 5..7
         CreateSolidColorBrush: *const fn (Self, *const ColorF, ?*const anyopaque, *?*SolidColorBrush) callconv(.winapi) HRESULT, // 8
@@ -126,7 +138,8 @@ pub const HwndRenderTarget = extern struct {
         FillRectangle: *const fn (Self, *const RectF, *SolidColorBrush) callconv(.winapi) void, // 17
         DrawRoundedRectangle: *const fn (Self, *const RoundedRect, *SolidColorBrush, f32, ?*anyopaque) callconv(.winapi) void, // 18
         FillRoundedRectangle: *const fn (Self, *const RoundedRect, *SolidColorBrush) callconv(.winapi) void, // 19
-        _p20: [3]Pad, // 20..22
+        _p20: [2]Pad, // 20..21
+        DrawGeometry: *const fn (Self, *PathGeometry, *SolidColorBrush, f32, ?*StrokeStyle) callconv(.winapi) void, // 22
         FillGeometry: *const fn (Self, *PathGeometry, *SolidColorBrush, ?*anyopaque) callconv(.winapi) void, // 23
         _p24: [2]Pad, // 24..25
         DrawBitmap: *const fn (Self, *Bitmap, ?*const RectF, f32, u32, ?*const RectF) callconv(.winapi) void, // 26
@@ -170,11 +183,22 @@ pub const HwndRenderTarget = extern struct {
     pub fn drawRoundedRect(self: *HwndRenderTarget, r: RectF, radius: f32, b: *SolidColorBrush, width: f32) void {
         self.vtbl.DrawRoundedRectangle(self, &.{ .rect = r, .rx = radius, .ry = radius }, b, width, null);
     }
+    pub fn getFactory(self: *HwndRenderTarget) ?*Factory {
+        var out: ?*Factory = null;
+        self.vtbl.GetFactory(self, &out);
+        return out;
+    }
     pub fn drawLine(self: *HwndRenderTarget, a: Point2F, b_: Point2F, b: *SolidColorBrush, width: f32) void {
         self.vtbl.DrawLine(self, a, b_, b, width, null);
     }
+    pub fn drawStyledLine(self: *HwndRenderTarget, a: Point2F, b_: Point2F, b: *SolidColorBrush, width: f32, style: ?*StrokeStyle) void {
+        self.vtbl.DrawLine(self, a, b_, b, width, style);
+    }
     pub fn drawText(self: *HwndRenderTarget, x: f32, y: f32, layout: *TextLayout, b: *SolidColorBrush) void {
         self.vtbl.DrawTextLayout(self, .{ .x = x, .y = y }, layout, b, DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    }
+    pub fn drawGeometry(self: *HwndRenderTarget, g: *PathGeometry, b: *SolidColorBrush, width: f32, style: ?*StrokeStyle) void {
+        self.vtbl.DrawGeometry(self, g, b, width, style);
     }
     pub fn fillGeometry(self: *HwndRenderTarget, g: *PathGeometry, b: *SolidColorBrush) void {
         self.vtbl.FillGeometry(self, g, b, null);
@@ -215,8 +239,22 @@ pub const HwndRenderTarget = extern struct {
 
 pub const FILL_MODE_WINDING = 1;
 pub const FIGURE_BEGIN_FILLED = 0;
+pub const FIGURE_BEGIN_HOLLOW = 1;
 pub const FIGURE_END_OPEN = 0;
 pub const FIGURE_END_CLOSED = 1;
+pub const CAP_STYLE_ROUND = 2;
+pub const LINE_JOIN_ROUND = 2;
+pub const DASH_STYLE_SOLID = 0;
+pub const StrokeStyle = extern struct { vtbl: *const IUnknownVtbl };
+pub const StrokeStyleProperties = extern struct {
+    start_cap: u32 = 0,
+    end_cap: u32 = 0,
+    dash_cap: u32 = 0,
+    line_join: u32 = 0,
+    miter_limit: f32 = 10,
+    dash_style: u32 = DASH_STYLE_SOLID,
+    dash_offset: f32 = 0,
+};
 pub const BezierSegment = extern struct { p1: Point2F, p2: Point2F, p3: Point2F };
 pub const QuadraticBezierSegment = extern struct { p1: Point2F, p2: Point2F };
 

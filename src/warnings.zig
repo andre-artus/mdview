@@ -6,7 +6,7 @@
 const std = @import("std");
 const qdiag = @import("qdiag");
 
-pub const Source = enum { utf8, markdown, math, svg };
+pub const Source = enum { utf8, markdown, math, svg, file };
 
 pub const Entry = struct {
     source: Source,
@@ -132,9 +132,12 @@ pub const List = struct {
         var n_math: u32 = 0;
         var n_font: u32 = 0;
         var n_svg: u32 = 0;
+        var n_file: u32 = 0;
         for (self.items.items) |e| {
             if (e.source == .utf8) {
                 n_utf8 += e.count;
+            } else if (e.source == .file) {
+                n_file += e.count;
             } else if (e.source == .markdown) {
                 n_md += e.count;
             } else if (e.kind == .font_substitution or e.kind == .missing_font) {
@@ -148,6 +151,7 @@ pub const List = struct {
         w.print("\u{26A0}  {d} warning{s}: ", .{ self.total, if (self.total == 1) "" else "s" }) catch {};
         var first = true;
         appendCat(&w, &first, n_utf8, "UTF-8 error", "UTF-8 errors");
+        appendCat(&w, &first, n_file, "file issue", "file issues");
         appendCat(&w, &first, n_md, "Markdown issue", "Markdown issues");
         appendCat(&w, &first, n_math, "math issue", "math issues");
         appendCat(&w, &first, n_font, "font fallback", "font fallbacks");
@@ -165,7 +169,7 @@ fn appendCat(w: *std.Io.Writer, first: *bool, n: u32, singular: []const u8, plur
 }
 
 fn formatEntryTo(w: *std.Io.Writer, e: Entry) !void {
-    if (e.source == .utf8) {
+    if (e.source == .utf8 or e.source == .file) {
         try w.writeAll(e.message);
         return;
     }
@@ -236,4 +240,17 @@ test "single warning shows full message directly in summary" {
     });
     var buf: [256]u8 = undefined;
     try std.testing.expectEqualStrings("\u{26A0}  math: syntax: unexpected '}'", list.formatSummary(&buf));
+}
+
+test "file warning formats message directly" {
+    var list: List = .init(std.testing.allocator);
+    defer list.deinit();
+    list.add(.{
+        .source = .file,
+        .kind = .unsupported,
+        .origin = "file",
+        .message = "Cannot save checkbox: file is read-only.",
+    });
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("\u{26A0}  Cannot save checkbox: file is read-only.", list.formatSummary(&buf));
 }

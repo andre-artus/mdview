@@ -15,6 +15,7 @@ const math = @import("math.zig");
 const warnings = @import("warnings.zig");
 const stylem = @import("style.zig");
 const shell = @import("shell.zig");
+const tasks = @import("tasks.zig");
 const L = w.L;
 
 const gpa = std.heap.smp_allocator;
@@ -95,6 +96,12 @@ const App = struct {
     path: [w.MAX_PATH_W]u16 = undefined, // NUL-terminated
     path_len: usize = 0,
     file_time: u64 = 0,
+    file_size: u64 = 0,
+    file_utf16: bool = false,
+    down_checkbox: ?usize = null,
+    undo: tasks.ToggleHistory = .{},
+    persist_warn: [256]u8 = undefined,
+    persist_warn_len: usize = 0,
     watch: ?w.HANDLE = null,
     anchor: [256]u8 = undefined, // fragment to scroll to after the next layout
     anchor_len: usize = 0,
@@ -398,7 +405,12 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 if (app.caret_active and !app.caret_browsing and !isCaretInView()) hideCaret();
                 app.mouse_x = px;
                 app.mouse_y = py;
-                app.hover_text = textPosAtClient(px, py) != null;
+                const ch = checkboxAtClient(px, py);
+                if (ch != app.v.checkbox_hover) {
+                    app.v.checkbox_hover = ch;
+                    _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                }
+                app.hover_text = ch == null and textPosAtClient(px, py) != null;
             }
             return 0;
         },
@@ -436,6 +448,14 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 if (app.v.setScrollX(dr.block, dr.sx0 + (p.x - dr.x0) * dr.ratio)) _ = w.InvalidateRect(hwnd, null, w.FALSE);
                 return 0;
             }
+            if (app.down_checkbox) |down_cb| {
+                const ch = if (checkboxAtClient(p.x, p.y) == down_cb) down_cb else null;
+                if (ch != app.v.checkbox_hover) {
+                    app.v.checkbox_hover = ch;
+                    _ = w.InvalidateRect(hwnd, null, w.FALSE);
+                }
+                return 0;
+            }
             if (app.selecting) {
                 if (@abs(p.x - app.down_x) > 3 or @abs(p.y - app.down_y) > 3) app.sel_moved = true;
                 if (app.sel_moved) {
@@ -458,19 +478,21 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             const bn = bannerHit(p.x, p.y);
             const vh: scrollbar.Hit = if (bn == null) vbarHit(p.x, p.y) else .none;
             const bh = if (vh == .none) barAtClient(p.x, p.y) else null;
-            if (vh != app.vscroll_hover or bh != app.v.bar_hover or bn != app.banner_hover) {
+            const ch = if (bn == null and vh == .none and bh == null) checkboxAtClient(p.x, p.y) else null;
+            if (vh != app.vscroll_hover or bh != app.v.bar_hover or ch != app.v.checkbox_hover or bn != app.banner_hover) {
                 app.vscroll_hover = vh;
                 app.v.bar_hover = bh;
+                app.v.checkbox_hover = ch;
                 app.banner_hover = bn;
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
             }
-            app.hover_text = textPosAtClient(p.x, p.y) != null;
+            app.hover_text = ch == null and textPosAtClient(p.x, p.y) != null;
             setToolbarHover(toolbar.Toolbar.hit(p.x, p.y, toolbarEnabled()));
             const in_side = bn == null and p.x < tocW() and p.y >= sideTop();
             const th: ?usize = if (in_side and app.side == .contents) app.toc.hit(p.x, p.y - sideTop()) else null;
             const fh: ?filesm.Hit = if (in_side and app.side == .files) app.files.hit(p.x, p.y - sideTop()) else null;
             const sh: ?Side = if (p.x < tocW() and p.y >= chromeH() and p.y < sideTop()) tabAt(p.x) else null;
-            const link = linkAtCursor(lp);
+            const link = if (ch == null) linkAtCursor(lp) else null;
             if (th != app.toc.hover or !filesm.Hit.eql(fh, app.files.hover) or sh != app.side_hover) {
                 app.toc.hover = th;
                 app.files.hover = fh;
@@ -490,6 +512,10 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             app.tracking_mouse = false;
             app.hover_text = false;
             if (app.hdrag == null) app.v.bar_hover = null;
+            if (app.v.checkbox_hover != null) {
+                app.v.checkbox_hover = null;
+                _ = w.InvalidateRect(hwnd, null, w.FALSE);
+            }
             if (app.vscroll_active == .none and app.vscroll_hover != .none) {
                 app.vscroll_hover = .none;
                 _ = w.InvalidateRect(hwnd, null, w.FALSE);
@@ -541,6 +567,11 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             }
             if (!inContent(p.x, p.y)) return 0;
             _ = w.SetFocus(hwnd); // out of the find box
+            if (checkboxAtClient(p.x, p.y)) |cb| {
+                app.down_checkbox = cb;
+                _ = w.SetCapture(hwnd);
+                return 0;
+            }
             const pos = posAtClient(p.x, p.y);
             // Third click of a triple-click: the whole paragraph.
             if (@as(u32, @bitCast(w.GetMessageTime() -% app.dbl_time)) <= w.GetDoubleClickTime() and @abs(p.x - app.dbl_x) < 4 and @abs(p.y - app.dbl_y) < 4) {
@@ -597,6 +628,11 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             const p = toDip(lp);
             if (bannerHit(p.x, p.y) == null and onVbarDown(hwnd, p.x, p.y)) return 0;
             if (!inContent(p.x, p.y)) return 0;
+            if (checkboxAtClient(p.x, p.y)) |cb| {
+                app.down_checkbox = cb;
+                _ = w.SetCapture(hwnd);
+                return 0;
+            }
             app.expand_hist.clear();
             app.caret_x = null;
             if (app.doc) |d| {
@@ -624,6 +660,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
         w.WM_CAPTURECHANGED => {
             app.hdrag = null;
             app.selecting = false;
+            app.down_checkbox = null;
             _ = w.KillTimer(hwnd, TIMER_AUTOSCROLL);
             if (app.vscroll_active != .none) {
                 app.vscroll_active = .none;
@@ -666,6 +703,12 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
                 } else if (app.side == .files) {
                     if (app.files.hit(p.x, p.y - sideTop())) |h| filesClick(h);
                 } else if (app.toc.hit(p.x, p.y - sideTop())) |i| jumpToBlock(app.toc.entries.items[i].block);
+                return 0;
+            }
+            if (app.down_checkbox) |down_cb| {
+                app.down_checkbox = null;
+                _ = w.ReleaseCapture();
+                if (checkboxAtClient(p.x, p.y) == down_cb) toggleCheckbox(down_cb);
                 return 0;
             }
             if (app.selecting) {
@@ -819,6 +862,8 @@ fn onKey(vk: u32) bool {
             },
             'C' => copySelection(),
             'F' => openFind(),
+            'Z' => stepHistory(shift),
+            'Y' => stepHistory(true),
             w.VK_LEFT => if (hasCaretOrSelection()) moveCaret(.word_left, shift) else return false,
             w.VK_RIGHT => if (hasCaretOrSelection()) moveCaret(.word_right, shift) else return false,
             w.VK_HOME => if (hasCaretOrSelection()) moveCaret(.doc_start, shift) else scrollTo(0),
@@ -835,7 +880,32 @@ fn onKey(vk: u32) bool {
         w.VK_DOWN => if (hasCaretOrSelection()) moveCaret(.line_down, shift) else scrollTo(app.scroll + lineStep()),
         w.VK_PRIOR => scrollTo(app.scroll - page),
         w.VK_NEXT => scrollTo(app.scroll + page),
-        w.VK_SPACE => scrollTo(app.scroll + if (shift) -page else page),
+        w.VK_SPACE => {
+            if (!shift and app.caret_active and app.sel_a == app.sel_b) {
+                if (app.doc) |d| if (d.taskBlockAt(app.caret_pos)) |tb| {
+                    resetCaretIdleTimer();
+                    toggleCheckbox(tb);
+                    return true;
+                };
+            }
+            scrollTo(app.scroll + if (shift) -page else page);
+        },
+        w.VK_RETURN => {
+            if (!shift and app.caret_active and app.sel_a == app.sel_b) {
+                if (app.doc) |d| if (d.spanLocAt(app.caret_pos)) |loc| {
+                    if (d.linkAt(loc.runs, app.caret_pos)) |link_idx| {
+                        if (linkWillNavigate(link_idx)) followLink(link_idx);
+                        return true;
+                    }
+                    if (d.taskBlockAt(app.caret_pos)) |tb| {
+                        resetCaretIdleTimer();
+                        toggleCheckbox(tb);
+                        return true;
+                    }
+                };
+            }
+            return false;
+        },
         w.VK_HOME => if (hasCaretOrSelection()) moveCaret(.line_home, shift) else scrollTo(0),
         w.VK_END => if (hasCaretOrSelection()) moveCaret(.line_end, shift) else scrollTo(app.v.height),
         w.VK_BACK => _ = navigate(.back),
@@ -981,7 +1051,7 @@ fn handCursor() bool {
             (h >= 0 and @as(usize, @intCast(h)) < app.warns.items.items.len and app.warns.items.items[@intCast(h)].block != null)
     else
         false;
-    return banner_hand or app.hover_link != null or app.toc.hover != null or app.files.hover != null or app.side_hover != null;
+    return banner_hand or app.hover_link != null or app.v.checkbox_hover != null or app.toc.hover != null or app.files.hover != null or app.side_hover != null;
 }
 
 fn setSide(t: Side) void {
@@ -1132,6 +1202,9 @@ fn refreshWarnings(force: bool) void {
         var msg: [256]u8 = undefined;
         const s = std.fmt.bufPrint(&msg, "This file isn't valid UTF-8. The first bad byte is on line {d}, so some characters show as \u{FFFD}. Re-save it as UTF-8 to fix this.", .{bad.line}) catch "This file isn't valid UTF-8.";
         app.warns.add(.{ .source = .utf8, .kind = .syntax, .origin = "UTF-8", .message = s });
+    }
+    if (app.persist_warn_len > 0) {
+        app.warns.add(.{ .source = .file, .kind = .unsupported, .origin = "file", .message = app.persist_warn[0..app.persist_warn_len] });
     }
     math.collectWarnings(&app.warns);
     if (app.doc) |d| {
@@ -1318,7 +1391,8 @@ fn syncView() void {
     _ = app.v.realize(&app.res, d, &app.imgs, &app.scroll, chromeH(), app.client_h);
     if (app.vscroll_active == .none and app.tracking_mouse) {
         app.vscroll_hover = vbarHit(app.mouse_x, app.mouse_y);
-        app.hover_text = textPosAtClient(app.mouse_x, app.mouse_y) != null;
+        app.v.checkbox_hover = checkboxAtClient(app.mouse_x, app.mouse_y);
+        app.hover_text = app.v.checkbox_hover == null and textPosAtClient(app.mouse_x, app.mouse_y) != null;
     }
     refreshWarnings(false);
 }
@@ -1330,7 +1404,8 @@ fn scrollTo(y: f32) void {
     syncView();
     if (app.vscroll_active == .none and app.tracking_mouse) {
         app.vscroll_hover = vbarHit(app.mouse_x, app.mouse_y);
-        app.hover_text = textPosAtClient(app.mouse_x, app.mouse_y) != null;
+        app.v.checkbox_hover = checkboxAtClient(app.mouse_x, app.mouse_y);
+        app.hover_text = app.v.checkbox_hover == null and textPosAtClient(app.mouse_x, app.mouse_y) != null;
     }
     setHoverLink(null);
     _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
@@ -1391,12 +1466,14 @@ fn loadFile(path: []const u16, keep_scroll: bool) bool {
     @memcpy(pathz[0..path.len], path);
     pathz[path.len] = 0;
 
-    const src = readFileUtf8(pathz[0..path.len :0]) orelse {
+    var file_is_utf16 = false;
+    const src = readFileUtf8(pathz[0..path.len :0], &file_is_utf16) orelse {
         app.error_msg = "Could not read the file.";
         if (app.hwnd) |h| _ = w.InvalidateRect(h, null, w.FALSE);
         return false;
     };
     defer gpa.free(src);
+    const stats = tasks.readFileStats(pathz[0..path.len :0]);
 
     const t0 = qpc();
     const dialect = app.dialect_override orelse dm.Dialect.detect(src);
@@ -1440,9 +1517,14 @@ fn loadFile(path: []const u16, keep_scroll: bool) bool {
         if (app.vscroll_active != .none and app.hwnd != null) _ = w.ReleaseCapture();
     }
     app.warns_sig = 0;
+    app.persist_warn_len = 0;
+    app.undo.clear();
+    app.down_checkbox = null;
     @memcpy(app.path[0 .. path.len + 1], pathz[0 .. path.len + 1]);
     app.path_len = path.len;
-    app.file_time = lastWriteTime(app.path[0..path.len :0]);
+    app.file_time = if (stats) |st| st.mtime else lastWriteTime(app.path[0..path.len :0]);
+    app.file_size = if (stats) |st| st.size else src.len;
+    app.file_utf16 = file_is_utf16;
     app.files.showFileFolder(app.path[0..app.path_len]);
     loadStylesheets(d);
     checkLinks(d);
@@ -1490,7 +1572,7 @@ fn loadStylesheets(d: *const dm.Doc) void {
     // 1. Project stylesheet: nearest `mdview.css` from doc folder up to Files root.
     if (findProjectCss()) |proj_path| {
         defer gpa.free(proj_path);
-        if (readFileUtf8(proj_path)) |bytes| {
+        if (readFileUtf8(proj_path, null)) |bytes| {
             const mt = lastWriteTime(proj_path);
             if (gpa.dupeSentinel(u16, proj_path, 0)) |pdup| {
                 app.css_watch.append(gpa, .{ .path = pdup, .mtime = mt }) catch gpa.free(pdup);
@@ -1506,7 +1588,7 @@ fn loadStylesheets(d: *const dm.Doc) void {
             missing.append(gpa, rel) catch {};
             continue;
         };
-        const bytes = readFileUtf8(resolved) orelse {
+        const bytes = readFileUtf8(resolved, null) orelse {
             missing.append(gpa, rel) catch {};
             continue;
         };
@@ -1563,7 +1645,7 @@ fn findProjectCss() ?[:0]u16 {
 }
 
 /// Reads a file and returns UTF-8 (UTF-16 files with a BOM are converted).
-fn readFileUtf8(path: [:0]const u16) ?[]u8 {
+fn readFileUtf8(path: [:0]const u16, is_utf16_out: ?*bool) ?[]u8 {
     const h = w.CreateFileW(path, w.GENERIC_READ, w.FILE_SHARE_READ | w.FILE_SHARE_WRITE | w.FILE_SHARE_DELETE, null, w.OPEN_EXISTING, w.FILE_FLAG_SEQUENTIAL_SCAN, null);
     if (h == w.INVALID_HANDLE_VALUE) return null;
     defer _ = w.CloseHandle(h);
@@ -1578,7 +1660,11 @@ fn readFileUtf8(path: [:0]const u16) ?[]u8 {
     const bytes = buf[0..got];
     const le = bytes.len >= 2 and bytes[0] == 0xFF and bytes[1] == 0xFE;
     const be = bytes.len >= 2 and bytes[0] == 0xFE and bytes[1] == 0xFF;
-    if (!le and !be) return bytes;
+    if (!le and !be) {
+        if (is_utf16_out) |out_flag| out_flag.* = false;
+        return bytes;
+    }
+    if (is_utf16_out) |out_flag| out_flag.* = true;
 
     defer gpa.free(buf);
     const units: []u16 = @alignCast(std.mem.bytesAsSlice(u16, bytes[2 .. 2 + (bytes.len - 2) / 2 * 2]));
@@ -2189,6 +2275,111 @@ fn textPosAtClient(x: f32, y: f32) ?u32 {
     const d = app.doc orelse return null;
     if (app.laid_w != contentW() or !inContent(x, y)) return null;
     return app.v.textPosAt(d, x - tocW(), y + app.scroll);
+}
+
+fn checkboxAtClient(x: f32, y: f32) ?usize {
+    const d = app.doc orelse return null;
+    if (app.laid_w != contentW() or !inContent(x, y)) return null;
+    return app.v.checkboxAt(&app.res, d, x - tocW(), y + app.scroll);
+}
+
+fn setPersistWarning(msg: []const u8) void {
+    const n = @min(msg.len, app.persist_warn.len);
+    @memcpy(app.persist_warn[0..n], msg[0..n]);
+    app.persist_warn_len = n;
+    refreshWarnings(false);
+    if (app.hwnd) |h| _ = w.InvalidateRect(h, null, w.FALSE);
+}
+
+fn clearPersistWarning() void {
+    if (app.persist_warn_len == 0) return;
+    app.persist_warn_len = 0;
+    refreshWarnings(false);
+}
+
+fn revealBlockIfOffscreen(bi: usize) void {
+    const d = app.doc orelse return;
+    if (bi >= app.v.items.len) return;
+    app.v.ensureItem(&app.res, d, &app.imgs, bi);
+    const it = app.v.items[bi];
+    const view_top = app.scroll + chromeH();
+    const view_bot = app.scroll + app.client_h;
+    const pad: f32 = 12;
+    if (it.y < view_top + pad) {
+        scrollTo(it.y - chromeH() - pad);
+    } else if (it.y + @min(it.h, lineStep()) > view_bot - pad) {
+        scrollTo(it.y - chromeH() - @min(48, (app.client_h - chromeH()) / 4));
+    }
+}
+
+fn finishCheckboxPatch(block_idx: usize, new_checked: bool, outcome: tasks.PatchOutcome) ?tasks.PatchOutcome {
+    switch (outcome) {
+        .ok => |ok| {
+            const d = app.doc.?;
+            d.blocks.items[block_idx].marker.task.checked = new_checked;
+            app.file_time = ok.new_mtime;
+            clearPersistWarning();
+            revealBlockIfOffscreen(block_idx);
+            if (app.hwnd) |h| _ = w.InvalidateRect(h, null, w.FALSE);
+            return outcome;
+        },
+        .changed_on_disk => {
+            _ = loadFile(app.path[0..app.path_len], true);
+            setPersistWarning(outcome.errorMessage());
+            return null;
+        },
+        .read_only, .permission_denied, .locked, .not_found, .io_error => {
+            setPersistWarning(outcome.errorMessage());
+            return null;
+        },
+    }
+}
+
+fn toggleCheckbox(block_idx: usize) void {
+    const d = app.doc orelse return;
+    if (block_idx >= d.blocks.items.len or app.path_len == 0) return;
+    const blk = &d.blocks.items[block_idx];
+    if (blk.marker != .task) return;
+    if (app.file_utf16) {
+        setPersistWarning("Cannot toggle checkbox in a UTF-16 file; re-save as UTF-8.");
+        return;
+    }
+    const task = blk.marker.task;
+    const pathz = app.path[0..app.path_len :0];
+    const outcome = tasks.patchCheckboxByte(pathz, app.file_size, app.file_time, task.mark_offset, task.checked, null);
+    if (finishCheckboxPatch(block_idx, !task.checked, outcome)) |ok_res| {
+        app.undo.record(.{
+            .block = block_idx,
+            .mark_offset = task.mark_offset,
+            .old_byte = ok_res.ok.old_byte,
+            .new_byte = ok_res.ok.new_byte,
+        });
+    }
+}
+
+fn stepHistory(redo: bool) void {
+    const d = app.doc orelse return;
+    if (app.path_len == 0) return;
+    if (app.file_utf16) {
+        setPersistWarning("Cannot modify checkbox in a UTF-16 file; re-save as UTF-8.");
+        return;
+    }
+    const act = (if (redo) app.undo.popRedo() else app.undo.popUndo()) orelse return;
+    if (act.block >= d.blocks.items.len or d.blocks.items[act.block].marker != .task or
+        d.blocks.items[act.block].marker.task.mark_offset != act.mark_offset)
+    {
+        app.undo.clear();
+        return;
+    }
+    const expect_checked = (if (redo) act.old_byte else act.new_byte) != ' ';
+    const target_byte = if (redo) act.new_byte else act.old_byte;
+    const pathz = app.path[0..app.path_len :0];
+    const outcome = tasks.patchCheckboxByte(pathz, app.file_size, app.file_time, act.mark_offset, expect_checked, target_byte);
+    if (finishCheckboxPatch(act.block, target_byte != ' ', outcome) != null) {
+        if (redo) app.undo.pushUndo(act) else app.undo.pushRedo(act);
+    } else if (outcome != .changed_on_disk) {
+        if (redo) app.undo.pushRedo(act) else app.undo.pushUndo(act);
+    }
 }
 
 fn linkWillNavigate(maybe_link: ?u32) bool {

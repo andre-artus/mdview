@@ -29,11 +29,16 @@ pub const no_link = std.math.maxInt(u32);
 pub const Run = struct { start: u32, len: u32, style: Style, link: u32 = no_link };
 pub const Span = struct { start: u32 = 0, len: u32 = 0 };
 
+pub const TaskMarker = struct {
+    checked: bool,
+    mark_offset: u32,
+};
+
 pub const Marker = union(enum) {
     none,
     bullet: u8, // nesting depth (0-based) picks the glyph
     number: u32,
-    task: bool, // checked?
+    task: TaskMarker,
 };
 
 pub const Kind = enum(u8) { paragraph, heading, code, math, hr, table, images, raw };
@@ -1024,6 +1029,24 @@ pub const Doc = struct {
         return null;
     }
 
+    /// Block index of the task-list item containing `pos` (directly or via its innermost
+    /// `list_item` container for multi-block items), or null if `pos` is not in a task item.
+    pub fn taskBlockAt(self: *const Doc, pos: u32) ?usize {
+        const loc = self.spanLocAt(pos) orelse return null;
+        const bi = loc.block;
+        if (self.blocks.items[bi].marker == .task) return bi;
+        for (self.containers.items) |cont| {
+            if (cont.kind != .list_item) continue;
+            if (cont.first_block <= bi and bi < cont.last_block) {
+                if (cont.first_block < self.blocks.items.len and self.blocks.items[cont.first_block].marker == .task) {
+                    return cont.first_block;
+                }
+                return null;
+            }
+        }
+        return null;
+    }
+
     /// A block's text without decorations (the arrow after links that leave mdview) or image
     /// placeholders ("[alt]"), like a browser's text content: for heading slugs and the TOC.
     /// Truncated to `buf`.
@@ -1710,7 +1733,7 @@ const Builder = struct {
                 b.pushContainer(.list_item);
                 b.item_start = true;
                 if (li.is_task) {
-                    b.pending = .{ .task = li.checked };
+                    b.pending = .{ .task = .{ .checked = li.checked, .mark_offset = li.task_mark_offset } };
                 } else if (b.nlists > 0 and b.nlists <= b.lists.len) {
                     const l = &b.lists[b.nlists - 1];
                     if (l.ordered) {
@@ -3228,4 +3251,51 @@ test "section to whole-document expansion when document has preamble before firs
     defer gpa.free(doc_txt);
     try std.testing.expectEqualStrings("Heading One\r\nBody one.", sec_txt);
     try std.testing.expectEqualStrings("Preamble text.\r\nHeading One\r\nBody one.\r\nHeading Two\r\nBody two.", doc_txt);
+}
+
+test "task list markers store exact UTF-8 mark_offset and taskBlockAt resolves items" {
+    const gpa = std.testing.allocator;
+    const src =
+        "Intro paragraph.\r\n\r\n" ++
+        "- [ ] First task\r\n\r\n" ++
+        "  Second paragraph in first task.\r\n\r\n" ++
+        "  - Plain nested bullet\r\n\r\n" ++
+        "  - [X] Nested task\r\n\r\n" ++
+        "> - [x] Blockquoted task\r\n";
+
+    const d = try parse(gpa, src, .github);
+    defer d.deinit();
+
+    // blocks: 0=Intro, 1=First task p1, 2=First task p2, 3=Plain nested bullet, 4=Nested task, 5=Blockquoted task
+    try std.testing.expectEqual(@as(usize, 6), d.blocks.items.len);
+
+    // Intro is not a task item.
+    try std.testing.expect(d.blocks.items[0].marker == .none);
+    try std.testing.expectEqual(@as(?usize, null), d.taskBlockAt(d.blocks.items[0].text.start));
+
+    // Block 1: "- [ ] First task"
+    const m1 = d.blocks.items[1].marker.task;
+    try std.testing.expect(!m1.checked);
+    try std.testing.expectEqualStrings("[ ]", src[m1.mark_offset - 1 .. m1.mark_offset + 2]);
+    try std.testing.expectEqual(@as(?usize, 1), d.taskBlockAt(d.blocks.items[1].text.start));
+
+    // Block 2: Second paragraph inside the first task item still resolves to block 1.
+    try std.testing.expect(d.blocks.items[2].marker == .none);
+    try std.testing.expectEqual(@as(?usize, 1), d.taskBlockAt(d.blocks.items[2].text.start + 3));
+
+    // Block 3: Plain nested bullet inside the first task item does NOT toggle outer task.
+    try std.testing.expect(d.blocks.items[3].marker == .bullet);
+    try std.testing.expectEqual(@as(?usize, null), d.taskBlockAt(d.blocks.items[3].text.start));
+
+    // Block 4: "- [X] Nested task"
+    const m4 = d.blocks.items[4].marker.task;
+    try std.testing.expect(m4.checked);
+    try std.testing.expectEqualStrings("[X]", src[m4.mark_offset - 1 .. m4.mark_offset + 2]);
+    try std.testing.expectEqual(@as(?usize, 4), d.taskBlockAt(d.blocks.items[4].text.start));
+
+    // Block 5: "> - [x] Blockquoted task"
+    const m5 = d.blocks.items[5].marker.task;
+    try std.testing.expect(m5.checked);
+    try std.testing.expectEqualStrings("[x]", src[m5.mark_offset - 1 .. m5.mark_offset + 2]);
+    try std.testing.expectEqual(@as(?usize, 5), d.taskBlockAt(d.blocks.items[5].text.start));
 }
