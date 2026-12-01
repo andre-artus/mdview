@@ -446,12 +446,15 @@ pub const Store = struct {
             if (!e.svg or e.diags.len == 0) continue;
             var name_buf: [260]u8 = undefined;
             const origin = basenameUtf8(e.path, &name_buf);
+            var full_buf: [1024]u8 = undefined;
+            const full_path = utf16PathToUtf8(e.path, &full_buf);
             const block = firstBlockForEntry(s, doc, @intCast(entry_idx));
             for (e.diags) |d| {
                 out.add(.{
                     .source = .svg,
                     .kind = d.kind,
                     .origin = origin,
+                    .file = full_path,
                     .location = d.location,
                     .message = d.message,
                     .fallback = d.fallback,
@@ -1107,6 +1110,19 @@ const worker = struct {
         }
     }
 };
+
+fn utf16PathToUtf8(path: []const u16, buf: []u8) []const u8 {
+    var out_len: usize = 0;
+    var it = std.unicode.Utf16LeIterator.init(path);
+    while (it.nextCodepoint() catch null) |cp| {
+        var tmp: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &tmp) catch continue;
+        if (out_len + n > buf.len) break;
+        @memcpy(buf[out_len..][0..n], tmp[0..n]);
+        out_len += n;
+    }
+    return buf[0..out_len];
+}
 
 fn basenameUtf8(path: []const u16, buf: []u8) []const u8 {
     const start = if (std.mem.lastIndexOfAny(u16, path, &.{ '\\', '/' })) |i| i + 1 else 0;

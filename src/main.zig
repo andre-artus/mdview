@@ -30,6 +30,25 @@ const TIMER_VSCROLL = 4; // repeating page scroll while holding scrollbar track
 const TIMER_CARET_IDLE = 5; // auto-dismisses click-placed caret after ~8s idle
 const caret_idle_ms: u32 = 8000;
 
+const BannerHit = union(enum) {
+    header,
+    header_copy,
+    drawer_pad,
+    row: u32,
+    row_copy: u32,
+
+    fn eql(a: ?BannerHit, b: ?BannerHit) bool {
+        if (a == null or b == null) return a == null and b == null;
+        return switch (a.?) {
+            .header => b.? == .header,
+            .header_copy => b.? == .header_copy,
+            .drawer_pad => b.? == .drawer_pad,
+            .row => |i| b.? == .row and b.?.row == i,
+            .row_copy => |i| b.? == .row_copy and b.?.row_copy == i,
+        };
+    }
+};
+
 const HistoryEntry = struct { path: []u16, scroll: f32, place: ?view.Place = null };
 const WatchedSheet = struct { path: [:0]u16, mtime: u64 };
 
@@ -159,7 +178,7 @@ const App = struct {
     banner_rows: std.ArrayList(?*d2d.TextLayout) = .empty,
     banner_h: f32 = 0,
     banner_open: bool = false,
-    banner_hover: ?i32 = null, // -1: header bar, >= 0: row index in expanded drawer
+    banner_hover: ?BannerHit = null,
     banner_scroll: f32 = 0,
     banner_content_h: f32 = 0,
 };
@@ -560,7 +579,7 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             const vh: scrollbar.Hit = if (bn == null and !in_find) vbarHit(p.x, p.y) else .none;
             const bh = if (vh == .none and !in_find) barAtClient(p.x, p.y) else null;
             const ch = if (bn == null and !in_find and vh == .none and bh == null) checkboxAtClient(p.x, p.y) else null;
-            if (vh != app.vscroll_hover or bh != app.v.bar_hover or ch != app.v.checkbox_hover or bn != app.banner_hover or fbh != app.fb.hover) {
+            if (vh != app.vscroll_hover or bh != app.v.bar_hover or ch != app.v.checkbox_hover or !BannerHit.eql(bn, app.banner_hover) or fbh != app.fb.hover) {
                 app.vscroll_hover = vh;
                 app.v.bar_hover = bh;
                 app.v.checkbox_hover = ch;
@@ -776,6 +795,20 @@ fn wndProc(hwnd: w.HWND, msg: u32, wp: w.WPARAM, lp: w.LPARAM) callconv(.winapi)
             _ = w.SetCapture(hwnd);
             _ = w.InvalidateRect(hwnd, null, w.FALSE);
             return 0;
+        },
+        w.WM_RBUTTONUP => {
+            if (!app.lb.open and !app.mru_ui.open) {
+                const p = toDip(lp);
+                if (bannerHit(p.x, p.y)) |hit| {
+                    switch (hit) {
+                        .header, .header_copy => copyWarningsAllOrSingle(),
+                        .row, .row_copy => |idx| copyWarningRow(idx),
+                        .drawer_pad => {},
+                    }
+                    return 0;
+                }
+            }
+            return w.DefWindowProcW(hwnd, msg, wp, lp);
         },
         w.WM_LBUTTONDBLCLK => {
             const p = toDip(lp);
@@ -1369,11 +1402,12 @@ fn tabAt(x: f32) ?Side {
 
 fn handCursor() bool {
     if (app.mru_ui.open) return app.mru_ui.hover != null;
-    const banner_hand = if (app.banner_hover) |h|
-        (h == -1 and (app.warns.items.items.len > 1 or (app.warns.items.items.len == 1 and app.warns.items.items[0].block != null))) or
-            (h >= 0 and @as(usize, @intCast(h)) < app.warns.items.items.len and app.warns.items.items[@intCast(h)].block != null)
-    else
-        false;
+    const banner_hand = if (app.banner_hover) |h| switch (h) {
+        .header_copy, .row_copy => true,
+        .header => app.warns.items.items.len > 1 or (app.warns.items.items.len == 1 and app.warns.items.items[0].block != null),
+        .row => |idx| idx < app.warns.items.items.len and app.warns.items.items[idx].block != null,
+        .drawer_pad => false,
+    } else false;
     const files_hand = if (app.files.hover) |fh| fh != .filter_input else false;
     const search_hand = if (app.search.hover) |sh| sh != .input else false;
     const welcome_hand = app.doc == null and !app.files.hasRoot() and app.error_msg == null and app.mru_ui.welcome_hover != null;
@@ -1532,43 +1566,108 @@ fn bannerDrawerH() f32 {
     return @min(banner_drawer_max, app.banner_content_h + 10);
 }
 
-fn bannerHit(x: f32, y: f32) ?i32 {
-    _ = x;
+fn rectContains(r: d2d.RectF, x: f32, y: f32) bool {
+    return x >= r.left and x < r.right and y >= r.top and y < r.bottom;
+}
+
+fn bannerToggleW() f32 {
+    if (app.warns.items.items.len > 1) return 76;
+    if (app.warns.items.items.len == 1 and app.warns.items.items[0].block != null) return 60;
+    return 0;
+}
+
+fn bannerHeaderCopyRect() d2d.RectF {
+    const toggle_w = bannerToggleW();
+    const copy_w: f32 = if (app.warns.items.items.len > 1) 66 else 48;
+    const right = app.client_w - theme.margin - (if (toggle_w > 0) toggle_w + 8 else 0);
+    const top = toolbar.height + 3;
+    const bottom = @max(top + 18, toolbar.height + app.banner_h - 4);
+    return .{ .left = right - copy_w, .top = top, .right = right, .bottom = bottom };
+}
+
+fn bannerRowCopyRect(ry: f32) d2d.RectF {
+    const right = app.client_w - theme.margin - 8;
+    return .{ .left = right - 48, .top = ry + 2, .right = right, .bottom = ry + banner_row_h - 2 };
+}
+
+fn bannerHit(x: f32, y: f32) ?BannerHit {
     if (app.banner_h == 0 or app.doc == null) return null;
-    if (y >= toolbar.height and y < chromeH()) return -1;
+    if (y >= toolbar.height and y < chromeH()) {
+        if (rectContains(bannerHeaderCopyRect(), x, y)) return .header_copy;
+        return .header;
+    }
     const dh = bannerDrawerH();
     if (dh > 0 and y >= chromeH() and y < chromeH() + dh) {
         const rel = y - chromeH() - 5 + app.banner_scroll;
         if (rel >= 0) {
             const idx: usize = @intFromFloat(@floor(rel / banner_row_h));
-            if (idx < app.warns.items.items.len) return @intCast(idx);
+            if (idx < app.warns.items.items.len) {
+                const ry = chromeH() + 5 + @as(f32, @floatFromInt(idx)) * banner_row_h - app.banner_scroll;
+                if (rectContains(bannerRowCopyRect(ry), x, y)) return .{ .row_copy = @intCast(idx) };
+                return .{ .row = @intCast(idx) };
+            }
         }
-        return -2; // drawer padding: absorb click
+        return .drawer_pad; // drawer padding: absorb click
     }
     return null;
 }
 
-fn onBannerClick(hit: i32) void {
-    if (hit == -1) {
-        if (app.warns.items.items.len > 1) {
-            app.banner_open = !app.banner_open;
-            app.banner_scroll = 0;
-            app.banner_hover = null;
-            syncChildEdits();
-            _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
-        } else if (app.warns.items.items.len == 1) {
-            if (app.warns.items.items[0].block) |b| jumpToBlock(b);
-        }
-    } else if (hit >= 0) {
-        const idx: usize = @intCast(hit);
-        if (idx < app.warns.items.items.len) {
-            if (app.warns.items.items[idx].block) |b| {
-                app.banner_open = false;
+fn onBannerClick(hit: BannerHit) void {
+    switch (hit) {
+        .header_copy => copyWarningsAllOrSingle(),
+        .header => {
+            if (app.warns.items.items.len > 1) {
+                app.banner_open = !app.banner_open;
+                app.banner_scroll = 0;
                 app.banner_hover = null;
                 syncChildEdits();
-                jumpToBlock(b);
                 _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+            } else if (app.warns.items.items.len == 1) {
+                if (app.warns.items.items[0].block) |b| jumpToBlock(b);
             }
+        },
+        .row_copy => |idx| copyWarningRow(idx),
+        .row => |idx| {
+            if (idx < app.warns.items.items.len) {
+                if (app.warns.items.items[idx].block) |b| {
+                    app.banner_open = false;
+                    app.banner_hover = null;
+                    syncChildEdits();
+                    jumpToBlock(b);
+                    _ = w.InvalidateRect(app.hwnd.?, null, w.FALSE);
+                }
+            }
+        },
+        .drawer_pad => {},
+    }
+}
+
+fn currentDocPathUtf8(buf: []u8) []const u8 {
+    return utf16ToUtf8Buf(app.path[0..app.path_len], buf);
+}
+
+fn copyWarningRow(idx: u32) void {
+    if (idx >= app.warns.items.items.len) return;
+    var pbuf: [1024]u8 = undefined;
+    const doc_path = currentDocPathUtf8(&pbuf);
+    const text = warnings.List.formatSingleForCopy(app.warns.items.items[idx], doc_path, gpa) catch return;
+    defer gpa.free(text);
+    if (copyUtf8ToClipboard(text)) showNotice("Copied warning to clipboard");
+}
+
+fn copyWarningsAllOrSingle() void {
+    if (app.warns.isEmpty()) return;
+    var pbuf: [1024]u8 = undefined;
+    const doc_path = currentDocPathUtf8(&pbuf);
+    const text = app.warns.formatAllForCopy(doc_path, gpa) catch return;
+    defer gpa.free(text);
+    if (copyUtf8ToClipboard(text)) {
+        if (app.warns.items.items.len == 1) {
+            showNotice("Copied warning to clipboard");
+        } else {
+            var nbuf: [64]u8 = undefined;
+            const msg = std.fmt.bufPrint(&nbuf, "Copied {d} warnings to clipboard", .{app.warns.items.items.len}) catch "Copied warnings to clipboard";
+            showNotice(msg);
         }
     }
 }
@@ -1618,8 +1717,10 @@ fn buildBanner() void {
     releaseBanner();
     if (app.warns.isEmpty()) return;
     const f = app.pill_fmt orelse app.res.body orelse return;
-    const toggle_w: f32 = 96;
-    const text_w = @max(100, app.client_w - 2 * theme.margin - toggle_w);
+    const toggle_w = bannerToggleW();
+    const copy_w: f32 = if (app.warns.items.items.len > 1) 66 else 48;
+    const actions_w = copy_w + (if (toggle_w > 0) toggle_w + 16 else 10);
+    const text_w = @max(100, app.client_w - 2 * theme.margin - actions_w);
 
     var sum_buf: [512]u8 = undefined;
     const sum = app.warns.formatSummary(&sum_buf);
@@ -1640,11 +1741,11 @@ fn buildBanner() void {
     if (hint.len > 0) {
         var hbuf: [32]u16 = undefined;
         const hn = w.MultiByteToWideChar(w.CP_UTF8, 0, hint.ptr, @intCast(hint.len), &hbuf, hbuf.len);
-        if (hn > 0) app.banner_toggle = app.res.dw.createTextLayout(hbuf[0..@intCast(hn)], f, toggle_w);
+        if (hn > 0) app.banner_toggle = app.res.dw.createTextLayout(hbuf[0..@intCast(hn)], f, @max(toggle_w, 60));
     }
 
     if (app.warns.items.items.len > 1) {
-        const row_w = @max(100, app.client_w - 2 * theme.margin - 16);
+        const row_w = @max(100, app.client_w - 2 * theme.margin - 72);
         for (app.warns.items.items) |entry| {
             var ebuf: [512]u8 = undefined;
             const es = warnings.List.formatEntry(entry, &ebuf);
@@ -1667,6 +1768,24 @@ fn paintBanner(rt: *d2d.HwndRenderTarget) void {
     rt.fillRect(.{ .left = 0, .top = top, .right = app.client_w, .bottom = bottom }, app.res.brush(.warn_bg));
     rt.fillRect(.{ .left = 0, .top = bottom - 1, .right = app.client_w, .bottom = bottom }, app.res.brush(.warn_fg));
     rt.drawText(theme.margin, top + banner_pad, lay, app.res.brush(.text));
+
+    // Header "Copy" / "Copy all" button
+    const copy_r = bannerHeaderCopyRect();
+    const copy_hot = app.banner_hover != null and app.banner_hover.? == .header_copy;
+    if (copy_hot) {
+        rt.fillRoundedRect(copy_r, 4, app.res.brush(.code_bg));
+    }
+    if (app.pill_fmt) |pf| {
+        const clabel = if (app.warns.items.items.len > 1) L("Copy all") else L("Copy");
+        if (app.res.dw.createTextLayout(clabel, pf, copy_r.right - copy_r.left)) |ctl| {
+            defer d2d.release(ctl);
+            const cm = ctl.metrics();
+            const cx = copy_r.left + (copy_r.right - copy_r.left - cm.width) * 0.5;
+            const cy = copy_r.top + (copy_r.bottom - copy_r.top - cm.height) * 0.5;
+            rt.drawText(cx, cy, ctl, app.res.brush(if (copy_hot) .link else .warn_fg));
+        }
+    }
+
     if (app.warns.items.items.len > 1) {
         const label = if (app.banner_open) L("Hide \u{25B4}") else L("Details \u{25BE}");
         if (app.pill_fmt) |pf| if (app.res.dw.createTextLayout(label, pf, 90)) |tl| {
@@ -1691,15 +1810,28 @@ fn paintBanner(rt: *d2d.HwndRenderTarget) void {
     for (app.banner_rows.items, 0..) |maybe_rlay, idx| {
         const ry = dtop + 5 + @as(f32, @floatFromInt(idx)) * banner_row_h - app.banner_scroll;
         if (ry + banner_row_h < dtop or ry > dbot) continue;
-        const hovered = app.banner_hover != null and app.banner_hover.? == @as(i32, @intCast(idx));
+        const row_idx: u32 = @intCast(idx);
+        const row_copy_hot = app.banner_hover != null and app.banner_hover.? == .row_copy and app.banner_hover.?.row_copy == row_idx;
+        const hovered = row_copy_hot or (app.banner_hover != null and app.banner_hover.? == .row and app.banner_hover.?.row == row_idx);
         if (hovered) {
             rt.fillRect(.{ .left = 0, .top = ry, .right = app.client_w, .bottom = ry + banner_row_h }, app.res.brush(.warn_bg));
         }
         const entry = app.warns.items.items[idx];
-        const ink: theme.Ink = if (entry.block != null and hovered) .link else .text;
+        const ink: theme.Ink = if (entry.block != null and hovered and !row_copy_hot) .link else .text;
         if (maybe_rlay) |rlay| {
             const m = rlay.metrics();
             rt.drawText(theme.margin + 8, ry + (banner_row_h - m.height) / 2, rlay, app.res.brush(ink));
+        }
+        if (hovered) {
+            const rcr = bannerRowCopyRect(ry);
+            if (row_copy_hot) rt.fillRoundedRect(rcr, 4, app.res.brush(.code_bg));
+            if (app.pill_fmt) |pf| if (app.res.dw.createTextLayout(L("Copy"), pf, rcr.right - rcr.left)) |ctl| {
+                defer d2d.release(ctl);
+                const cm = ctl.metrics();
+                const cx = rcr.left + (rcr.right - rcr.left - cm.width) * 0.5;
+                const cy = rcr.top + (rcr.bottom - rcr.top - cm.height) * 0.5;
+                rt.drawText(cx, cy, ctl, app.res.brush(if (row_copy_hot) .link else .warn_fg));
+            };
         }
     }
 }
@@ -1955,9 +2087,12 @@ fn loadStylesheets(d: *const dm.Doc) void {
     clearWatchedSheets();
 
     var sheets: std.ArrayList(stylem.SourceSheet) = .empty;
+    var path_bufs: std.ArrayList([]u8) = .empty;
     defer {
         for (sheets.items) |s| gpa.free(s.bytes);
         sheets.deinit(gpa);
+        for (path_bufs.items) |pb| gpa.free(pb);
+        path_bufs.deinit(gpa);
     }
     var missing: std.ArrayList([]const u8) = .empty;
     defer missing.deinit(gpa);
@@ -1970,7 +2105,13 @@ fn loadStylesheets(d: *const dm.Doc) void {
             if (gpa.dupeSentinel(u16, proj_path, 0)) |pdup| {
                 app.css_watch.append(gpa, .{ .path = pdup, .mtime = mt }) catch gpa.free(pdup);
             } else |_| {}
-            sheets.append(gpa, .{ .name = "mdview.css", .bytes = bytes }) catch gpa.free(bytes);
+            var u8buf: [1024]u8 = undefined;
+            var p8: []const u8 = "";
+            if (gpa.dupe(u8, utf16ToUtf8Buf(proj_path, &u8buf))) |dup| {
+                path_bufs.append(gpa, dup) catch gpa.free(dup);
+                p8 = dup;
+            } else |_| {}
+            sheets.append(gpa, .{ .name = "mdview.css", .path = p8, .bytes = bytes }) catch gpa.free(bytes);
         }
     }
 
@@ -1989,7 +2130,13 @@ fn loadStylesheets(d: *const dm.Doc) void {
         if (gpa.dupeSentinel(u16, resolved, 0)) |pdup| {
             app.css_watch.append(gpa, .{ .path = pdup, .mtime = mt }) catch gpa.free(pdup);
         } else |_| {}
-        sheets.append(gpa, .{ .name = rel, .bytes = bytes }) catch gpa.free(bytes);
+        var u8buf: [1024]u8 = undefined;
+        var p8: []const u8 = "";
+        if (gpa.dupe(u8, utf16ToUtf8Buf(resolved, &u8buf))) |dup| {
+            path_bufs.append(gpa, dup) catch gpa.free(dup);
+            p8 = dup;
+        } else |_| {}
+        sheets.append(gpa, .{ .name = rel, .path = p8, .bytes = bytes }) catch gpa.free(bytes);
     }
 
     app.doc_style.load(sheets.items, missing.items, app.dark);
@@ -2025,7 +2172,13 @@ fn loadMathMacros(d: *const dm.Doc) void {
                 gpa.free(bytes);
                 return;
             };
-            sources.append(gpa, .{ .name = "macros.tex", .bytes = bytes }) catch {};
+            var u8buf: [1024]u8 = undefined;
+            var p8: []const u8 = "";
+            if (gpa.dupe(u8, utf16ToUtf8Buf(proj_path, &u8buf))) |dup| {
+                owned_bufs.append(gpa, dup) catch gpa.free(dup);
+                p8 = dup;
+            } else |_| {}
+            sources.append(gpa, .{ .name = "macros.tex", .path = p8, .bytes = bytes }) catch {};
         }
     }
 
@@ -2048,12 +2201,24 @@ fn loadMathMacros(d: *const dm.Doc) void {
             gpa.free(bytes);
             continue;
         };
-        sources.append(gpa, .{ .name = rel, .bytes = bytes }) catch {};
+        var u8buf: [1024]u8 = undefined;
+        var p8: []const u8 = "";
+        if (gpa.dupe(u8, utf16ToUtf8Buf(resolved, &u8buf))) |dup| {
+            owned_bufs.append(gpa, dup) catch gpa.free(dup);
+            p8 = dup;
+        } else |_| {}
+        sources.append(gpa, .{ .name = rel, .path = p8, .bytes = bytes }) catch {};
     }
 
     // 3. Document front-matter `header-includes` (highest precedence).
     if (d.meta.header_includes.len > 0) {
-        sources.append(gpa, .{ .name = "header-includes", .bytes = d.meta.header_includes }) catch {};
+        var dbuf: [1024]u8 = undefined;
+        var dp: []const u8 = "";
+        if (gpa.dupe(u8, currentDocPathUtf8(&dbuf))) |dup| {
+            owned_bufs.append(gpa, dup) catch gpa.free(dup);
+            dp = dup;
+        } else |_| {}
+        sources.append(gpa, .{ .name = "header-includes", .path = dp, .bytes = d.meta.header_includes }) catch {};
     }
 
     math.setDocumentConfig(
@@ -3346,31 +3511,87 @@ fn autoScroll() void {
     extendSelection(app.mouse_x, app.mouse_y);
 }
 
+fn utf16ToUtf8Buf(src: []const u16, buf: []u8) []const u8 {
+    var out_len: usize = 0;
+    var it = std.unicode.Utf16LeIterator.init(src);
+    while (it.nextCodepoint() catch null) |cp| {
+        var tmp: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &tmp) catch continue;
+        if (out_len + n > buf.len) break;
+        @memcpy(buf[out_len..][0..n], tmp[0..n]);
+        out_len += n;
+    }
+    return buf[0..out_len];
+}
+
+fn setClipboardUtf16(units_z: []const u16) bool {
+    const bytes = units_z.len * 2;
+    const mem = w.GlobalAlloc(w.GMEM_MOVEABLE, bytes) orelse return false;
+    const dst = w.GlobalLock(mem) orelse {
+        _ = w.GlobalFree(mem);
+        return false;
+    };
+    @memcpy(@as([*]u8, @ptrCast(dst))[0..bytes], std.mem.sliceAsBytes(units_z));
+    _ = w.GlobalUnlock(mem);
+    if (w.OpenClipboard(app.hwnd) == 0) {
+        _ = w.GlobalFree(mem);
+        return false;
+    }
+    _ = w.EmptyClipboard();
+    const ok = w.SetClipboardData(w.CF_UNICODETEXT, mem) != null;
+    if (!ok) _ = w.GlobalFree(mem); // else the clipboard owns it
+    _ = w.CloseClipboard();
+    return ok;
+}
+
+fn copyUtf8ToClipboard(text: []const u8) bool {
+    if (text.len == 0) return false;
+    const need = w.MultiByteToWideChar(w.CP_UTF8, 0, text.ptr, @intCast(text.len), null, 0);
+    if (need <= 0) return false;
+    const wide = gpa.alloc(u16, @as(usize, @intCast(need)) + 1) catch return false;
+    defer gpa.free(wide);
+    const wrote = w.MultiByteToWideChar(w.CP_UTF8, 0, text.ptr, @intCast(text.len), wide.ptr, need);
+    if (wrote <= 0) return false;
+    wide[@intCast(wrote)] = 0;
+    return setClipboardUtf16(wide[0 .. @as(usize, @intCast(wrote)) + 1]);
+}
+
 fn copySelection() void {
-    const d = app.doc orelse return;
+    if (app.doc == null) {
+        if (app.error_msg) |em| {
+            var pbuf: [1024]u8 = undefined;
+            const doc_path = currentDocPathUtf8(&pbuf);
+            var msg_buf: [1280]u8 = undefined;
+            const out = if (doc_path.len > 0)
+                std.fmt.bufPrint(&msg_buf, "{s}: {s}", .{ doc_path, em }) catch em
+            else
+                em;
+            if (copyUtf8ToClipboard(out)) showNotice("Copied error to clipboard");
+        }
+        return;
+    }
+    const d = app.doc.?;
     resetCaretIdleTimer();
     const a = @min(app.sel_a, app.sel_b);
     const b = @max(app.sel_a, app.sel_b);
-    if (a == b) return;
+    if (a == b) {
+        if (!app.warns.isEmpty() and (app.banner_open or app.banner_hover != null)) {
+            if (app.banner_hover) |bh| switch (bh) {
+                .row, .row_copy => |idx| {
+                    copyWarningRow(idx);
+                    return;
+                },
+                else => {},
+            };
+            copyWarningsAllOrSingle();
+        }
+        return;
+    }
     var text: std.ArrayList(u16) = .empty;
     defer text.deinit(gpa);
     d.copyText(gpa, a, b, &text) catch return;
     text.append(gpa, 0) catch return;
-    const bytes = text.items.len * 2;
-    const mem = w.GlobalAlloc(w.GMEM_MOVEABLE, bytes) orelse return;
-    const dst = w.GlobalLock(mem) orelse {
-        _ = w.GlobalFree(mem);
-        return;
-    };
-    @memcpy(@as([*]u8, @ptrCast(dst))[0..bytes], std.mem.sliceAsBytes(text.items));
-    _ = w.GlobalUnlock(mem);
-    if (w.OpenClipboard(app.hwnd) == 0) {
-        _ = w.GlobalFree(mem);
-        return;
-    }
-    _ = w.EmptyClipboard();
-    if (w.SetClipboardData(w.CF_UNICODETEXT, mem) == null) _ = w.GlobalFree(mem); // else the clipboard owns it
-    _ = w.CloseClipboard();
+    _ = setClipboardUtf16(text.items);
 }
 
 // ---------------------------------------------------------------- find, filter, search & MRU UI

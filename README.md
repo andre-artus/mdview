@@ -116,7 +116,7 @@ Hovering a number previews the note; clicking jumps to it, and its ↩ jumps bac
 
 Warnings & styling: UTF-8 errors, `vellum` Markdown diagnostics (unclosed front matter or LaTeX environments, undefined footnote references), `qwire` math/SVG diagnostics (syntax errors, unsupported commands/features, font
 substitutions), and stylesheet/macro errors appear in a collapsible warning bar below the toolbar; clicking an item jumps to
-its block. Project-wide `mdview.css` and `macros.tex` files are discovered automatically by walking up from the document's folder to the opened folder root and live-reloaded on change. YAML front matter layers on top with Pandoc's `math-font`, `macros` (relative `.tex` macro files), `header-includes` (LaTeX `\newcommand` / `\renewcommand` / `\DeclareMathOperator`
+its block, and **Copy** / **Copy all** buttons (or right-clicking a warning, or pressing `Ctrl+C` while hovering/expanded with no text selected) copy the diagnostic message(s) with full file path(s) to the clipboard. Project-wide `mdview.css` and `macros.tex` files are discovered automatically by walking up from the document's folder to the opened folder root and live-reloaded on change. YAML front matter layers on top with Pandoc's `math-font`, `macros` (relative `.tex` macro files), `header-includes` (LaTeX `\newcommand` / `\renewcommand` / `\DeclareMathOperator`
 macros), and `css` (relative stylesheet paths).
 Stylesheets support `@media (prefers-color-scheme)`, `light-dark()`, and `:root` custom properties (`--*`) which are
 also forwarded to SVG diagrams as host `var()` values. See `samples/project/` (`mdview samples\project`) for a complete example of `mdview.css`, `macros.tex`, layered front matter, and themed SVGs.

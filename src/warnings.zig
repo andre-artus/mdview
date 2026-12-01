@@ -11,8 +11,11 @@ pub const Source = enum { utf8, markdown, math, svg, file };
 pub const Entry = struct {
     source: Source,
     kind: qdiag.Kind,
-    /// Short origin name, e.g. "UTF-8", "math", or "diagram.svg".
+    /// Short origin name for banner display, e.g. "UTF-8", "math", or "diagram.svg".
     origin: []const u8,
+    /// Optional resolved path of the originating file (e.g. full path to `diagram.svg`,
+    /// `mdview.css`, `macros.tex`, or the current `.md` document) included when copying.
+    file: []const u8 = "",
     location: qdiag.Location = .unknown,
     message: []const u8,
     fallback: []const u8 = "",
@@ -51,12 +54,13 @@ pub const List = struct {
         return self.items.items.len == 0;
     }
 
-    /// Adds a warning, deduplicating identical (source, kind, origin, message, fallback)
+    /// Adds a warning, deduplicating identical (source, kind, origin, file, message, fallback)
     /// entries so one missing glyph or repeated bad command doesn't flood the list.
     pub fn add(self: *List, e: Entry) void {
         for (self.items.items) |*cur| {
             if (cur.source == e.source and cur.kind == e.kind and
                 std.mem.eql(u8, cur.origin, e.origin) and
+                std.mem.eql(u8, cur.file, e.file) and
                 std.mem.eql(u8, cur.message, e.message) and
                 std.mem.eql(u8, cur.fallback, e.fallback))
             {
@@ -76,6 +80,7 @@ pub const List = struct {
             self.dropped +|= e.count;
             return;
         };
+        const file = if (e.file.len > 0) (a.dupe(u8, e.file) catch "") else "";
         const message = a.dupe(u8, e.message) catch {
             self.dropped +|= e.count;
             return;
@@ -85,6 +90,7 @@ pub const List = struct {
             .source = e.source,
             .kind = e.kind,
             .origin = origin,
+            .file = file,
             .location = e.location,
             .message = message,
             .fallback = fallback,
@@ -104,6 +110,7 @@ pub const List = struct {
         for (self.items.items) |e| {
             h.update(&.{ @intFromEnum(e.source), @intFromEnum(e.kind) });
             h.update(e.origin);
+            h.update(e.file);
             h.update(e.message);
             h.update(e.fallback);
             h.update(std.mem.asBytes(&e.count));
@@ -116,6 +123,43 @@ pub const List = struct {
         var w: std.Io.Writer = .fixed(buf);
         formatEntryTo(&w, e) catch {};
         return w.buffered();
+    }
+
+    /// Formats a single warning for the clipboard, always including the file name(s).
+    /// When the diagnostic originated in an external file (SVG, CSS, `macros.tex`),
+    /// both the external file path and the referencing Markdown document path are included.
+    pub fn formatSingleForCopy(e: Entry, doc_path: []const u8, alloc: std.mem.Allocator) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(alloc);
+        try appendEntryForCopy(&out, alloc, e, doc_path, true);
+        return out.toOwnedSlice(alloc);
+    }
+
+    /// Formats all warnings for the clipboard (CRLF-separated), including the document path
+    /// and each warning's originating file path.
+    pub fn formatAllForCopy(self: *const List, doc_path: []const u8, alloc: std.mem.Allocator) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(alloc);
+        if (self.items.items.len == 1) {
+            try appendEntryForCopy(&out, alloc, self.items.items[0], doc_path, true);
+            return out.toOwnedSlice(alloc);
+        }
+        if (doc_path.len > 0) {
+            try out.appendSlice(alloc, "Document: ");
+            try out.appendSlice(alloc, doc_path);
+            try out.appendSlice(alloc, "\r\n");
+        }
+        for (self.items.items, 0..) |e, idx| {
+            if (idx > 0) try out.appendSlice(alloc, "\r\n");
+            try appendEntryForCopy(&out, alloc, e, doc_path, false);
+        }
+        if (self.dropped > 0) {
+            try out.appendSlice(alloc, "\r\n");
+            var buf: [64]u8 = undefined;
+            const s = std.fmt.bufPrint(&buf, "... and {d} more warning(s) omitted", .{self.dropped}) catch "";
+            try out.appendSlice(alloc, s);
+        }
+        return out.toOwnedSlice(alloc);
     }
 
     /// Formats the single-line summary shown in the collapsed warning bar.
@@ -166,6 +210,62 @@ fn appendCat(w: *std.Io.Writer, first: *bool, n: u32, singular: []const u8, plur
     if (!first.*) w.writeAll(", ") catch {};
     first.* = false;
     w.print("{d} {s}", .{ n, if (n == 1) singular else plural }) catch {};
+}
+
+fn appendEntryForCopy(
+    out: *std.ArrayList(u8),
+    alloc: std.mem.Allocator,
+    e: Entry,
+    doc_path: []const u8,
+    include_doc_ref: bool,
+) !void {
+    const file = if (e.file.len > 0) e.file else doc_path;
+    const is_external = e.file.len > 0 and doc_path.len > 0 and !std.mem.eql(u8, e.file, doc_path);
+    var num_buf: [64]u8 = undefined;
+
+    if (e.source == .utf8 or e.source == .file) {
+        if (file.len > 0) {
+            try out.appendSlice(alloc, file);
+            try out.appendSlice(alloc, ": ");
+        }
+        try out.appendSlice(alloc, e.message);
+        return;
+    }
+
+    if (file.len > 0) {
+        try out.appendSlice(alloc, file);
+        if (e.location.line != 0) {
+            const loc = std.fmt.bufPrint(&num_buf, ":{d}:{d}", .{ e.location.line, e.location.column }) catch "";
+            try out.appendSlice(alloc, loc);
+        }
+        if (e.file.len == 0 and e.origin.len > 0) {
+            try out.appendSlice(alloc, ": ");
+            try out.appendSlice(alloc, e.origin);
+        } else if (e.file.len > 0 and std.mem.eql(u8, e.origin, "header-includes")) {
+            try out.appendSlice(alloc, ": header-includes");
+        }
+        try out.appendSlice(alloc, ": ");
+        try out.appendSlice(alloc, e.kind.label());
+        try out.appendSlice(alloc, ": ");
+        try out.appendSlice(alloc, e.message);
+        if (e.fallback.len > 0) {
+            try out.appendSlice(alloc, "; ");
+            try out.appendSlice(alloc, e.fallback);
+        }
+        if (e.count > 1) {
+            const cnt = std.fmt.bufPrint(&num_buf, " (\u{00D7}{d})", .{e.count}) catch "";
+            try out.appendSlice(alloc, cnt);
+        }
+        if (include_doc_ref and is_external) {
+            try out.appendSlice(alloc, " (in ");
+            try out.appendSlice(alloc, doc_path);
+            try out.append(alloc, ')');
+        }
+        return;
+    }
+
+    var buf: [512]u8 = undefined;
+    try out.appendSlice(alloc, List.formatEntry(e, &buf));
 }
 
 fn formatEntryTo(w: *std.Io.Writer, e: Entry) !void {
@@ -253,4 +353,52 @@ test "file warning formats message directly" {
     });
     var buf: [256]u8 = undefined;
     try std.testing.expectEqualStrings("\u{26A0}  Cannot save checkbox: file is read-only.", list.formatSummary(&buf));
+}
+
+test "copy formatting includes file names for both external and document diagnostics" {
+    var list: List = .init(std.testing.allocator);
+    defer list.deinit();
+
+    const doc_path = "D:\\docs\\chapter1.md";
+    const svg_path = "D:\\docs\\diagram.svg";
+
+    list.add(.{
+        .source = .svg,
+        .kind = .syntax,
+        .origin = "diagram.svg",
+        .file = svg_path,
+        .location = .{ .line = 8, .column = 56 },
+        .message = "XML parse error: Unexpected token '--'",
+        .block = 3,
+    });
+    list.add(.{
+        .source = .math,
+        .kind = .unsupported,
+        .origin = "math",
+        .message = "unknown or unsupported command '\\foo'",
+        .block = 5,
+    });
+
+    const one_svg = try List.formatSingleForCopy(list.items.items[0], doc_path, std.testing.allocator);
+    defer std.testing.allocator.free(one_svg);
+    try std.testing.expectEqualStrings(
+        "D:\\docs\\diagram.svg:8:56: syntax: XML parse error: Unexpected token '--' (in D:\\docs\\chapter1.md)",
+        one_svg,
+    );
+
+    const one_math = try List.formatSingleForCopy(list.items.items[1], doc_path, std.testing.allocator);
+    defer std.testing.allocator.free(one_math);
+    try std.testing.expectEqualStrings(
+        "D:\\docs\\chapter1.md: math: unsupported: unknown or unsupported command '\\foo'",
+        one_math,
+    );
+
+    const all = try list.formatAllForCopy(doc_path, std.testing.allocator);
+    defer std.testing.allocator.free(all);
+    try std.testing.expectEqualStrings(
+        "Document: D:\\docs\\chapter1.md\r\n" ++
+            "D:\\docs\\diagram.svg:8:56: syntax: XML parse error: Unexpected token '--'\r\n" ++
+            "D:\\docs\\chapter1.md: math: unsupported: unknown or unsupported command '\\foo'",
+        all,
+    );
 }

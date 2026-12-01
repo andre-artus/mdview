@@ -36,11 +36,14 @@ var ctx_failed: bool = false;
 pub const MacroSource = struct {
     /// Display name for diagnostics (e.g. "macros.tex", "../shared.tex", or "header-includes").
     name: []const u8,
+    /// Optional resolved full path for clipboard copy.
+    path: []const u8 = "",
     bytes: []const u8,
 };
 
 const DiagRecord = struct {
     origin: []const u8 = "",
+    file: []const u8 = "",
     kind: qdiag.Kind,
     location: qdiag.Location,
     message: []const u8,
@@ -150,6 +153,7 @@ pub fn endBuild() void {
 
 const LineOrigin = struct {
     name: []const u8,
+    path: []const u8,
     orig_line: u32,
 };
 
@@ -220,7 +224,7 @@ pub fn setDocumentConfig(font_name: ?[]const u8, sources: []const MacroSource, m
     defer line_map.deinit(gpa);
     for (sources) |s| {
         if (s.bytes.len == 0) continue;
-        extractMacroLines(s.name, s.bytes, &filtered, &line_map);
+        extractMacroLines(s.name, s.path, s.bytes, &filtered, &line_map);
     }
 
     if (filtered.items.len > 0) {
@@ -234,25 +238,31 @@ pub fn setDocumentConfig(font_name: ?[]const u8, sources: []const MacroSource, m
         for (diags.items.items) |d| {
             var loc = d.location;
             var src_name: []const u8 = if (sources.len > 0) sources[0].name else "header-includes";
+            var src_path: []const u8 = if (sources.len > 0) sources[0].path else "";
             if (loc.line > 0 and loc.line <= line_map.items.len) {
                 const mapped = line_map.items[loc.line - 1];
                 src_name = mapped.name;
+                src_path = mapped.path;
                 loc.line = mapped.orig_line;
             }
             const orig = gpa.dupe(u8, src_name) catch continue;
+            const file = if (src_path.len > 0) (gpa.dupe(u8, src_path) catch &.{}) else &.{};
             const msg = gpa.dupe(u8, d.message) catch {
                 gpa.free(orig);
+                if (file.len > 0) gpa.free(file);
                 continue;
             };
             const fb = if (d.fallback.len > 0) (gpa.dupe(u8, d.fallback) catch &.{}) else &.{};
             out_diags.append(gpa, .{
                 .origin = orig,
+                .file = file,
                 .kind = d.kind,
                 .location = loc,
                 .message = msg,
                 .fallback = fb,
             }) catch {
                 gpa.free(orig);
+                if (file.len > 0) gpa.free(file);
                 gpa.free(msg);
                 if (fb.len > 0) gpa.free(fb);
             };
@@ -262,6 +272,7 @@ pub fn setDocumentConfig(font_name: ?[]const u8, sources: []const MacroSource, m
     preamble_diags = out_diags.toOwnedSlice(gpa) catch blk: {
         for (out_diags.items) |d| {
             if (d.origin.len > 0) gpa.free(d.origin);
+            if (d.file.len > 0) gpa.free(d.file);
             gpa.free(d.message);
             if (d.fallback.len > 0) gpa.free(d.fallback);
         }
@@ -294,7 +305,7 @@ fn lineBraceDelta(line: []const u8) i32 {
 /// Copies macro-definition chunks from a LaTeX preamble (skipping `%` comments and
 /// non-math document commands such as `\usepackage` or `\setmainfont`), supporting
 /// multi-line balanced-brace definitions and recording original line numbers.
-fn extractMacroLines(source_name: []const u8, preamble: []const u8, out: *std.ArrayList(u8), line_map: *std.ArrayList(LineOrigin)) void {
+fn extractMacroLines(source_name: []const u8, source_path: []const u8, preamble: []const u8, out: *std.ArrayList(u8), line_map: *std.ArrayList(LineOrigin)) void {
     var pos: usize = 0;
     var src_line: u32 = 0;
     var in_def = false;
@@ -307,7 +318,7 @@ fn extractMacroLines(source_name: []const u8, preamble: []const u8, out: *std.Ar
         if (in_def) {
             out.appendSlice(gpa, line) catch return;
             out.append(gpa, '\n') catch return;
-            line_map.append(gpa, .{ .name = source_name, .orig_line = src_line }) catch return;
+            line_map.append(gpa, .{ .name = source_name, .path = source_path, .orig_line = src_line }) catch return;
             brace_depth += lineBraceDelta(line);
             if (brace_depth <= 0) {
                 in_def = false;
@@ -323,7 +334,7 @@ fn extractMacroLines(source_name: []const u8, preamble: []const u8, out: *std.Ar
             if (qmath.macros.isDefinitionCmd(cmd)) {
                 out.appendSlice(gpa, line) catch return;
                 out.append(gpa, '\n') catch return;
-                line_map.append(gpa, .{ .name = source_name, .orig_line = src_line }) catch return;
+                line_map.append(gpa, .{ .name = source_name, .path = source_path, .orig_line = src_line }) catch return;
                 const d = lineBraceDelta(line);
                 if (d > 0) {
                     in_def = true;
@@ -341,6 +352,7 @@ pub fn collectWarnings(out: *warnings.List) void {
             .source = .math,
             .kind = d.kind,
             .origin = if (d.origin.len > 0) d.origin else "header-includes",
+            .file = d.file,
             .location = d.location,
             .message = d.message,
             .fallback = d.fallback,
@@ -430,6 +442,7 @@ fn copyDiags(diags: *const qdiag.Diagnostics) []DiagRecord {
 fn freeDiags(diags: []DiagRecord) void {
     for (diags) |d| {
         if (d.origin.len > 0) gpa.free(d.origin);
+        if (d.file.len > 0) gpa.free(d.file);
         gpa.free(d.message);
         if (d.fallback.len > 0) gpa.free(d.fallback);
     }

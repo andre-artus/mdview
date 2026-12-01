@@ -69,6 +69,7 @@ pub const WM_TIMER = 0x0113;
 pub const WM_MOUSEMOVE = 0x0200;
 pub const WM_LBUTTONDOWN = 0x0201;
 pub const WM_LBUTTONUP = 0x0202;
+pub const WM_RBUTTONUP = 0x0205;
 pub const WM_MOUSELEAVE = 0x02A3;
 pub const WM_MOUSEWHEEL = 0x020A;
 pub const WM_XBUTTONUP = 0x020C;

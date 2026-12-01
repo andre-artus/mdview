@@ -15,6 +15,8 @@ const warnings = @import("warnings.zig");
 pub const SourceSheet = struct {
     /// Display name for diagnostics (e.g. "mdview.css" or "textbook.css").
     name: []const u8,
+    /// Optional resolved full path for clipboard copy.
+    path: []const u8 = "",
     bytes: []const u8,
 };
 
@@ -25,6 +27,7 @@ pub const SvgVar = struct {
 
 pub const DiagItem = struct {
     origin: []const u8,
+    file: []const u8 = "",
     kind: qdiag.Kind,
     location: qdiag.Location,
     message: []const u8,
@@ -96,8 +99,9 @@ pub const DocumentStyle = struct {
         }
         for (sheets) |s| {
             const name = a.dupe(u8, s.name) catch continue;
+            const path = if (s.path.len > 0) (a.dupe(u8, s.path) catch "") else "";
             const bytes = a.dupe(u8, s.bytes) catch continue;
-            self.sources.append(self.gpa, .{ .name = name, .bytes = bytes }) catch {};
+            self.sources.append(self.gpa, .{ .name = name, .path = path, .bytes = bytes }) catch {};
         }
         self.evaluate(dark);
     }
@@ -115,6 +119,7 @@ pub const DocumentStyle = struct {
                 .source = .svg, // CSS/stylesheet diagnostic
                 .kind = d.kind,
                 .origin = d.origin,
+                .file = d.file,
                 .location = d.location,
                 .message = d.message,
                 .fallback = d.fallback,
@@ -153,12 +158,13 @@ pub const DocumentStyle = struct {
             const sheet = qcss.parseStylesheet(a, src.bytes, .{ .diagnostics = &qd }) catch continue;
             parsed.append(self.gpa, sheet) catch continue;
             origin_by_sheet.append(self.gpa, src.name) catch continue;
-            self.appendDiags(a, src.name, &qd);
+            self.appendDiags(a, src.name, src.path, &qd);
         }
         if (parsed.items.len == 0) return;
 
         const rules = qcss.RuleSet.init(a, parsed.items, .{ .color_scheme = scheme, .width = 1200, .height = 900 }) catch return;
         const origin_label = self.sources.items[self.sources.items.len - 1].name;
+        const file_label = self.sources.items[self.sources.items.len - 1].path;
 
         var scratch: std.ArrayList(qcss.cascade.Applied) = .empty;
         defer scratch.deinit(self.gpa);
@@ -200,15 +206,16 @@ pub const DocumentStyle = struct {
         self.applyRole(a, &rules, root_vars, scheme, El.hr, &scratch, &eval_diags);
         self.applyRole(a, &rules, root_vars, scheme, El.math, &scratch, &eval_diags);
 
-        self.appendDiags(a, origin_label, &eval_diags);
+        self.appendDiags(a, origin_label, file_label, &eval_diags);
     }
 
-    fn appendDiags(self: *DocumentStyle, a: std.mem.Allocator, origin: []const u8, qd: *const qdiag.Diagnostics) void {
+    fn appendDiags(self: *DocumentStyle, a: std.mem.Allocator, origin: []const u8, file: []const u8, qd: *const qdiag.Diagnostics) void {
         for (qd.items.items) |d| {
             const msg = a.dupe(u8, d.message) catch continue;
             const fb = if (d.fallback.len > 0) (a.dupe(u8, d.fallback) catch "") else "";
             self.diags.append(self.gpa, .{
                 .origin = origin,
+                .file = file,
                 .kind = d.kind,
                 .location = d.location,
                 .message = msg,
